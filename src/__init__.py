@@ -10,4 +10,5 @@ Description:
 __all__ = [
     "config",
     "hardware",
+    "vision",
 ]

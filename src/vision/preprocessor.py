@@ -1,0 +1,420 @@
+"""Color-agnostic ROI preprocessing, polarity detection, and road-mat isolation.
+
+Description:
+    Converts the lower horizon ROI to normalized grayscale luminance (CLAHE),
+    automatically determines whether lane markings are darker or brighter than
+    the road surface directly ahead of the car, isolates the connected track
+    mat region to mask out classroom floors and shoes, and extracts crisp lane
+    markings via symmetric adaptive thresholding fused with Sobel/Canny edges.
+"""
+
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from src.config import TunableProfile, settings
+from src.vision.models import PreprocessOutput
+
+
+class ColorAgnosticPreprocessor:
+    """Extracts illumination-invariant lane markings without hardcoded RGB/HSV masks.
+
+    Description:
+        Works identically across white mats with black lines, dark asphalt mats
+        with white lines, and gray tracks by combining CLAHE contrast
+        normalization, bottom-center polarity estimation with hysteresis,
+        bottom-anchored connected-component road isolation, and adaptive
+        local thresholding + gradient magnitude.
+
+    Args:
+        profile (Optional[TunableProfile]): Live tunable vision parameters.
+    """
+
+    def __init__(self, profile: Optional[TunableProfile] = None) -> None:
+        """Initialize preprocessor with CLAHE operator and polarity memory.
+
+        Description:
+            Creates reusable OpenCV CLAHE and morphological structuring
+            elements from centralized ``settings`` constants.
+
+        Args:
+            profile (Optional[TunableProfile]): Optional initial profile.
+
+        Returns:
+            None.
+        """
+        self._profile: TunableProfile = profile if profile is not None else TunableProfile()
+        self._clahe: cv2.CLAHE = cv2.createCLAHE(
+            clipLimit=settings.CLAHE_CLIP_LIMIT,
+            tileGridSize=settings.CLAHE_TILE_GRID_SIZE,
+        )
+        self._last_polarity: Optional[str] = None
+        self._open_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.MORPH_OPEN_KERNEL_SIZE, settings.MORPH_OPEN_KERNEL_SIZE),
+        )
+        self._close_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.MORPH_CLOSE_KERNEL_SIZE, settings.MORPH_CLOSE_KERNEL_SIZE),
+        )
+        self._road_close_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.ROAD_CLOSE_KERNEL_W, settings.ROAD_CLOSE_KERNEL_H),
+        )
+        self._road_erode_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (settings.ROAD_ERODE_KERNEL_SIZE, settings.ROAD_ERODE_KERNEL_SIZE),
+        )
+
+    def update_profile(self, profile: TunableProfile) -> None:
+        """Apply updated runtime tuning parameters cleanly.
+
+        Description:
+            Allows live GUI sliders (ROI horizon, adaptive contrast, polarity
+            override) to take effect on the very next frame.
+
+        Args:
+            profile (TunableProfile): Validated tuning profile.
+
+        Returns:
+            None.
+        """
+        self._profile = profile
+
+    def reset(self) -> None:
+        """Clear temporal polarity hysteresis memory.
+
+        Description:
+            Called when switching video source or simulator track theme so
+            automatic polarity re-evaluates immediately without lag.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._last_polarity = None
+
+    def process(self, frame_bgr: np.ndarray) -> PreprocessOutput:
+        """Run full color-agnostic ROI preprocessing on a single BGR frame.
+
+        Description:
+            Executes horizon cropping, grayscale conversion, Gaussian blur,
+            CLAHE normalization, automatic polarity detection, connected road
+            isolation, and fused adaptive + gradient marking extraction.
+
+        Args:
+            frame_bgr (np.ndarray): Input BGR image (H x W x 3, uint8).
+
+        Returns:
+            PreprocessOutput: Structured masks, ROI geometry, and polarity metadata.
+        """
+        height, width = frame_bgr.shape[:2]
+        roi_y_start = int(round(height * self._profile.roi_top_ratio))
+        roi_y_end = max(roi_y_start + 1, int(round(height * settings.ROI_BOTTOM_MARGIN_RATIO)))
+        roi_bgr = frame_bgr[roi_y_start:roi_y_end, 0:width]
+
+        roi_gray_raw = (
+            cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+            if roi_bgr.ndim == 3
+            else roi_bgr.copy()
+        )
+        blur_k = settings.GAUSSIAN_BLUR_KERNEL_SIZE
+        roi_gray = cv2.GaussianBlur(roi_gray_raw, (blur_k, blur_k), 0)
+        roi_clahe = self._clahe.apply(roi_gray)
+
+        road_luma, road_mad = self._sample_road_statistics(roi_gray)
+        polarity = self._resolve_polarity(road_luma)
+        road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
+        edge_mask = self._compute_edge_mask(roi_clahe)
+        marking_mask = self._extract_markings(
+            roi_gray=roi_gray,
+            roi_clahe=roi_clahe,
+            road_luma=road_luma,
+            polarity=polarity,
+            road_mask=road_mask,
+            edge_mask=edge_mask,
+        )
+
+        return PreprocessOutput(
+            roi_y_start=roi_y_start,
+            roi_y_end=roi_y_end,
+            roi_gray=roi_gray,
+            roi_clahe=roi_clahe,
+            road_mask=road_mask,
+            marking_mask=marking_mask,
+            edge_mask=edge_mask,
+            detected_polarity=polarity,
+            road_luminance=road_luma,
+        )
+
+    def _sample_road_statistics(self, roi_gray: np.ndarray) -> tuple[float, float]:
+        """Estimate road surface luminance and robust spread directly ahead of the car.
+
+        Description:
+            Extracts the bottom-center reference patch of the ROI and computes
+            its median luminance and Median Absolute Deviation (MAD) so thin
+            center dashes inside the patch do not skew the road baseline.
+
+        Args:
+            roi_gray (np.ndarray): Blurred grayscale ROI image.
+
+        Returns:
+            tuple[float, float]: ``(median_luminance, mad)`` of the road patch.
+        """
+        roi_h, roi_w = roi_gray.shape[:2]
+        y0 = int(roi_h * settings.ROAD_PATCH_Y_START_RATIO)
+        y1 = max(y0 + 1, int(roi_h * settings.ROAD_PATCH_Y_END_RATIO))
+        x0 = int(roi_w * settings.ROAD_PATCH_X_START_RATIO)
+        x1 = max(x0 + 1, int(roi_w * settings.ROAD_PATCH_X_END_RATIO))
+        patch = roi_gray[y0:y1, x0:x1]
+        median_luma = float(np.median(patch))
+        mad = float(np.median(np.abs(patch.astype(np.float32) - median_luma)))
+        return (median_luma, mad)
+
+    def _resolve_polarity(self, road_luma: float) -> str:
+        """Determine whether lane markings are darker or brighter than the road.
+
+        Description:
+            Honors explicit manual polarity override when configured; otherwise
+            classifies automatically from ``road_luma`` with hysteresis to
+            prevent flickering near mid-gray surfaces.
+
+        Args:
+            road_luma (float): Median luminance of the bottom-center road patch.
+
+        Returns:
+            str: ``DARK_LINES_ON_LIGHT_ROAD`` or ``LIGHT_LINES_ON_DARK_ROAD``.
+        """
+        configured = self._profile.polarity_mode
+        if configured in (
+            settings.POLARITY_DARK_ON_LIGHT,
+            settings.POLARITY_LIGHT_ON_DARK,
+        ):
+            self._last_polarity = configured
+            return configured
+
+        threshold = settings.POLARITY_BRIGHTNESS_THRESHOLD
+        hysteresis = settings.POLARITY_HYSTERESIS_MARGIN
+
+        if self._last_polarity == settings.POLARITY_DARK_ON_LIGHT:
+            polarity = (
+                settings.POLARITY_LIGHT_ON_DARK
+                if road_luma < (threshold - hysteresis)
+                else settings.POLARITY_DARK_ON_LIGHT
+            )
+        elif self._last_polarity == settings.POLARITY_LIGHT_ON_DARK:
+            polarity = (
+                settings.POLARITY_DARK_ON_LIGHT
+                if road_luma > (threshold + hysteresis)
+                else settings.POLARITY_LIGHT_ON_DARK
+            )
+        else:
+            polarity = (
+                settings.POLARITY_DARK_ON_LIGHT
+                if road_luma >= threshold
+                else settings.POLARITY_LIGHT_ON_DARK
+            )
+
+        self._last_polarity = polarity
+        return polarity
+
+    def _isolate_road_surface(
+        self,
+        roi_gray: np.ndarray,
+        road_luma: float,
+        road_mad: float,
+    ) -> np.ndarray:
+        """Isolate the connected track mat region anchored at the bottom-center.
+
+        Description:
+            Identifies pixels close in luminance to the sampled road surface,
+            morphologically closes across thin lane lines so borders do not
+            split the mat, retains only connected components touching the
+            bottom-center anchor zone, and dilates slightly so outer border
+            lines on the mat edge remain inside the valid mask while classroom
+            floors and adjacent mats are masked out.
+
+        Args:
+            roi_gray (np.ndarray): Blurred grayscale ROI image.
+            road_luma (float): Median luminance of the road surface.
+            road_mad (float): Median Absolute Deviation of the road patch.
+
+        Returns:
+            np.ndarray: Binary uint8 road mask (0 or 255) matching ROI shape.
+        """
+        roi_h, roi_w = roi_gray.shape[:2]
+        tolerance = min(
+            settings.ROAD_SURFACE_MAX_TOLERANCE,
+            max(
+                settings.ROAD_SURFACE_BASE_TOLERANCE,
+                road_mad * settings.ROAD_SURFACE_MAD_MULTIPLIER,
+            ),
+        )
+        # Perform heavy morphological closing & connected components at half-scale for 2x+ FPS
+        small_w = max(32, int(round(roi_w * settings.ROAD_MASK_DOWNSCALE)))
+        small_h = max(16, int(round(roi_h * settings.ROAD_MASK_DOWNSCALE)))
+        small_gray = cv2.resize(roi_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+
+        diff = np.abs(small_gray.astype(np.float32) - road_luma)
+        surface_candidates = (diff <= tolerance).astype(np.uint8) * 255
+
+        # Bridge thin lane markings inside the mat without merging across wide floor gaps
+        bridged = cv2.morphologyEx(
+            surface_candidates,
+            cv2.MORPH_CLOSE,
+            self._road_close_kernel,
+        )
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            bridged,
+            connectivity=8,
+        )
+        if num_labels <= 1:
+            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+
+        anchor_y0 = int(small_h * settings.ROAD_ANCHOR_Y_START_RATIO)
+        anchor_x0 = int(small_w * settings.ROAD_ANCHOR_X_START_RATIO)
+        anchor_x1 = max(anchor_x0 + 1, int(small_w * settings.ROAD_ANCHOR_X_END_RATIO))
+        anchor_labels = np.unique(labels[anchor_y0:small_h, anchor_x0:anchor_x1])
+        anchor_labels = anchor_labels[anchor_labels > 0]
+
+        if anchor_labels.size == 0:
+            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+
+        # Keep the dominant connected mat component anchored directly in front of the car
+        dominant_label = int(
+            max(anchor_labels, key=lambda lbl: int(stats[int(lbl), cv2.CC_STAT_AREA]))
+        )
+        road_small = np.where(labels == dominant_label, 255, 0).astype(np.uint8)
+
+        # Gently erode internal mat-to-floor perimeter to suppress outer foam shadow edges
+        # while preserving pixels touching the bottom/side frame edges
+        padded = cv2.copyMakeBorder(
+            road_small,
+            top=0,
+            bottom=settings.ROAD_ERODE_KERNEL_SIZE,
+            left=settings.ROAD_ERODE_KERNEL_SIZE,
+            right=settings.ROAD_ERODE_KERNEL_SIZE,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        eroded_padded = cv2.erode(padded, self._road_erode_kernel, iterations=1)
+        pad = settings.ROAD_ERODE_KERNEL_SIZE
+        road_small = eroded_padded[:small_h, pad : pad + small_w]
+
+        area_ratio = float(np.count_nonzero(road_small)) / float(max(1, small_h * small_w))
+        if area_ratio < settings.MIN_ROAD_MASK_AREA_RATIO:
+            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+
+        return cv2.resize(road_small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+
+    def _compute_edge_mask(self, roi_clahe: np.ndarray) -> np.ndarray:
+        """Compute combined Sobel gradient magnitude and Canny edge mask.
+
+        Description:
+            Captures strong intensity transitions regardless of absolute color
+            or polarity to reinforce local adaptive marking detection.
+
+        Args:
+            roi_clahe (np.ndarray): CLAHE-normalized grayscale ROI image.
+
+        Returns:
+            np.ndarray: Binary uint8 edge mask (0 or 255).
+        """
+        sobel_x = cv2.Sobel(
+            roi_clahe,
+            cv2.CV_32F,
+            1,
+            0,
+            ksize=settings.SOBEL_KERNEL_SIZE,
+        )
+        sobel_y = cv2.Sobel(
+            roi_clahe,
+            cv2.CV_32F,
+            0,
+            1,
+            ksize=settings.SOBEL_KERNEL_SIZE,
+        )
+        grad_mag = cv2.magnitude(sobel_x, sobel_y)
+        sobel_bin = np.where(
+            grad_mag >= float(settings.SOBEL_MAGNITUDE_THRESHOLD),
+            255,
+            0,
+        ).astype(np.uint8)
+        canny_bin = cv2.Canny(
+            roi_clahe,
+            settings.CANNY_LOW_THRESHOLD,
+            settings.CANNY_HIGH_THRESHOLD,
+        )
+        combined_edges = cv2.bitwise_or(sobel_bin, canny_bin)
+        return cv2.dilate(combined_edges, self._open_kernel, iterations=1)
+
+    def _extract_markings(
+        self,
+        roi_gray: np.ndarray,
+        roi_clahe: np.ndarray,
+        road_luma: float,
+        polarity: str,
+        road_mask: np.ndarray,
+        edge_mask: np.ndarray,
+    ) -> np.ndarray:
+        """Extract clean polarity-symmetric lane markings inside the isolated road mask.
+
+        Description:
+            Applies symmetric Gaussian adaptive thresholding (inverting the
+            luminance image for ``LIGHT_LINES_ON_DARK_ROAD`` so both polarities
+            use identical math), gates by relative contrast against ``road_luma``
+            and gradient edge support, intersects with ``road_mask``, and cleans
+            speckle noise morphologically.
+
+        Args:
+            roi_gray (np.ndarray): Blurred grayscale ROI image.
+            roi_clahe (np.ndarray): CLAHE-normalized grayscale ROI image.
+            road_luma (float): Median luminance of the road surface.
+            polarity (str): Resolved polarity mode.
+            road_mask (np.ndarray): Binary isolated road-mat mask.
+            edge_mask (np.ndarray): Binary Sobel/Canny gradient edge mask.
+
+        Returns:
+            np.ndarray: Clean binary uint8 marking mask (0 or 255).
+        """
+        if polarity == settings.POLARITY_DARK_ON_LIGHT:
+            working_clahe = roi_clahe
+            relative_contrast = road_luma - roi_gray.astype(np.float32)
+        else:
+            working_clahe = cv2.bitwise_not(roi_clahe)
+            relative_contrast = roi_gray.astype(np.float32) - road_luma
+
+        adaptive_mask = cv2.adaptiveThreshold(
+            working_clahe,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            self._profile.adaptive_block_size,
+            self._profile.adaptive_c_offset,
+        )
+
+        contrast_gate = np.where(
+            relative_contrast >= settings.MIN_RELATIVE_CONTRAST,
+            255,
+            0,
+        ).astype(np.uint8)
+
+        # Markings must stand out locally (adaptive) AND differ meaningfully from road surface
+        # OR be backed by both adaptive contrast and strong gradient edge energy
+        strong_markings = cv2.bitwise_and(adaptive_mask, contrast_gate)
+        edge_supported = cv2.bitwise_and(adaptive_mask, edge_mask)
+        fused = cv2.bitwise_or(
+            strong_markings,
+            cv2.bitwise_and(edge_supported, contrast_gate),
+        )
+
+        # Restrict strictly to the isolated road mat surface
+        masked = cv2.bitwise_and(fused, road_mask)
+
+        # Clean isolated dust speckles and close minor dash fractures
+        cleaned = cv2.morphologyEx(masked, cv2.MORPH_OPEN, self._open_kernel)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, self._close_kernel)
+        return cleaned

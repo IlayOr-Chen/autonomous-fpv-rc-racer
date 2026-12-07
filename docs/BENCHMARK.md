@@ -60,12 +60,12 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ## 4. Real FPV Video Benchmark Results (`data/`)
 
-*(Populated automatically via `python scripts/evaluate_video.py` in Milestone 3 & Milestone 8)*
+*(Measured headlessly via `python scripts/evaluate_video.py` on all 5 real RC car FPV videos — Milestone 3)*
 
-| Video File | Frames | Resolution | Detection Rate (%) | Mean Latency (ms) | Avg FPS | Steering Stability |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `data/4.mp4` | *Pending Milestone 3* | — | — | — | — | — |
-| `data/5.mp4` | *Pending Milestone 3* | — | — | — | — | — |
-| `data/6.mp4` | *Pending Milestone 3* | — | — | — | — | — |
-| `data/7.mp4` | *Pending Milestone 3* | — | — | — | — | — |
-| `data/8.mp4` | *Pending Milestone 3* | — | — | — | — | — |
+| Video File | Frames | Resolution | Direct Lock (%) | Effective Track (%) | Mean Latency (ms) | Avg FPS | Steering Stability (d%) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `data/4.mp4` | 818 | `848x478` | **99.1%** | **100.0%** | **23.5 ms** | **42.6** | **3.57%** |
+| `data/5.mp4` | 1501 | `848x478` | **99.4%** | **100.0%** | **21.6 ms** | **46.2** | **5.20%** |
+| `data/6.mp4` | 595 | `848x478` | **100.0%** | **100.0%** | **20.8 ms** | **48.0** | **6.58%** |
+| `data/7.mp4` | 899 | `848x478` | **99.4%** | **100.0%** | **21.8 ms** | **45.9** | **4.19%** |
+| `data/8.mp4` | 1455 | `848x478` | **100.0%** | **100.0%** | **23.9 ms** | **41.8** | **3.41%** |
