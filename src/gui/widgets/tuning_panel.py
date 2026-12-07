@@ -52,10 +52,16 @@ class TuningPanel(QFrame):
         super().__init__()
         self.setObjectName("Card")
         self._suppress_emit: bool = False
+        self._adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+        )
+        layout.setSpacing(theme.CARD_SPACING_TIGHT_PX)
 
         title = QLabel("LIVE TUNING & CALIBRATION")
         title.setObjectName("SectionTitle")
@@ -66,6 +72,10 @@ class TuningPanel(QFrame):
         pol_lbl = QLabel("Polarity")
         pol_lbl.setStyleSheet(f"color: {theme.TEXT_MUTED}; background: transparent;")
         self._polarity_combo = QComboBox()
+        self._polarity_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._polarity_combo.setMinimumContentsLength(theme.POLARITY_COMBO_MIN_CHARS)
         for mode in settings.VALID_POLARITY_MODES:
             self._polarity_combo.addItem(mode)
         self._polarity_combo.currentTextChanged.connect(self._on_any_control_changed)
@@ -74,34 +84,75 @@ class TuningPanel(QFrame):
         layout.addLayout(pol_row)
 
         # Scaled integer sliders (mapped deterministically to float parameters)
+        dec_scale = settings.SLIDER_DECIMAL_SCALE
         self._roi_slider, self._roi_lbl = self._add_slider(
-            layout, "ROI Horizon", 25, 75, 55, lambda v: f"{v}%"
+            layout,
+            "ROI Horizon",
+            settings.SLIDER_ROI_MIN_PCT,
+            settings.SLIDER_ROI_MAX_PCT,
+            settings.SLIDER_ROI_DEFAULT_PCT,
+            lambda v: f"{v}%",
         )
         self._kp_slider, self._kp_lbl = self._add_slider(
-            layout, "PID Kp", 0, 100, 58, lambda v: f"{v:.1f}"
+            layout,
+            "PID Kp",
+            settings.SLIDER_KP_MIN,
+            settings.SLIDER_KP_MAX,
+            settings.SLIDER_KP_DEFAULT,
+            lambda v: f"{v:.1f}",
         )
         self._ki_slider, self._ki_lbl = self._add_slider(
-            layout, "PID Ki", 0, 50, 2, lambda v: f"{v / 10.0:.1f}"
+            layout,
+            "PID Ki",
+            settings.SLIDER_KI_MIN_TENTHS,
+            settings.SLIDER_KI_MAX_TENTHS,
+            settings.SLIDER_KI_DEFAULT_TENTHS,
+            lambda v: f"{v / dec_scale:.1f}",
         )
         self._kd_slider, self._kd_lbl = self._add_slider(
-            layout, "PID Kd", 0, 150, 35, lambda v: f"{v / 10.0:.1f}"
+            layout,
+            "PID Kd",
+            settings.SLIDER_KD_MIN_TENTHS,
+            settings.SLIDER_KD_MAX_TENTHS,
+            settings.SLIDER_KD_DEFAULT_TENTHS,
+            lambda v: f"{v / dec_scale:.1f}",
         )
         self._ff_slider, self._ff_lbl = self._add_slider(
-            layout, "Curve FF", 0, 60, 8, lambda v: f"{v:.1f}"
+            layout,
+            "Curve FF",
+            settings.SLIDER_FF_MIN,
+            settings.SLIDER_FF_MAX,
+            settings.SLIDER_FF_DEFAULT,
+            lambda v: f"{v:.1f}",
         )
         self._max_spd_slider, self._max_spd_lbl = self._add_slider(
-            layout, "Max Straight Spd", 20, 100, 68, lambda v: f"{v}%"
+            layout,
+            "Max Straight Spd",
+            settings.SLIDER_MAX_SPD_MIN,
+            settings.SLIDER_MAX_SPD_MAX,
+            settings.SLIDER_MAX_SPD_DEFAULT,
+            lambda v: f"{v}%",
         )
         self._min_spd_slider, self._min_spd_lbl = self._add_slider(
-            layout, "Min Curve Spd", 10, 90, 28, lambda v: f"{v}%"
+            layout,
+            "Min Curve Spd",
+            settings.SLIDER_MIN_SPD_MIN,
+            settings.SLIDER_MIN_SPD_MAX,
+            settings.SLIDER_MIN_SPD_DEFAULT,
+            lambda v: f"{v}%",
         )
         self._contrast_slider, self._contrast_lbl = self._add_slider(
-            layout, "Contrast Offset", 2, 30, 12, lambda v: f"{v:.1f}"
+            layout,
+            "Contrast Offset",
+            settings.SLIDER_CONTRAST_MIN,
+            settings.SLIDER_CONTRAST_MAX,
+            settings.SLIDER_CONTRAST_DEFAULT,
+            lambda v: f"{v:.1f}",
         )
 
         # Save / Load / Reset buttons
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
+        btn_row.setSpacing(theme.CARD_SPACING_TIGHT_PX)
         self._save_btn = QPushButton("Save Config")
         self._load_btn = QPushButton("Load Config")
         self._reset_btn = QPushButton("Defaults")
@@ -192,13 +243,20 @@ class TuningPanel(QFrame):
         """
         self._suppress_emit = True
         try:
+            self._adaptive_block_size = profile.adaptive_block_size
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
-            self._roi_slider.setValue(int(round(profile.roi_top_ratio * 100.0)))
+            self._roi_slider.setValue(
+                int(round(profile.roi_top_ratio * settings.PERCENT_SCALE))
+            )
             self._kp_slider.setValue(int(round(profile.pid_kp)))
-            self._ki_slider.setValue(int(round(profile.pid_ki * 10.0)))
-            self._kd_slider.setValue(int(round(profile.pid_kd * 10.0)))
+            self._ki_slider.setValue(
+                int(round(profile.pid_ki * settings.SLIDER_DECIMAL_SCALE))
+            )
+            self._kd_slider.setValue(
+                int(round(profile.pid_kd * settings.SLIDER_DECIMAL_SCALE))
+            )
             self._ff_slider.setValue(int(round(profile.curvature_ff_gain)))
             self._max_spd_slider.setValue(int(round(profile.max_straight_speed_pct)))
             self._min_spd_slider.setValue(int(round(profile.min_curve_speed_pct)))
@@ -212,7 +270,8 @@ class TuningPanel(QFrame):
 
         Description:
             Automatically keeps ``min_curve_speed_pct <= max_straight_speed_pct``
-            so slider drags never raise a validation error.
+            and preserves the active ``adaptive_block_size`` so slider drags
+            never raise a validation error or drop loaded config fields.
 
         Args:
             None.
@@ -223,13 +282,13 @@ class TuningPanel(QFrame):
         max_spd = float(self._max_spd_slider.value())
         min_spd = min(max_spd, float(self._min_spd_slider.value()))
         return TunableProfile(
-            roi_top_ratio=float(self._roi_slider.value()) / 100.0,
-            adaptive_block_size=settings.DEFAULT_ADAPTIVE_BLOCK_SIZE,
+            roi_top_ratio=float(self._roi_slider.value()) / settings.PERCENT_SCALE,
+            adaptive_block_size=self._adaptive_block_size,
             adaptive_c_offset=float(self._contrast_slider.value()),
             polarity_mode=self._polarity_combo.currentText(),
             pid_kp=float(self._kp_slider.value()),
-            pid_ki=float(self._ki_slider.value()) / 10.0,
-            pid_kd=float(self._kd_slider.value()) / 10.0,
+            pid_ki=float(self._ki_slider.value()) / settings.SLIDER_DECIMAL_SCALE,
+            pid_kd=float(self._kd_slider.value()) / settings.SLIDER_DECIMAL_SCALE,
             curvature_ff_gain=float(self._ff_slider.value()),
             max_straight_speed_pct=max_spd,
             min_curve_speed_pct=min_spd,
@@ -260,7 +319,8 @@ class TuningPanel(QFrame):
         """Persist current slider values to ``config/default_profile.json``.
 
         Description:
-            Calls ``ProfileManager.save`` and emits a confirmation status line.
+            Calls ``ProfileManager.save`` and emits a confirmation or error
+            status line without crashing the UI on filesystem errors.
 
         Args:
             None.
@@ -268,14 +328,21 @@ class TuningPanel(QFrame):
         Returns:
             None.
         """
-        saved_path = ProfileManager.save(self.build_profile(), settings.DEFAULT_PROFILE_PATH)
-        self.status_message.emit(f"Saved config profile to {saved_path.name}")
+        try:
+            saved_path = ProfileManager.save(
+                self.build_profile(),
+                settings.DEFAULT_PROFILE_PATH,
+            )
+            self.status_message.emit(f"Saved config profile to {saved_path.name}")
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"Failed to save config profile: {exc}")
 
     def _on_load_clicked(self) -> None:
         """Reload tuning parameters from ``config/default_profile.json``.
 
         Description:
-            Calls ``ProfileManager.load`` and syncs all sliders.
+            Calls ``ProfileManager.load`` and syncs all sliders, reporting any
+            malformed JSON or I/O failure cleanly via ``status_message``.
 
         Args:
             None.
@@ -283,7 +350,11 @@ class TuningPanel(QFrame):
         Returns:
             None.
         """
-        loaded = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        try:
+            loaded = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"Failed to load config profile: {exc}")
+            return
         self.apply_profile(loaded)
         self.status_message.emit("Loaded saved config profile")
 

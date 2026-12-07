@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import threading
-import time
 from typing import IO, Optional, Tuple
 
 import cv2
@@ -79,7 +78,6 @@ class RaceRecorder:
         self._frame_size: Optional[Tuple[int, int]] = None
         self._fps: float = settings.DEFAULT_VIDEO_FPS
         self._frame_count: int = 0
-        self._start_monotonic: float = 0.0
 
     @property
     def is_recording(self) -> bool:
@@ -167,7 +165,10 @@ class RaceRecorder:
             tag = (
                 timestamp_tag
                 if timestamp_tag
-                else datetime.now().strftime(settings.RECORDER_TIMESTAMP_FORMAT)
+                else self._unique_timestamp_tag(
+                    prefix=settings.RECORDER_TELEMETRY_PREFIX,
+                    suffix=".csv",
+                )
             )
             raw_path = self._output_dir / f"{settings.RECORDER_RAW_PREFIX}_{tag}.mp4"
             overlay_path = self._output_dir / f"{settings.RECORDER_OVERLAY_PREFIX}_{tag}.mp4"
@@ -193,10 +194,15 @@ class RaceRecorder:
                     f"Failed to open MP4 VideoWriter in {self._output_dir}."
                 )
 
-            csv_file = csv_path.open("w", newline="", encoding="utf-8")
-            csv_writer = csv.writer(csv_file)
-            csv_writer.writerow(settings.RECORDER_CSV_COLUMNS)
-            csv_file.flush()
+            try:
+                csv_file = csv_path.open("w", newline="", encoding="utf-8")
+                csv_writer = csv.writer(csv_file)
+                csv_writer.writerow(settings.RECORDER_CSV_COLUMNS)
+                csv_file.flush()
+            except OSError:
+                raw_writer.release()
+                overlay_writer.release()
+                raise
 
             self._raw_writer = raw_writer
             self._overlay_writer = overlay_writer
@@ -205,7 +211,6 @@ class RaceRecorder:
             self._frame_size = (frame_width, frame_height)
             self._fps = safe_fps
             self._frame_count = 0
-            self._start_monotonic = time.monotonic()
             self._paths = RecordingSessionPaths(
                 raw_video_path=raw_path,
                 overlay_video_path=overlay_path,
@@ -313,13 +318,39 @@ class RaceRecorder:
         tag = (
             timestamp_tag
             if timestamp_tag
-            else datetime.now().strftime(settings.RECORDER_TIMESTAMP_FORMAT)
+            else self._unique_timestamp_tag(
+                prefix=settings.RECORDER_SCREENSHOT_PREFIX,
+                suffix=".png",
+            )
         )
         out_path = self._output_dir / f"{settings.RECORDER_SCREENSHOT_PREFIX}_{tag}.png"
         ok = cv2.imwrite(str(out_path), frame_bgr)
         if not ok:
             raise RuntimeError(f"Failed to write screenshot to {out_path}.")
         return out_path
+
+    def _unique_timestamp_tag(self, prefix: str, suffix: str) -> str:
+        """Generate a timestamp tag guaranteed not to collide with existing files.
+
+        Description:
+            Uses ``RECORDER_TIMESTAMP_FORMAT`` and appends an incrementing numeric
+            suffix only if a file with the same timestamp already exists inside
+            ``self._output_dir`` (e.g., rapid consecutive captures within 1 s).
+
+        Args:
+            prefix (str): Artifact filename prefix (e.g. ``telemetry``).
+            suffix (str): Artifact filename extension including dot (e.g. ``.csv``).
+
+        Returns:
+            str: Collision-free timestamp tag string.
+        """
+        base_tag = datetime.now().strftime(settings.RECORDER_TIMESTAMP_FORMAT)
+        candidate = base_tag
+        counter = 1
+        while (self._output_dir / f"{prefix}_{candidate}{suffix}").exists():
+            candidate = f"{base_tag}_{counter}"
+            counter += 1
+        return candidate
 
     def _close_locked(self) -> None:
         """Release VideoWriters and close CSV file while holding ``self._lock``.

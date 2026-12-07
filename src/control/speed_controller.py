@@ -6,6 +6,7 @@ Description:
     temporary blind-corner occlusion. Never commands reverse in autonomous mode.
 """
 
+import math
 from typing import Optional
 
 from src.config import TunableProfile, settings
@@ -80,8 +81,10 @@ class AdaptiveSpeedController:
         if not lane_detected and not using_turn_memory:
             return settings.LOST_LANE_SPEED_PCT
 
-        err_mag = min(1.0, abs(float(lateral_error)))
-        curv_mag = min(1.0, abs(float(curvature)))
+        raw_err = float(lateral_error)
+        raw_curv = float(curvature)
+        err_mag = 1.0 if not math.isfinite(raw_err) else min(1.0, abs(raw_err))
+        curv_mag = 1.0 if not math.isfinite(raw_curv) else min(1.0, abs(raw_curv))
 
         demand = min(
             1.0,

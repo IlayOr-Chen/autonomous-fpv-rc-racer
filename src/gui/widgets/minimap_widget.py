@@ -40,8 +40,13 @@ class MiniMapWidget(QFrame):
         self.setObjectName("Card")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+        )
+        layout.setSpacing(theme.CARD_SPACING_TIGHT_PX)
 
         title = QLabel("2D BIRD'S-EYE MINI-MAP")
         title.setObjectName("SectionTitle")

@@ -200,7 +200,155 @@ class TestLatestFrameGrabber:
         assert not grabber.is_running
         assert not grabber.is_opened
         assert grabber.read_latest() is None
+        assert grabber.last_error is not None
         assert mock_cap.released
+
+    def test_non_blocking_start_does_not_freeze_caller_thread(self) -> None:
+        """Verify blocking=False returns immediately while capture opens in background.
+
+        Description:
+            Simulates a slow RTSP handshake (0.12 s) and asserts ``start(blocking=False)``
+            returns almost instantaneously without stalling the caller, then
+            delivers frames once the background thread completes connection.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
+
+        def _slow_factory(_source: object) -> MockFastCapture:
+            """Simulate delayed network stream handshake before returning capture.
+
+            Description:
+                Delays capture open to prove caller thread does not block.
+
+            Args:
+                _source (object): Unused stream source identifier.
+
+            Returns:
+                MockFastCapture: Ready mock capture after simulated delay.
+            """
+            time.sleep(0.12)
+            return mock_cap
+
+        grabber = LatestFrameGrabber(
+            source="rtsp://slow-handshake",
+            capture_factory=_slow_factory,
+            reconnect_delay_sec=0.02,
+        )
+        t0 = time.monotonic()
+        started = grabber.start(blocking=False)
+        elapsed_start = time.monotonic() - t0
+        try:
+            assert started is True
+            assert elapsed_start < 0.08
+            deadline = time.monotonic() + 1.0
+            pkt = None
+            while pkt is None and time.monotonic() < deadline:
+                pkt = grabber.read_latest(copy=True)
+                time.sleep(0.01)
+            assert pkt is not None
+            assert grabber.is_opened is True
+            assert grabber.last_error is None
+        finally:
+            grabber.stop()
+
+        assert not grabber.is_running
+        assert mock_cap.released
+
+    def test_stream_drop_triggers_auto_reconnect_and_recovery(self) -> None:
+        """Verify repeated read failures trigger automatic reconnect via reconnect_delay_sec.
+
+        Description:
+            First mock capture fails after 2 frames; second mock capture
+            recovers cleanly. Asserts ``reconnect_attempts >= 1`` and frames
+            continue arriving seamlessly after reconnection.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        class _DroppingCapture(MockFastCapture):
+            """Mock capture that stops yielding frames after a fixed quota.
+
+            Description:
+                Simulates an abrupt WiFi RTSP dropout mid-race.
+            """
+
+            def __init__(self, fail_after: int) -> None:
+                """Initialize dropout threshold counter.
+
+                Description:
+                    Configures how many valid frames emit before failing.
+
+                Args:
+                    fail_after (int): Valid frame count prior to dropout.
+
+                Returns:
+                    None.
+                """
+                super().__init__(opened=True, frame_delay_sec=0.001)
+                self._fail_after = fail_after
+
+            def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+                """Return frames until quota expires, then simulate stream drop.
+
+                Description:
+                    Triggers grabber consecutive-failure reconnect logic.
+
+                Args:
+                    None.
+
+                Returns:
+                    Tuple[bool, Optional[np.ndarray]]: Valid frame or failure.
+                """
+                if self._counter >= self._fail_after:
+                    return (False, None)
+                return super().read()
+
+        first_cap = _DroppingCapture(fail_after=2)
+        second_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
+        attempts = {"count": 0}
+
+        def _recovering_factory(_source: object) -> MockFastCapture:
+            """Return failing capture first, then healthy capture on reconnect.
+
+            Description:
+                Verifies automatic capture replacement after stream loss.
+
+            Args:
+                _source (object): Unused stream identifier.
+
+            Returns:
+                MockFastCapture: Capture instance for this open attempt.
+            """
+            attempts["count"] += 1
+            return first_cap if attempts["count"] == 1 else second_cap
+
+        grabber = LatestFrameGrabber(
+            source="rtsp://flaky-wifi",
+            capture_factory=_recovering_factory,
+            poll_sleep_sec=0.001,
+            reconnect_delay_sec=0.02,
+        )
+        assert grabber.start(blocking=True) is True
+        try:
+            deadline = time.monotonic() + 1.5
+            while grabber.frames_grabbed < 5 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert grabber.reconnect_attempts >= 1
+            assert grabber.frames_grabbed >= 5
+            assert first_cap.released is True
+            assert grabber.is_opened is True
+        finally:
+            grabber.stop()
+
+        assert second_cap.released is True
 
 
 class TestVideoFilePlayer:

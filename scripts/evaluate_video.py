@@ -63,7 +63,7 @@ def evaluate_single_video(
     video_path: Path,
     profile: TunableProfile,
     output_dir: Path,
-    samples_per_video: int = 6,
+    samples_per_video: int = settings.EVAL_DEFAULT_SAMPLES_PER_VIDEO,
 ) -> VideoEvaluationReport:
     """Evaluate one local FPV video headlessly and export diagnostic frames.
 
@@ -95,7 +95,11 @@ def evaluate_single_video(
     total_est = max(1, player.total_frames)
     sample_indices = {
         max(1, int(round(total_est * frac)))
-        for frac in np.linspace(0.08, 0.92, num=max(1, samples_per_video))
+        for frac in np.linspace(
+            settings.EVAL_SAMPLE_START_FRACTION,
+            settings.EVAL_SAMPLE_END_FRACTION,
+            num=max(1, samples_per_video),
+        )
     }
 
     latencies_ms: List[float] = []
@@ -133,7 +137,10 @@ def evaluate_single_video(
             wheel_pct = cmd.wheel_pct
             speed_pct = cmd.speed_pct
             wheel_history.append(wheel_pct)
-            inst_fps = 1000.0 / max(0.1, vision.processing_ms)
+            inst_fps = settings.MS_PER_SECOND / max(
+                settings.EPSILON_MIN_LATENCY_MS,
+                vision.processing_ms,
+            )
 
             need_save = frame_count in sample_indices
             curve_abs = abs(vision.slope.curvature)
@@ -167,7 +174,7 @@ def evaluate_single_video(
         saved_frames += 1
 
     mean_lat = float(np.mean(latencies_ms)) if latencies_ms else 0.0
-    avg_fps = (1000.0 / mean_lat) if mean_lat > 0.0 else 0.0
+    avg_fps = (settings.MS_PER_SECOND / mean_lat) if mean_lat > 0.0 else 0.0
     if len(wheel_history) >= 2:
         stability = float(np.mean(np.abs(np.diff(np.array(wheel_history, dtype=np.float64)))))
     else:
@@ -178,8 +185,8 @@ def evaluate_single_video(
         video_name=video_path.name,
         total_frames=frame_count,
         resolution=resolution,
-        direct_detection_rate_pct=100.0 * float(direct_locks) / denom,
-        effective_tracking_rate_pct=100.0 * float(effective_locks) / denom,
+        direct_detection_rate_pct=settings.PERCENT_SCALE * float(direct_locks) / denom,
+        effective_tracking_rate_pct=settings.PERCENT_SCALE * float(effective_locks) / denom,
         mean_latency_ms=mean_lat,
         avg_fps=avg_fps,
         steering_stability_delta_pct=stability,
@@ -243,7 +250,7 @@ def main() -> int:
     parser.add_argument(
         "--samples",
         type=int,
-        default=6,
+        default=settings.EVAL_DEFAULT_SAMPLES_PER_VIDEO,
         help="Number of evenly spaced diagnostic frames to export per video.",
     )
     args = parser.parse_args()
@@ -260,7 +267,7 @@ def main() -> int:
         f"{'Video':<12} {'Frames':>6} {'Res':>10} {'Direct%':>9} "
         f"{'Track%':>8} {'Lat(ms)':>9} {'FPS':>7} {'Steer d%':>9} {'Saved':>6}"
     )
-    print("-" * 86)
+    print("-" * settings.EVAL_TABLE_RULE_WIDTH)
 
     for vid in videos:
         report = evaluate_single_video(

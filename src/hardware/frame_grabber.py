@@ -100,17 +100,22 @@ class LatestFrameGrabber:
         self._unread_flag: bool = False
         self._frames_grabbed: int = 0
         self._dropped_frames: int = 0
+        self._reconnect_attempts: int = 0
+        self._last_error: Optional[str] = None
         self._source_fps: float = settings.DEFAULT_VIDEO_FPS
         self._is_running: bool = False
         self._is_opened: bool = False
+        self._auto_reconnect: bool = True
 
     @staticmethod
     def _default_capture_factory(source: Union[str, int]) -> cv2.VideoCapture:
-        """Create an OpenCV VideoCapture configured for minimal internal buffering.
+        """Create an OpenCV VideoCapture configured for minimal buffering and safe timeouts.
 
         Description:
-            Instantiates ``cv2.VideoCapture`` and requests a 1-frame internal
-            buffer size to minimize FFmpeg/RTSP latency.
+            Instantiates ``cv2.VideoCapture`` with bounded FFmpeg open/read
+            timeouts for RTSP/network streams so unreachable endpoints fail
+            promptly instead of hanging, and sets a 1-frame internal buffer
+            to minimize latency.
 
         Args:
             source (Union[str, int]): RTSP URL or camera index.
@@ -118,7 +123,21 @@ class LatestFrameGrabber:
         Returns:
             cv2.VideoCapture: Configured OpenCV capture object.
         """
-        cap = cv2.VideoCapture(source)
+        if isinstance(source, str) and hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
+            open_ms = int(round(settings.FRAME_GRABBER_OPEN_TIMEOUT_SEC * settings.MS_PER_SECOND))
+            read_ms = int(round(settings.FRAME_GRABBER_READ_TIMEOUT_SEC * settings.MS_PER_SECOND))
+            params = [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                open_ms,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                read_ms,
+            ]
+            try:
+                cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+            except (TypeError, cv2.error):
+                cap = cv2.VideoCapture(source)
+        else:
+            cap = cv2.VideoCapture(source)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, settings.CAPTURE_BUFFER_SIZE)
         return cap
 
@@ -188,44 +207,83 @@ class LatestFrameGrabber:
         with self._lock:
             return self._dropped_frames
 
-    def start(self) -> bool:
-        """Open the capture stream and launch the latest-frame reader thread.
+    @property
+    def last_error(self) -> Optional[str]:
+        """Return the most recent stream open/read error message, if any.
 
         Description:
-            Opens the underlying capture source, extracts nominal FPS, and
-            starts a daemon thread that drains frames continuously.
+            Allows GUI status banners to surface RTSP connectivity errors
+            cleanly without blocking or crashing the UI thread.
 
         Args:
             None.
 
         Returns:
-            bool: True if the stream opened successfully, False otherwise.
+            Optional[str]: Human-readable error message or None when healthy.
+        """
+        with self._lock:
+            return self._last_error
+
+    @property
+    def reconnect_attempts(self) -> int:
+        """Return the count of automatic stream reconnect attempts performed.
+
+        Description:
+            Exposes recovery telemetry for diagnostics and unit tests.
+
+        Args:
+            None.
+
+        Returns:
+            int: Number of reconnect cycles attempted since ``start()``.
+        """
+        with self._lock:
+            return self._reconnect_attempts
+
+    def start(self, blocking: bool = True) -> bool:
+        """Open the capture stream and launch the latest-frame reader thread.
+
+        Description:
+            When ``blocking=True`` (default), opens the capture source
+            synchronously and returns True only if the stream opened cleanly.
+            When ``blocking=False``, returns immediately and opens/reconnects
+            the RTSP stream inside the background daemon thread so GUI callers
+            never freeze while waiting for WiFi hardware.
+
+        Args:
+            blocking (bool): If True, open capture synchronously before
+                returning; if False, open asynchronously in background thread.
+
+        Returns:
+            bool: True if stream opened (blocking mode) or background thread
+                launched (non-blocking mode); False if synchronous open failed.
         """
         with self._lock:
             if self._is_running:
-                return self._is_opened
+                return self._is_opened if blocking else True
 
-            cap = self._capture_factory(self._source)
-            opened = bool(cap is not None and cap.isOpened())
-            self._capture = cap
-            self._is_opened = opened
-            if not opened:
-                if cap is not None:
-                    cap.release()
-                self._capture = None
-                return False
-
-            reported_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            self._source_fps = (
-                reported_fps if reported_fps > 0.0 else settings.DEFAULT_VIDEO_FPS
-            )
             self._latest_packet = None
             self._unread_flag = False
             self._frames_grabbed = 0
             self._dropped_frames = 0
+            self._reconnect_attempts = 0
+            self._last_error = None
             self._stop_event.clear()
-            self._is_running = True
 
+            if blocking:
+                cap, fps, err_msg = self._open_capture_unlocked()
+                if cap is None:
+                    self._last_error = err_msg
+                    return False
+                self._capture = cap
+                self._source_fps = fps
+                self._last_error = None
+                self._is_opened = True
+            else:
+                self._capture = None
+                self._is_opened = False
+
+            self._is_running = True
             self._thread = threading.Thread(
                 target=self._reader_loop,
                 name="LatestFrameGrabber",
@@ -233,6 +291,45 @@ class LatestFrameGrabber:
             )
             self._thread.start()
             return True
+
+    def _open_capture_unlocked(self) -> tuple[Optional[Any], float, Optional[str]]:
+        """Open the configured capture source and extract nominal FPS without locking.
+
+        Description:
+            Invokes ``self._capture_factory``, validates ``isOpened()``, safely
+            releases failed handles, and returns ``(cap, fps, error_message)``
+            so callers can commit shared fields strictly under ``self._lock``.
+
+        Args:
+            None.
+
+        Returns:
+            tuple[Optional[Any], float, Optional[str]]:
+                ``(opened_capture_or_none, source_fps, error_or_none)``.
+        """
+        cap: Optional[Any] = None
+        try:
+            cap = self._capture_factory(self._source)
+            opened = bool(cap is not None and cap.isOpened())
+        except Exception as exc:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            return (None, settings.DEFAULT_VIDEO_FPS, f"Capture open error: {exc}")
+
+        if not opened:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            return (None, settings.DEFAULT_VIDEO_FPS, f"Unable to open stream: {self._source}")
+
+        reported_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        fps = reported_fps if reported_fps > 0.0 else settings.DEFAULT_VIDEO_FPS
+        return (cap, fps, None)
 
     def read_latest(self, copy: bool = True) -> Optional[FramePacket]:
         """Return only the single newest available frame packet without blocking.
@@ -264,11 +361,13 @@ class LatestFrameGrabber:
         return packet
 
     def stop(self) -> None:
-        """Stop the background grabber thread and release capture resources.
+        """Stop the background grabber thread and release capture resources safely.
 
         Description:
-            Signals thread termination, joins cleanly within timeout, and
-            releases the underlying OpenCV capture handle.
+            Signals thread termination, waits up to ``THREAD_JOIN_TIMEOUT_SEC``,
+            and releases any remaining capture handle only when the reader
+            thread is no longer alive (preventing concurrent C++ ``read()`` /
+            ``release()`` races).
 
         Args:
             None.
@@ -282,25 +381,29 @@ class LatestFrameGrabber:
             thread_to_join = self._thread
             self._thread = None
 
+        thread_alive = False
         if thread_to_join is not None and thread_to_join.is_alive():
             thread_to_join.join(timeout=settings.THREAD_JOIN_TIMEOUT_SEC)
+            thread_alive = thread_to_join.is_alive()
 
         with self._lock:
-            if self._capture is not None:
+            if not thread_alive and self._capture is not None:
                 try:
                     self._capture.release()
                 except Exception:
                     pass
-            self._capture = None
+                self._capture = None
             self._is_running = False
             self._is_opened = False
 
     def _reader_loop(self) -> None:
-        """Continuously grab frames and keep only the newest one in memory.
+        """Continuously grab frames, drop stale ones, and auto-reconnect on drop.
 
         Description:
-            Drains the underlying stream as fast as frames arrive, replacing
-            any unread stale frame and updating dropped-frame telemetry.
+            Owns the capture handle throughout its lifetime so ``cap.read()``
+            and ``cap.release()`` execute strictly on this single thread.
+            When the stream disconnects or fails to open in async mode, waits
+            ``reconnect_delay_sec`` and retries cleanly until stopped.
 
         Args:
             None.
@@ -308,28 +411,85 @@ class LatestFrameGrabber:
         Returns:
             None.
         """
-        while not self._stop_event.is_set():
-            cap = self._capture
-            if cap is None:
-                break
+        with self._lock:
+            cap: Optional[Any] = self._capture
 
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                self._stop_event.wait(timeout=self._poll_sleep_sec)
-                continue
+        consecutive_fails = 0
+        try:
+            while not self._stop_event.is_set():
+                if cap is None:
+                    opened_cap, opened_fps, err_msg = self._open_capture_unlocked()
+                    with self._lock:
+                        self._capture = opened_cap
+                        self._is_opened = opened_cap is not None
+                        if opened_cap is None:
+                            self._reconnect_attempts += 1
+                            self._last_error = err_msg
+                        else:
+                            self._source_fps = opened_fps
+                            self._last_error = None
+                    if opened_cap is None:
+                        self._stop_event.wait(timeout=self._reconnect_delay_sec)
+                        continue
+                    cap = opened_cap
+                    consecutive_fails = 0
 
-            now = time.monotonic()
+                try:
+                    ret, frame = cap.read()
+                except Exception as exc:
+                    ret, frame = False, None
+                    with self._lock:
+                        self._last_error = f"Capture read error: {exc}"
+
+                if not ret or frame is None:
+                    consecutive_fails += 1
+                    if (
+                        self._auto_reconnect
+                        and consecutive_fails >= settings.FRAME_GRABBER_MAX_CONSECUTIVE_FAILS
+                    ):
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        cap = None
+                        with self._lock:
+                            self._capture = None
+                            self._is_opened = False
+                            self._reconnect_attempts += 1
+                            self._last_error = (
+                                f"Stream interrupted ({self._source}); reconnecting..."
+                            )
+                        self._stop_event.wait(timeout=self._reconnect_delay_sec)
+                    else:
+                        self._stop_event.wait(timeout=self._poll_sleep_sec)
+                    continue
+
+                consecutive_fails = 0
+                now = time.monotonic()
+                with self._lock:
+                    if self._unread_flag:
+                        self._dropped_frames += 1
+                    self._frames_grabbed += 1
+                    self._latest_packet = FramePacket(
+                        frame=frame,
+                        timestamp=now,
+                        frame_id=self._frames_grabbed,
+                        source_fps=self._source_fps,
+                    )
+                    self._unread_flag = True
+                    self._is_opened = True
+                    self._last_error = None
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
             with self._lock:
-                if self._unread_flag:
-                    self._dropped_frames += 1
-                self._frames_grabbed += 1
-                self._latest_packet = FramePacket(
-                    frame=frame,
-                    timestamp=now,
-                    frame_id=self._frames_grabbed,
-                    source_fps=self._source_fps,
-                )
-                self._unread_flag = True
+                if self._capture is cap:
+                    self._capture = None
+                self._is_opened = False
+                self._is_running = False
 
     def __enter__(self) -> "LatestFrameGrabber":
         """Start the frame grabber on context entry.

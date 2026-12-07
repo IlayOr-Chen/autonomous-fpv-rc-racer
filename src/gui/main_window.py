@@ -113,6 +113,9 @@ class MissionControlWindow(QMainWindow):
         self._last_raw_frame: Optional[np.ndarray] = None
         self._last_overlay_frame: Optional[np.ndarray] = None
         self._last_source_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._last_live_frame_id: int = 0
+        self._last_live_frame_mono: float = time.monotonic()
+        self._live_watchdog_tripped: bool = False
         self._last_command: ControlCommand = ControlCommand(
             wheel_pct=settings.WHEEL_PERCENT_CENTER,
             speed_pct=settings.SPEED_PERCENT_MIN,
@@ -204,21 +207,31 @@ class MissionControlWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QHBoxLayout(central)
-        main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(12)
+        main_layout.setContentsMargins(
+            theme.WINDOW_MARGIN_PX,
+            theme.WINDOW_MARGIN_PX,
+            theme.WINDOW_MARGIN_PX,
+            theme.WINDOW_MARGIN_PX,
+        )
+        main_layout.setSpacing(theme.WINDOW_SPACING_PX)
 
         # ======================================================================
         # LEFT PRIMARY VIEWPORT & CONTROL DECK
         # ======================================================================
         left_col = QVBoxLayout()
-        left_col.setSpacing(10)
+        left_col.setSpacing(theme.LEFT_COL_SPACING_PX)
 
         # Top Source & Theme / Video / RTSP Bar
         source_card = QFrame()
         source_card.setObjectName("Card")
         source_layout = QHBoxLayout(source_card)
-        source_layout.setContentsMargins(10, 8, 10, 8)
-        source_layout.setSpacing(8)
+        source_layout.setContentsMargins(
+            theme.BAR_MARGIN_H_PX,
+            theme.BAR_MARGIN_V_PX,
+            theme.BAR_MARGIN_H_PX,
+            theme.BAR_MARGIN_V_PX,
+        )
+        source_layout.setSpacing(theme.BAR_SPACING_PX)
 
         src_lbl = QLabel("SOURCE:")
         src_lbl.setObjectName("SectionTitle")
@@ -236,7 +249,7 @@ class MissionControlWindow(QMainWindow):
         self._video_combo.currentTextChanged.connect(self._on_video_selected)
 
         self._rtsp_input = QLineEdit(settings.DEFAULT_RTSP_URL)
-        self._rtsp_input.setPlaceholderText("rtsp://172.16.11.1/live/ch00_1")
+        self._rtsp_input.setPlaceholderText(settings.DEFAULT_RTSP_URL)
         self._connect_live_btn = QPushButton("Reconnect")
         self._connect_live_btn.clicked.connect(self._reconnect_live_rc)
 
@@ -260,11 +273,21 @@ class MissionControlWindow(QMainWindow):
         video_frame = QFrame()
         video_frame.setObjectName("Card")
         video_box = QVBoxLayout(video_frame)
-        video_box.setContentsMargins(6, 6, 6, 6)
+        video_box.setContentsMargins(
+            theme.VIDEO_FRAME_MARGIN_PX,
+            theme.VIDEO_FRAME_MARGIN_PX,
+            theme.VIDEO_FRAME_MARGIN_PX,
+            theme.VIDEO_FRAME_MARGIN_PX,
+        )
         self._video_label = QLabel("Initializing FPV Feed...")
         self._video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._video_label.setMinimumSize(640, 460)
-        self._video_label.setStyleSheet("background-color: #05080F; border-radius: 6px;")
+        self._video_label.setMinimumSize(
+            settings.GUI_VIDEO_MIN_WIDTH,
+            settings.GUI_VIDEO_MIN_HEIGHT,
+        )
+        self._video_label.setStyleSheet(
+            f"background-color: {theme.BG_VIEWPORT}; border-radius: 6px;"
+        )
         video_box.addWidget(self._video_label, stretch=1)
         left_col.addWidget(video_frame, stretch=1)
 
@@ -272,11 +295,16 @@ class MissionControlWindow(QMainWindow):
         action_card = QFrame()
         action_card.setObjectName("Card")
         action_vbox = QVBoxLayout(action_card)
-        action_vbox.setContentsMargins(10, 8, 10, 8)
-        action_vbox.setSpacing(8)
+        action_vbox.setContentsMargins(
+            theme.BAR_MARGIN_H_PX,
+            theme.BAR_MARGIN_V_PX,
+            theme.BAR_MARGIN_H_PX,
+            theme.BAR_MARGIN_V_PX,
+        )
+        action_vbox.setSpacing(theme.BAR_SPACING_PX)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        row1.setSpacing(theme.BAR_SPACING_PX)
         self._mode_btn = QPushButton("MODE: AUTONOMOUS (M)")
         self._mode_btn.clicked.connect(self.toggle_driving_mode)
         self._play_pause_btn = QPushButton("Pause")
@@ -298,7 +326,7 @@ class MissionControlWindow(QMainWindow):
         action_vbox.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.setSpacing(8)
+        row2.setSpacing(theme.BAR_SPACING_PX)
         self._record_btn = QPushButton("RECORD RACE (Raw + Overlay + CSV)")
         self._record_btn.clicked.connect(self.toggle_recording)
         self._screenshot_btn = QPushButton("Screenshot")
@@ -333,8 +361,8 @@ class MissionControlWindow(QMainWindow):
 
         sidebar_container = QWidget()
         sidebar_layout = QVBoxLayout(sidebar_container)
-        sidebar_layout.setContentsMargins(0, 0, 4, 0)
-        sidebar_layout.setSpacing(10)
+        sidebar_layout.setContentsMargins(0, 0, theme.SIDEBAR_RIGHT_MARGIN_PX, 0)
+        sidebar_layout.setSpacing(theme.SIDEBAR_SPACING_PX)
 
         self._telemetry_panel = TelemetryPanel()
         self._gauge_widget = SteeringWheelGaugeWidget()
@@ -565,15 +593,21 @@ class MissionControlWindow(QMainWindow):
             return
 
         h, w = self._last_raw_frame.shape[:2]
-        paths = self._recorder.start(
-            frame_width=w,
-            frame_height=h,
-            fps=self._last_source_fps,
-        )
+        try:
+            paths = self._recorder.start(
+                frame_width=w,
+                frame_height=h,
+                fps=self._last_source_fps,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._set_status(f"Unable to start recording: {exc}")
+            return
+
         self._record_btn.setObjectName("RecordActiveButton")
         self._record_btn.setText("STOP RECORDING")
         self._record_btn.setStyleSheet(
-            f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; color: #FEF2F2;"
+            f"background-color: {theme.BG_MODE_STOP}; "
+            f"border: 1px solid {theme.ACCENT_RED}; color: {theme.TEXT_MODE_STOP};"
         )
         self._telemetry_panel.update_badges(self._autopilot.mode, is_recording=True)
         self._set_status(f"Recording race -> {paths.telemetry_csv_path.name}")
@@ -594,7 +628,11 @@ class MissionControlWindow(QMainWindow):
         if target is None:
             self._set_status("No frame available to capture")
             return None
-        path = self._recorder.save_screenshot(target)
+        try:
+            path = self._recorder.save_screenshot(target)
+        except (OSError, RuntimeError) as exc:
+            self._set_status(f"Screenshot failed: {exc}")
+            return None
         self._set_status(f"Screenshot saved: {path.name}")
         return path
 
@@ -616,10 +654,14 @@ class MissionControlWindow(QMainWindow):
             None.
         """
         now = time.monotonic()
-        wall_dt = max(1e-3, min(0.1, now - self._last_tick_mono))
+        wall_dt = max(
+            settings.GUI_TICK_MIN_DT_SEC,
+            min(settings.GUI_TICK_MAX_DT_SEC, now - self._last_tick_mono),
+        )
         self._last_tick_mono = now
         inst_fps = 1.0 / wall_dt
-        self._smoothed_fps = 0.85 * self._smoothed_fps + 0.15 * inst_fps
+        fps_alpha = settings.GUI_FPS_SMOOTH_ALPHA
+        self._smoothed_fps = (1.0 - fps_alpha) * self._smoothed_fps + fps_alpha * inst_fps
 
         if self._active_source == settings.SOURCE_SIMULATION:
             self._render_current_sim_frame(step_sim=not self._sim_paused)
@@ -630,28 +672,107 @@ class MissionControlWindow(QMainWindow):
                     if pkt is not None:
                         self._last_source_fps = pkt.source_fps
                         self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+                    else:
+                        self._video_player.pause()
+                        self._play_pause_btn.setText("Play")
+                        self._set_status("Video playback finished — click Replay or enable Loop")
         elif self._active_source == settings.SOURCE_LIVE_RC_CAR:
-            if self._live_grabber is not None and self._live_grabber.is_running:
-                pkt = self._live_grabber.read_latest(copy=True)
-                if pkt is not None:
-                    self._last_source_fps = pkt.source_fps
-                    self._process_external_frame(pkt.frame, dt=wall_dt, drive_live_car=True)
+            self._tick_live_rc_source(now=now, wall_dt=wall_dt)
 
-    def _render_current_sim_frame(self, step_sim: bool) -> None:
-        """Run one Vision -> Autopilot -> SimCarInterface -> AR Overlay cycle.
+    def _tick_live_rc_source(self, now: float, wall_dt: float) -> None:
+        """Process fresh live RTSP frames or enforce manual/watchdog safety.
 
         Description:
-            Feeds the simulator's FPV image through the exact same vision and
-            control stack used on the physical car, updates gauges, 2D mini-map,
-            60s timer, and optional race recorder.
+            Deduplicates incoming RTSP frames by ``frame_id`` so recordings do
+            not duplicate frames when the UI timer ticks faster than camera FPS.
+            Allows manual ``WASD`` driving over UDP even while RTSP connects,
+            and enforces a stale-frame safety watchdog in ``AUTONOMOUS`` mode
+            so a frozen WiFi stream immediately commands neutral stop+center.
 
         Args:
-            step_sim (bool): When True, advances simulator physics by ``SIM_DT_SEC``.
+            now (float): Current monotonic timestamp in seconds.
+            wall_dt (float): Elapsed time since previous tick in seconds.
 
         Returns:
             None.
         """
-        raw_fpv = self._last_sim_snapshot.fpv_frame
+        pkt = (
+            self._live_grabber.read_latest(copy=True)
+            if self._live_grabber is not None
+            else None
+        )
+        if pkt is not None and pkt.frame_id != self._last_live_frame_id:
+            self._last_live_frame_id = pkt.frame_id
+            self._last_live_frame_mono = now
+            self._live_watchdog_tripped = False
+            self._last_source_fps = pkt.source_fps
+            self._process_external_frame(pkt.frame, dt=wall_dt, drive_live_car=True)
+            return
+
+        # No new RTSP frame this tick: surface offline/reconnecting status cleanly
+        if self._live_grabber is not None and not self._live_grabber.is_opened:
+            err = self._live_grabber.last_error
+            rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
+            if err:
+                self._video_label.setText(
+                    f"Live RTSP Stream Offline\n({rtsp_url})\n"
+                    "Connect laptop to RC Car WiFi — auto-retrying..."
+                )
+
+        # Manual UDP driving works seamlessly even while video stream is offline
+        if self._autopilot.mode == settings.MODE_MANUAL:
+            cmd = self._autopilot.compute_command(
+                vision=None,
+                dt=wall_dt,
+                manual_input=self._manual_keys,
+            )
+            self._last_command = cmd
+            if self._rc_driver is not None and self._rc_driver.is_connected:
+                self._autopilot.apply_to_car(self._rc_driver, cmd)
+            self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
+            return
+
+        # Stale-frame safety watchdog in AUTONOMOUS mode prevents blind driving
+        if (
+            self._autopilot.mode == settings.MODE_AUTONOMOUS
+            and (now - self._last_live_frame_mono) >= settings.LIVE_STREAM_WATCHDOG_TIMEOUT_SEC
+        ):
+            safe_cmd = ControlCommand(
+                wheel_pct=settings.WHEEL_PERCENT_CENTER,
+                speed_pct=settings.SPEED_PERCENT_MIN,
+                mode=settings.MODE_AUTONOMOUS,
+            )
+            self._last_command = safe_cmd
+            if self._rc_driver is not None and self._rc_driver.is_connected:
+                self._autopilot.apply_to_car(self._rc_driver, safe_cmd)
+            self._gauge_widget.update_controls(safe_cmd.wheel_pct, safe_cmd.speed_pct)
+            if not self._live_watchdog_tripped:
+                self._live_watchdog_tripped = True
+                self._set_status(
+                    "RTSP frame timeout — holding safe STOP (Wheel: 50%, Speed: 0%)"
+                )
+
+    def _render_current_sim_frame(self, step_sim: bool) -> None:
+        """Run one Vision -> Autopilot -> AR Overlay -> SimCarInterface cycle.
+
+        Description:
+            Executes a single vision pass per frame so raw image, yellow AR
+            centerline, and logged ``wheel,speed`` command stay causally
+            synchronized on the exact same simulation frame. Only writes to
+            ``RaceRecorder`` when simulation time advances (``step_sim=True``)
+            so pausing never records duplicate frozen frames.
+
+        Args:
+            step_sim (bool): When True, applies control, records frame if active,
+                and advances simulator physics by ``SIM_DT_SEC``.
+
+        Returns:
+            None.
+        """
+        current_snap = self._last_sim_snapshot
+        raw_fpv = current_snap.fpv_frame
+        state = current_snap.state
+
         vision = self._vision.process(raw_fpv)
         cmd = self._autopilot.compute_command(
             vision=vision,
@@ -660,13 +781,6 @@ class MissionControlWindow(QMainWindow):
         )
         self._last_command = cmd
 
-        if step_sim:
-            self._autopilot.apply_to_car(self._sim, cmd)
-            self._last_sim_snapshot = self._sim.step(dt=settings.SIM_DT_SEC)
-            raw_fpv = self._last_sim_snapshot.fpv_frame
-            vision = self._vision.process(raw_fpv)
-
-        state = self._last_sim_snapshot.state
         overlay = self._renderer.render(
             frame_bgr=raw_fpv,
             vision=vision,
@@ -687,8 +801,13 @@ class MissionControlWindow(QMainWindow):
             off_track_count=state.off_track_violations,
             best_lap_sec=state.best_lap_time_sec,
             elapsed_for_csv=state.elapsed_time_sec if step_sim else None,
+            record_frame=step_sim,
         )
-        self._minimap_widget.update_minimap(self._last_sim_snapshot.minimap_frame)
+        self._minimap_widget.update_minimap(current_snap.minimap_frame)
+
+        if step_sim:
+            self._autopilot.apply_to_car(self._sim, cmd)
+            self._last_sim_snapshot = self._sim.step(dt=settings.SIM_DT_SEC)
 
     def _process_external_frame(
         self,
@@ -755,6 +874,7 @@ class MissionControlWindow(QMainWindow):
         off_track_count: int,
         best_lap_sec: Optional[float],
         elapsed_for_csv: Optional[float],
+        record_frame: bool = True,
     ) -> None:
         """Push annotated overlay to QLabel, update sidebar widgets, and record frame.
 
@@ -771,6 +891,7 @@ class MissionControlWindow(QMainWindow):
             off_track_count (int): Off-track violations.
             best_lap_sec (Optional[float]): Best lap duration.
             elapsed_for_csv (Optional[float]): Optional explicit CSV timestamp.
+            record_frame (bool): When True and recorder is active, writes this frame.
 
         Returns:
             None.
@@ -778,7 +899,7 @@ class MissionControlWindow(QMainWindow):
         self._last_raw_frame = raw_frame
         self._last_overlay_frame = overlay_frame
 
-        if self._recorder.is_recording:
+        if record_frame and self._recorder.is_recording:
             self._recorder.write_frame(
                 raw_frame_bgr=raw_frame,
                 overlay_frame_bgr=overlay_frame,
@@ -800,9 +921,9 @@ class MissionControlWindow(QMainWindow):
 
         self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
         pol_short = (
-            "DARK/LIGHT"
+            "D/L"
             if vision.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
-            else "LIGHT/DARK"
+            else "L/D"
         )
         prefix = "AUTO" if vision.polarity_setting == settings.POLARITY_AUTO else "MAN"
         self._telemetry_panel.update_metrics(
@@ -885,6 +1006,7 @@ class MissionControlWindow(QMainWindow):
 
         player = VideoFilePlayer(file_path_str, loop=self._loop_chk.isChecked())
         if not player.open():
+            self._video_label.setText(f"Failed to open video:\n{Path(file_path_str).name}")
             self._set_status(f"Failed to open video: {file_path_str}")
             return
 
@@ -902,7 +1024,9 @@ class MissionControlWindow(QMainWindow):
         """Connect zero-lag ``LatestFrameGrabber`` (RTSP) and ``RCCarDriver`` (UDP).
 
         Description:
-            Gracefully handles unreachable WiFi RC cars without crashing the GUI.
+            Launches ``LatestFrameGrabber`` asynchronously (``blocking=False``)
+            so the Qt UI thread NEVER freezes while negotiating RTSP over WiFi,
+            and surfaces clean offline/reconnecting feedback automatically.
 
         Args:
             None.
@@ -917,16 +1041,18 @@ class MissionControlWindow(QMainWindow):
         driver.connect()
         self._rc_driver = driver
 
+        self._last_live_frame_id = 0
+        self._last_live_frame_mono = time.monotonic()
+        self._live_watchdog_tripped = False
+
         grabber = LatestFrameGrabber(source=rtsp_url)
-        opened = grabber.start()
+        grabber.start(blocking=False)
         self._live_grabber = grabber
-        if opened:
-            self._set_status(f"Connected to Live RC Car RTSP ({rtsp_url}) & UDP 20Hz")
-        else:
-            self._video_label.setText(
-                f"Live RTSP Stream Offline\n({rtsp_url})\nConnect to RC Car WiFi and click Reconnect"
-            )
-            self._set_status("UDP ready (MANUAL); RTSP stream unreachable — check RC Car WiFi")
+        self._video_label.setText(
+            f"Connecting to Live RTSP Stream...\n({rtsp_url})\n"
+            "UDP 20 Hz ready in MANUAL mode — connect laptop to RC Car WiFi"
+        )
+        self._set_status(f"Connecting to Live RC Car RTSP ({rtsp_url}) & UDP 20Hz (MANUAL)")
 
     def _teardown_non_sim_sources(self) -> None:
         """Safely release VideoFilePlayer, LatestFrameGrabber, and RCCarDriver.
@@ -1026,17 +1152,20 @@ class MissionControlWindow(QMainWindow):
         if mode == settings.MODE_AUTONOMOUS:
             self._mode_btn.setText("MODE: AUTONOMOUS (M)")
             self._mode_btn.setStyleSheet(
-                f"background-color: #064E3B; border: 1px solid {theme.ACCENT_GREEN}; color: #ECFDF5;"
+                f"background-color: {theme.BG_MODE_AUTO}; "
+                f"border: 1px solid {theme.ACCENT_GREEN}; color: {theme.TEXT_MODE_AUTO};"
             )
         elif mode == settings.MODE_MANUAL:
             self._mode_btn.setText("MODE: MANUAL [WASD] (M)")
             self._mode_btn.setStyleSheet(
-                f"background-color: #78350F; border: 1px solid {theme.ACCENT_AMBER}; color: #FFFBEB;"
+                f"background-color: {theme.BG_MODE_MANUAL}; "
+                f"border: 1px solid {theme.ACCENT_AMBER}; color: {theme.TEXT_MODE_MANUAL};"
             )
         else:
             self._mode_btn.setText("STOPPED — Click to Resume MANUAL")
             self._mode_btn.setStyleSheet(
-                f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; color: #FEF2F2;"
+                f"background-color: {theme.BG_MODE_STOP}; "
+                f"border: 1px solid {theme.ACCENT_RED}; color: {theme.TEXT_MODE_STOP};"
             )
         self._telemetry_panel.update_badges(mode, is_recording=self._recorder.is_recording)
 
@@ -1069,6 +1198,10 @@ class MissionControlWindow(QMainWindow):
         Returns:
             bool: True if event was consumed, False to propagate normally.
         """
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._manual_keys = ManualInputState()
+            return super().eventFilter(watched, event)
+
         if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return super().eventFilter(watched, event)
 
@@ -1084,8 +1217,9 @@ class MissionControlWindow(QMainWindow):
         key = event.key()
         is_press = event.type() == QEvent.Type.KeyPress
 
-        if is_press and key in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
-            self.trigger_emergency_stop()
+        if key in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
+            if is_press:
+                self.trigger_emergency_stop()
             return True
 
         if is_press and not event.isAutoRepeat() and key == Qt.Key.Key_M:

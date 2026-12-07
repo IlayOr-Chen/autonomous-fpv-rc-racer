@@ -188,3 +188,41 @@ class TestRaceRecorder:
         assert shot_path.name == "screenshot_snap1.png"
         loaded = cv2.imread(str(shot_path))
         assert loaded is not None and loaded.shape == (64, 96, 3)
+
+    def test_rapid_consecutive_captures_avoid_filename_collisions(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify rapid same-second recordings and screenshots produce unique files.
+
+        Description:
+            Starts two sequential recording sessions and saves two screenshots
+            within the same second without explicit tags, asserting no file is
+            overwritten and all videos and CSVs remain valid.
+
+        Args:
+            tmp_path (Path): Pytest temporary directory fixture.
+
+        Returns:
+            None.
+        """
+        rec = RaceRecorder(output_dir=tmp_path)
+        frame = np.full((120, 160, 3), 150, dtype=np.uint8)
+
+        p1 = rec.start(frame_width=160, frame_height=120, fps=30.0)
+        assert rec.write_frame(frame, frame, 50.0, 40.0)
+        rec.stop()
+
+        p2 = rec.start(frame_width=160, frame_height=120, fps=30.0)
+        assert rec.write_frame(frame, frame, 55.0, 45.0)
+        rec.stop()
+
+        assert p1.telemetry_csv_path != p2.telemetry_csv_path
+        assert p1.raw_video_path.exists() and p2.raw_video_path.exists()
+        assert _count_video_frames(p1.raw_video_path) == 1
+        assert _count_video_frames(p2.raw_video_path) == 1
+
+        s1 = rec.save_screenshot(frame)
+        s2 = rec.save_screenshot(frame)
+        assert s1 != s2
+        assert s1.exists() and s2.exists()

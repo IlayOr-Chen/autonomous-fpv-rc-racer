@@ -40,8 +40,13 @@ class TelemetryPanel(QFrame):
         self.setObjectName("Card")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+        )
+        layout.setSpacing(theme.CARD_SPACING_NORMAL_PX)
 
         title = QLabel("RACE STATUS & TELEMETRY")
         title.setObjectName("SectionTitle")
@@ -49,7 +54,7 @@ class TelemetryPanel(QFrame):
 
         # Status badges row
         badge_row = QHBoxLayout()
-        badge_row.setSpacing(8)
+        badge_row.setSpacing(theme.CARD_SPACING_NORMAL_PX)
         self._mode_badge = QLabel(settings.MODE_AUTONOMOUS)
         self._mode_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._rec_badge = QLabel("STANDBY")
@@ -60,8 +65,8 @@ class TelemetryPanel(QFrame):
 
         # Metric grid
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(theme.METRIC_GRID_H_SPACING_PX)
+        grid.setVerticalSpacing(theme.METRIC_GRID_V_SPACING_PX)
 
         self._timer_val = self._add_metric(grid, 0, 0, "RACE TIMER", "60.0 s")
         self._laps_val = self._add_metric(grid, 0, 1, "LAPS", "0")
@@ -101,14 +106,19 @@ class TelemetryPanel(QFrame):
             f"background-color: {theme.BG_CARD}; border-radius: 6px; padding: 4px;"
         )
         vbox = QVBoxLayout(cell)
-        vbox.setContentsMargins(6, 4, 6, 4)
+        vbox.setContentsMargins(
+            theme.METRIC_CELL_MARGIN_H_PX,
+            theme.METRIC_CELL_MARGIN_V_PX,
+            theme.METRIC_CELL_MARGIN_H_PX,
+            theme.METRIC_CELL_MARGIN_V_PX,
+        )
         vbox.setSpacing(1)
 
         lbl = QLabel(label_text)
         lbl.setObjectName("MetricLabel")
         val = QLabel(initial_val)
         val.setStyleSheet(
-            f"color: {theme.TEXT_PRIMARY}; font-size: 13px; font-weight: 700; background: transparent;"
+            f"color: {theme.TEXT_PRIMARY}; font-size: 12px; font-weight: 700; background: transparent;"
         )
         vbox.addWidget(lbl)
         vbox.addWidget(val)
@@ -130,23 +140,23 @@ class TelemetryPanel(QFrame):
             None.
         """
         if mode == settings.MODE_AUTONOMOUS:
-            bg, border = "#064E3B", theme.ACCENT_GREEN
+            bg, border = theme.BG_MODE_AUTO, theme.ACCENT_GREEN
         elif mode == settings.MODE_MANUAL:
-            bg, border = "#78350F", theme.ACCENT_AMBER
+            bg, border = theme.BG_MODE_MANUAL, theme.ACCENT_AMBER
         else:
-            bg, border = "#7F1D1D", theme.ACCENT_RED
+            bg, border = theme.BG_MODE_STOP, theme.ACCENT_RED
 
         self._mode_badge.setText(mode)
         self._mode_badge.setStyleSheet(
             f"background-color: {bg}; border: 1px solid {border}; "
-            f"border-radius: 6px; padding: 5px; font-weight: 800; color: #FFFFFF;"
+            f"border-radius: 6px; padding: 5px; font-weight: 800; color: {theme.TEXT_WHITE};"
         )
 
         if is_recording:
             self._rec_badge.setText("RECORDING")
             self._rec_badge.setStyleSheet(
-                f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; "
-                "border-radius: 6px; padding: 5px; font-weight: 800; color: #FEF2F2;"
+                f"background-color: {theme.BG_MODE_STOP}; border: 1px solid {theme.ACCENT_RED}; "
+                f"border-radius: 6px; padding: 5px; font-weight: 800; color: {theme.TEXT_MODE_STOP};"
             )
         else:
             self._rec_badge.setText("REC: IDLE")

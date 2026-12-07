@@ -118,7 +118,7 @@ class ColorAgnosticPreprocessor:
 
         roi_gray_raw = (
             cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-            if roi_bgr.ndim == 3
+            if roi_bgr.ndim == settings.BGR_CHANNEL_COUNT
             else roi_bgr.copy()
         )
         blur_k = settings.GAUSSIAN_BLUR_KERNEL_SIZE
@@ -254,12 +254,18 @@ class ColorAgnosticPreprocessor:
             ),
         )
         # Perform heavy morphological closing & connected components at half-scale for 2x+ FPS
-        small_w = max(32, int(round(roi_w * settings.ROAD_MASK_DOWNSCALE)))
-        small_h = max(16, int(round(roi_h * settings.ROAD_MASK_DOWNSCALE)))
+        small_w = max(
+            settings.ROAD_MASK_MIN_DOWNSCALE_W,
+            int(round(roi_w * settings.ROAD_MASK_DOWNSCALE)),
+        )
+        small_h = max(
+            settings.ROAD_MASK_MIN_DOWNSCALE_H,
+            int(round(roi_h * settings.ROAD_MASK_DOWNSCALE)),
+        )
         small_gray = cv2.resize(roi_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
         diff = np.abs(small_gray.astype(np.float32) - road_luma)
-        surface_candidates = (diff <= tolerance).astype(np.uint8) * 255
+        surface_candidates = (diff <= tolerance).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
         # Bridge thin lane markings inside the mat without merging across wide floor gaps
         bridged = cv2.morphologyEx(
@@ -270,10 +276,10 @@ class ColorAgnosticPreprocessor:
 
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
             bridged,
-            connectivity=8,
+            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
         )
         if num_labels <= 1:
-            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
 
         anchor_y0 = int(small_h * settings.ROAD_ANCHOR_Y_START_RATIO)
         anchor_x0 = int(small_w * settings.ROAD_ANCHOR_X_START_RATIO)
@@ -282,13 +288,17 @@ class ColorAgnosticPreprocessor:
         anchor_labels = anchor_labels[anchor_labels > 0]
 
         if anchor_labels.size == 0:
-            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
 
         # Keep the dominant connected mat component anchored directly in front of the car
         dominant_label = int(
             max(anchor_labels, key=lambda lbl: int(stats[int(lbl), cv2.CC_STAT_AREA]))
         )
-        road_small = np.where(labels == dominant_label, 255, 0).astype(np.uint8)
+        road_small = np.where(
+            labels == dominant_label,
+            settings.BINARY_MASK_MAX_VAL,
+            0,
+        ).astype(np.uint8)
 
         # Gently erode internal mat-to-floor perimeter to suppress outer foam shadow edges
         # while preserving pixels touching the bottom/side frame edges
@@ -306,7 +316,7 @@ class ColorAgnosticPreprocessor:
 
         area_ratio = float(np.count_nonzero(road_small)) / float(max(1, small_h * small_w))
         if area_ratio < settings.MIN_ROAD_MASK_AREA_RATIO:
-            return np.full((roi_h, roi_w), 255, dtype=np.uint8)
+            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
 
         return cv2.resize(road_small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
 
@@ -340,7 +350,7 @@ class ColorAgnosticPreprocessor:
         grad_mag = cv2.magnitude(sobel_x, sobel_y)
         sobel_bin = np.where(
             grad_mag >= float(settings.SOBEL_MAGNITUDE_THRESHOLD),
-            255,
+            settings.BINARY_MASK_MAX_VAL,
             0,
         ).astype(np.uint8)
         canny_bin = cv2.Canny(
@@ -389,7 +399,7 @@ class ColorAgnosticPreprocessor:
 
         adaptive_mask = cv2.adaptiveThreshold(
             working_clahe,
-            255,
+            settings.BINARY_MASK_MAX_VAL,
             cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
             cv2.THRESH_BINARY_INV,
             self._profile.adaptive_block_size,
@@ -398,21 +408,15 @@ class ColorAgnosticPreprocessor:
 
         contrast_gate = np.where(
             relative_contrast >= settings.MIN_RELATIVE_CONTRAST,
-            255,
+            settings.BINARY_MASK_MAX_VAL,
             0,
         ).astype(np.uint8)
 
-        # Markings must stand out locally (adaptive) AND differ meaningfully from road surface
-        # OR be backed by both adaptive contrast and strong gradient edge energy
+        # Markings must stand out locally (adaptive) AND differ meaningfully from the road surface
         strong_markings = cv2.bitwise_and(adaptive_mask, contrast_gate)
-        edge_supported = cv2.bitwise_and(adaptive_mask, edge_mask)
-        fused = cv2.bitwise_or(
-            strong_markings,
-            cv2.bitwise_and(edge_supported, contrast_gate),
-        )
 
         # Restrict strictly to the isolated road mat surface
-        masked = cv2.bitwise_and(fused, road_mask)
+        masked = cv2.bitwise_and(strong_markings, road_mask)
 
         # Clean isolated dust speckles and close minor dash fractures
         cleaned = cv2.morphologyEx(masked, cv2.MORPH_OPEN, self._open_kernel)

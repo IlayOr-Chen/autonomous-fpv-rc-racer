@@ -84,7 +84,7 @@ class FPVSimulatorRenderer:
 
         # Ray downward depression angle below horizontal
         ray_angle = np.arctan((grid_y - cy) / fy) + pitch
-        tan_angle = np.maximum(np.tan(ray_angle), 1e-4)
+        tan_angle = np.maximum(np.tan(ray_angle), settings.SIM_MIN_RAY_TAN)
 
         forward_m = cam_h / tan_angle
         # Clip extreme horizon rays cleanly to far plane
@@ -214,12 +214,30 @@ class FPVSimulatorRenderer:
 
         # Live car marker + heading arrow
         cx, cy = _to_mm(state.x_m, state.y_m)
-        arrow_len = 14.0
+        arrow_len = settings.SIM_MINIMAP_ARROW_LEN_PX
         tip_x = int(round(cx + math.cos(state.yaw_rad) * arrow_len))
         tip_y = int(round(cy + math.sin(state.yaw_rad) * arrow_len))
-        car_color = (45, 60, 255) if state.is_off_track else settings.COLOR_YELLOW_CENTER_BGR
-        cv2.circle(canvas, (cx, cy), 6, (15, 18, 24), -1, cv2.LINE_AA)
-        cv2.circle(canvas, (cx, cy), 4, car_color, -1, cv2.LINE_AA)
+        car_color = (
+            settings.COLOR_OFF_TRACK_BGR
+            if state.is_off_track
+            else settings.COLOR_YELLOW_CENTER_BGR
+        )
+        cv2.circle(
+            canvas,
+            (cx, cy),
+            settings.SIM_MINIMAP_CAR_OUTLINE_R_PX,
+            settings.OVERLAY_OUTLINE_BGR,
+            -1,
+            cv2.LINE_AA,
+        )
+        cv2.circle(
+            canvas,
+            (cx, cy),
+            settings.SIM_MINIMAP_CAR_INNER_R_PX,
+            car_color,
+            -1,
+            cv2.LINE_AA,
+        )
         cv2.arrowedLine(
             canvas,
             (cx, cy),
@@ -227,16 +245,16 @@ class FPVSimulatorRenderer:
             car_color,
             2,
             cv2.LINE_AA,
-            tipLength=0.45,
+            tipLength=settings.SIM_MINIMAP_ARROW_TIP_LENGTH,
         )
 
         # Compact lap badge at top-left of mini-map
         cv2.putText(
             canvas,
             f"LAP {state.laps_completed}  {state.remaining_time_sec:4.1f}s",
-            (8, 18),
+            (settings.SIM_MINIMAP_LABEL_X_PX, settings.SIM_MINIMAP_LABEL_Y_PX),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
+            settings.SIM_MINIMAP_LABEL_FONT_SCALE,
             settings.COLOR_HUD_TEXT_BGR,
             1,
             cv2.LINE_AA,
@@ -261,19 +279,59 @@ class FPVSimulatorRenderer:
         if cached is not None:
             return cached
 
-        bg = np.full((self._height, self._width, 3), theme.wall_upper_bgr, dtype=np.uint8)
+        bg = np.full(
+            (self._height, self._width, settings.BGR_CHANNEL_COUNT),
+            theme.wall_upper_bgr,
+            dtype=np.uint8,
+        )
         h_row = self._horizon_row
 
         # Subtle vertical wall gradient + classroom desk silhouettes
-        band_y = max(1, int(h_row * 0.58))
+        band_y = max(1, int(h_row * settings.SIM_BACKDROP_WALL_SPLIT_RATIO))
         bg[band_y:h_row, :] = theme.wall_lower_bgr
 
         # Overhead ceiling light panels & classroom desk clutter
-        cv2.rectangle(bg, (int(self._width * 0.12), 8), (int(self._width * 0.24), 26), (235, 240, 245), -1)
-        cv2.rectangle(bg, (int(self._width * 0.68), 8), (int(self._width * 0.80), 26), (235, 240, 245), -1)
-        cv2.rectangle(bg, (25, int(h_row * 0.48)), (185, h_row - 8), (68, 66, 64), -1)
-        cv2.rectangle(bg, (self._width - 210, int(h_row * 0.42)), (self._width - 30, h_row - 6), (58, 56, 54), -1)
-        cv2.line(bg, (0, h_row - 1), (self._width, h_row - 1), (48, 48, 48), 2)
+        cv2.rectangle(
+            bg,
+            (int(self._width * settings.SIM_BACKDROP_LAMP1_X_START_RATIO), settings.SIM_BACKDROP_LAMP_Y0_PX),
+            (int(self._width * settings.SIM_BACKDROP_LAMP1_X_END_RATIO), settings.SIM_BACKDROP_LAMP_Y1_PX),
+            settings.SIM_BACKDROP_LAMP_COLOR_BGR,
+            -1,
+        )
+        cv2.rectangle(
+            bg,
+            (int(self._width * settings.SIM_BACKDROP_LAMP2_X_START_RATIO), settings.SIM_BACKDROP_LAMP_Y0_PX),
+            (int(self._width * settings.SIM_BACKDROP_LAMP2_X_END_RATIO), settings.SIM_BACKDROP_LAMP_Y1_PX),
+            settings.SIM_BACKDROP_LAMP_COLOR_BGR,
+            -1,
+        )
+        cv2.rectangle(
+            bg,
+            (settings.SIM_BACKDROP_DESK1_X0_PX, int(h_row * settings.SIM_BACKDROP_DESK1_Y_RATIO)),
+            (settings.SIM_BACKDROP_DESK1_X1_PX, h_row - settings.SIM_BACKDROP_DESK1_BOTTOM_PAD_PX),
+            settings.SIM_BACKDROP_DESK1_COLOR_BGR,
+            -1,
+        )
+        cv2.rectangle(
+            bg,
+            (
+                self._width - settings.SIM_BACKDROP_DESK2_RIGHT_INSET_PX,
+                int(h_row * settings.SIM_BACKDROP_DESK2_Y_RATIO),
+            ),
+            (
+                self._width - settings.SIM_BACKDROP_DESK2_EDGE_INSET_PX,
+                h_row - settings.SIM_BACKDROP_DESK2_BOTTOM_PAD_PX,
+            ),
+            settings.SIM_BACKDROP_DESK2_COLOR_BGR,
+            -1,
+        )
+        cv2.line(
+            bg,
+            (0, h_row - 1),
+            (self._width, h_row - 1),
+            settings.SIM_BACKDROP_HORIZON_COLOR_BGR,
+            2,
+        )
 
         self._backdrop_cache[theme.name] = bg
         return bg
@@ -300,7 +358,11 @@ class FPVSimulatorRenderer:
             return cached
 
         size = self._minimap_size
-        canvas = np.full((size, size, 3), settings.COLOR_HUD_BG_BGR, dtype=np.uint8)
+        canvas = np.full(
+            (size, size, settings.BGR_CHANNEL_COUNT),
+            settings.COLOR_HUD_BG_BGR,
+            dtype=np.uint8,
+        )
         pts = self._track.centerline
 
         min_x = float(np.min(pts[:, 0])) - settings.SIM_TRACK_LANE_WIDTH_M
@@ -308,20 +370,30 @@ class FPVSimulatorRenderer:
         min_y = float(np.min(pts[:, 1])) - settings.SIM_TRACK_LANE_WIDTH_M
         max_y = float(np.max(pts[:, 1])) + settings.SIM_TRACK_LANE_WIDTH_M
 
-        span_x = max(1e-3, max_x - min_x)
-        span_y = max(1e-3, max_y - min_y)
-        margin = 24.0
+        span_x = max(settings.SIM_MINIMAP_SPAN_EPSILON, max_x - min_x)
+        span_y = max(settings.SIM_MINIMAP_SPAN_EPSILON, max_y - min_y)
+        margin = settings.SIM_MINIMAP_MARGIN_PX
         scale = min((size - 2.0 * margin) / span_x, (size - 2.0 * margin) / span_y)
         off_x = (size - span_x * scale) * 0.5 - min_x * scale
-        off_y = (size - span_y * scale) * 0.5 - min_y * scale + 6.0
+        off_y = (size - span_y * scale) * 0.5 - min_y * scale + settings.SIM_MINIMAP_Y_BIAS_PX
 
         track_px = np.round(
             np.column_stack((pts[:, 0] * scale + off_x, pts[:, 1] * scale + off_y))
         ).astype(np.int32)
 
-        lane_thick = max(8, int(round(settings.SIM_TRACK_LANE_WIDTH_M * scale)))
+        lane_thick = max(
+            settings.SIM_MINIMAP_MIN_LANE_THICK_PX,
+            int(round(settings.SIM_TRACK_LANE_WIDTH_M * scale)),
+        )
         # Road ribbon + crisp border + dashed hint
-        cv2.polylines(canvas, [track_px], True, theme.line_bgr, lane_thick + 3, cv2.LINE_AA)
+        cv2.polylines(
+            canvas,
+            [track_px],
+            True,
+            theme.line_bgr,
+            lane_thick + settings.SIM_MINIMAP_BORDER_EXTRA_PX,
+            cv2.LINE_AA,
+        )
         cv2.polylines(canvas, [track_px], True, theme.mat_bgr, lane_thick, cv2.LINE_AA)
         cv2.polylines(canvas, [track_px], True, theme.line_bgr, 1, cv2.LINE_AA)
 
@@ -331,11 +403,11 @@ class FPVSimulatorRenderer:
             canvas,
             (sx, sy - lane_thick // 2 - 2),
             (sx, sy + lane_thick // 2 + 2),
-            (80, 255, 140),
-            3,
+            settings.COLOR_SLOPE_VECTOR_BGR,
+            settings.SIM_MINIMAP_START_LINE_THICK_PX,
             cv2.LINE_AA,
         )
-        cv2.rectangle(canvas, (0, 0), (size - 1, size - 1), (70, 95, 120), 1)
+        cv2.rectangle(canvas, (0, 0), (size - 1, size - 1), settings.COLOR_MINIMAP_FRAME_BGR, 1)
 
         result = (canvas, scale, off_x, off_y)
         self._minimap_base_cache[theme.name] = result

@@ -72,26 +72,7 @@ class RacingTrack:
         # - Sharp 90-deg right-to-up corner (top-right in image y-down coords is bottom-right)
         # - Inner U-turn hairpin chicane on the upper-middle section
         # - Sweeping 90-deg corner back onto the start/finish straight
-        control_pts = np.array(
-            [
-                [0.4, 0.0],
-                [2.4, 0.0],
-                [4.6, 0.0],
-                [6.2, 0.3],
-                [6.9, 1.4],
-                [6.6, 2.9],
-                [5.4, 3.7],
-                [4.0, 3.5],
-                [3.1, 2.4],
-                [1.8, 2.3],
-                [0.7, 3.4],
-                [-0.7, 3.6],
-                [-1.7, 2.6],
-                [-1.6, 1.1],
-                [-0.8, 0.2],
-            ],
-            dtype=np.float64,
-        )
+        control_pts = np.array(settings.SIM_TRACK_CONTROL_POINTS, dtype=np.float64)
 
         self._centerline: np.ndarray = self._build_uniform_closed_curve(
             control_pts,
@@ -104,7 +85,7 @@ class RacingTrack:
         prev_pts = np.roll(self._centerline, 1, axis=0)
         tangents = next_pts - prev_pts
         norms = np.linalg.norm(tangents, axis=1, keepdims=True)
-        self._tangents: np.ndarray = tangents / np.maximum(norms, 1e-9)
+        self._tangents: np.ndarray = tangents / np.maximum(norms, settings.EPSILON_NORM)
         # Rightward normal in screen/y-down coordinates: (-ty, tx)
         self._right_normals: np.ndarray = np.column_stack(
             (-self._tangents[:, 1], self._tangents[:, 0])
@@ -255,7 +236,9 @@ class RacingTrack:
 
         offset = pos - self._centerline[nearest_idx]
         signed_cte = float(np.dot(offset, self._right_normals[nearest_idx]))
-        progress = float(self._cumulative_s[nearest_idx] / max(1e-6, self._total_length_m))
+        progress = float(
+            self._cumulative_s[nearest_idx] / max(settings.EPSILON_SAFE_DIV, self._total_length_m)
+        )
         max_allowed = settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_OFF_TRACK_MARGIN_RATIO
 
         return TrackQueryResult(
@@ -285,14 +268,14 @@ class RacingTrack:
             return cached
 
         canvas = np.full(
-            (self._world_h_px, self._world_w_px, 3),
+            (self._world_h_px, self._world_w_px, settings.BGR_CHANNEL_COUNT),
             theme.floor_bgr,
             dtype=np.uint8,
         )
 
         # Draw wide indoor foam mat backing along the entire closed circuit
         mat_thickness_px = max(
-            10,
+            settings.SIM_MIN_MAT_THICKNESS_PX,
             int(
                 round(
                     (settings.SIM_TRACK_LANE_WIDTH_M + 2.0 * settings.SIM_MAT_OUTER_MARGIN_M)
@@ -393,27 +376,25 @@ class RacingTrack:
             np.ndarray: Uniformly spaced closed loop ``(num_samples, 2)``.
         """
         n_ctrl = len(control_pts)
-        dense_per_seg = 40
-        dense_pts = []
+        dense_per_seg = settings.SIM_SPLINE_SAMPLES_PER_SEG
+        basis = np.array(settings.SIM_CATMULL_ROM_MATRIX, dtype=np.float64)
         ts = np.linspace(0.0, 1.0, dense_per_seg, endpoint=False)
+        t_powers = np.column_stack((np.ones_like(ts), ts, ts * ts, ts * ts * ts))
+        weights = 0.5 * (t_powers @ basis)
 
+        dense_segments = []
         for i in range(n_ctrl):
-            p0 = control_pts[(i - 1) % n_ctrl]
-            p1 = control_pts[i]
-            p2 = control_pts[(i + 1) % n_ctrl]
-            p3 = control_pts[(i + 2) % n_ctrl]
-            for t in ts:
-                t2 = t * t
-                t3 = t2 * t
-                pt = 0.5 * (
-                    (2.0 * p1)
-                    + (-p0 + p2) * t
-                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+            quad = np.vstack(
+                (
+                    control_pts[(i - 1) % n_ctrl],
+                    control_pts[i],
+                    control_pts[(i + 1) % n_ctrl],
+                    control_pts[(i + 2) % n_ctrl],
                 )
-                dense_pts.append(pt)
+            )
+            dense_segments.append(weights @ quad)
 
-        dense = np.array(dense_pts, dtype=np.float64)
+        dense = np.vstack(dense_segments)
         closed = np.vstack((dense, dense[0]))
         seg_d = np.linalg.norm(np.diff(closed, axis=0), axis=1)
         cum_s = np.concatenate(([0.0], np.cumsum(seg_d)))
