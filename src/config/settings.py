@@ -270,6 +270,7 @@ RECORDER_VIDEO_FOURCC: str = "mp4v"
 RECORDER_RAW_PREFIX: str = "original"
 RECORDER_OVERLAY_PREFIX: str = "overlay"
 RECORDER_TELEMETRY_PREFIX: str = "telemetry"
+RECORDER_SCREENSHOT_PREFIX: str = "screenshot"
 RECORDER_CSV_COLUMNS: Tuple[str, ...] = ("time", "frame", "wheel", "speed")
 RECORDER_TIMESTAMP_FORMAT: str = "%Y%m%d_%H%M%S"
 
