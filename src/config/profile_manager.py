@@ -1,0 +1,225 @@
+"""Runtime tunable parameter profile management.
+
+Description:
+    Provides the TunableProfile dataclass and ProfileManager persistence helper
+    so live GUI slider adjustments and benchmark calibration presets can be
+    validated, serialized to JSON, and reloaded deterministically.
+"""
+
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+from src.config import settings
+
+
+@dataclass
+class TunableProfile:
+    """Validated container for live-tunable vision and control parameters.
+
+    Description:
+        Groups every parameter exposed in the Mission Control GUI tuning
+        sidebar and used during benchmark calibration. All fields default to
+        named constants in ``src.config.settings``.
+
+    Args:
+        roi_top_ratio (float): Fraction of frame height cropped from the top.
+        adaptive_block_size (int): Odd window size for local adaptive thresholding.
+        adaptive_c_offset (float): Contrast offset subtracted in adaptive threshold.
+        polarity_mode (str): Polarity strategy (AUTO, DARK_LINES_ON_LIGHT_ROAD,
+            or LIGHT_LINES_ON_DARK_ROAD).
+        pid_kp (float): Proportional steering gain.
+        pid_ki (float): Integral steering gain.
+        pid_kd (float): Derivative steering gain.
+        curvature_ff_gain (float): Slope/curvature feedforward steering gain.
+        max_straight_speed_pct (float): Target speed percentage on straightaways.
+        min_curve_speed_pct (float): Minimum speed percentage in sharp hairpins.
+    """
+
+    roi_top_ratio: float = settings.DEFAULT_ROI_TOP_RATIO
+    adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
+    adaptive_c_offset: float = settings.DEFAULT_ADAPTIVE_C_OFFSET
+    polarity_mode: str = settings.POLARITY_AUTO
+    pid_kp: float = settings.DEFAULT_PID_KP
+    pid_ki: float = settings.DEFAULT_PID_KI
+    pid_kd: float = settings.DEFAULT_PID_KD
+    curvature_ff_gain: float = settings.DEFAULT_CURVATURE_FF_GAIN
+    max_straight_speed_pct: float = settings.DEFAULT_MAX_STRAIGHT_SPEED_PCT
+    min_curve_speed_pct: float = settings.DEFAULT_MIN_CURVE_SPEED_PCT
+
+    def __post_init__(self) -> None:
+        """Validate and sanitize all parameter bounds after initialization.
+
+        Description:
+            Ensures every tunable field remains within safe operating ranges
+            and that OpenCV adaptive block size is strictly odd.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate every parameter against safe operational bounds.
+
+        Description:
+            Raises ValueError if any parameter violates physical, algorithmic,
+            or safety constraints (such as negative PID gains, out-of-range
+            speed percentages, or invalid polarity mode).
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if not (settings.MIN_ROI_TOP_RATIO <= self.roi_top_ratio <= settings.MAX_ROI_TOP_RATIO):
+            raise ValueError(
+                f"roi_top_ratio must be in [{settings.MIN_ROI_TOP_RATIO}, "
+                f"{settings.MAX_ROI_TOP_RATIO}], got {self.roi_top_ratio}."
+            )
+
+        if (
+            self.adaptive_block_size < settings.MIN_ADAPTIVE_BLOCK_SIZE
+            or self.adaptive_block_size > settings.MAX_ADAPTIVE_BLOCK_SIZE
+            or self.adaptive_block_size % 2 == 0
+        ):
+            raise ValueError(
+                f"adaptive_block_size must be an odd integer in "
+                f"[{settings.MIN_ADAPTIVE_BLOCK_SIZE}, {settings.MAX_ADAPTIVE_BLOCK_SIZE}], "
+                f"got {self.adaptive_block_size}."
+            )
+
+        if not (settings.MIN_ADAPTIVE_C_OFFSET <= self.adaptive_c_offset <= settings.MAX_ADAPTIVE_C_OFFSET):
+            raise ValueError(
+                f"adaptive_c_offset must be in [{settings.MIN_ADAPTIVE_C_OFFSET}, "
+                f"{settings.MAX_ADAPTIVE_C_OFFSET}], got {self.adaptive_c_offset}."
+            )
+
+        if self.polarity_mode not in settings.VALID_POLARITY_MODES:
+            raise ValueError(
+                f"polarity_mode must be one of {settings.VALID_POLARITY_MODES}, "
+                f"got '{self.polarity_mode}'."
+            )
+
+        for name, value in (
+            ("pid_kp", self.pid_kp),
+            ("pid_ki", self.pid_ki),
+            ("pid_kd", self.pid_kd),
+            ("curvature_ff_gain", self.curvature_ff_gain),
+        ):
+            if value < 0.0:
+                raise ValueError(f"{name} must be non-negative, got {value}.")
+
+        if not (settings.SPEED_PERCENT_MIN <= self.min_curve_speed_pct <= settings.SPEED_PERCENT_MAX):
+            raise ValueError(
+                f"min_curve_speed_pct must be in [{settings.SPEED_PERCENT_MIN}, "
+                f"{settings.SPEED_PERCENT_MAX}], got {self.min_curve_speed_pct}."
+            )
+
+        if not (settings.SPEED_PERCENT_MIN <= self.max_straight_speed_pct <= settings.SPEED_PERCENT_MAX):
+            raise ValueError(
+                f"max_straight_speed_pct must be in [{settings.SPEED_PERCENT_MIN}, "
+                f"{settings.SPEED_PERCENT_MAX}], got {self.max_straight_speed_pct}."
+            )
+
+        if self.min_curve_speed_pct > self.max_straight_speed_pct:
+            raise ValueError(
+                "min_curve_speed_pct cannot exceed max_straight_speed_pct "
+                f"({self.min_curve_speed_pct} > {self.max_straight_speed_pct})."
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize the tunable profile into a plain dictionary.
+
+        Description:
+            Converts all dataclass fields into JSON-compatible primitives.
+
+        Args:
+            None.
+
+        Returns:
+            Dict[str, Any]: Dictionary mapping parameter names to values.
+        """
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "TunableProfile":
+        """Construct a validated TunableProfile from a dictionary.
+
+        Description:
+            Merges provided keys with default values from ``settings`` so older
+            or partial config files remain forward-compatible, then validates.
+
+        Args:
+            raw (Dict[str, Any]): Dictionary containing zero or more profile keys.
+
+        Returns:
+            TunableProfile: Validated profile instance.
+        """
+        defaults = cls().to_dict()
+        unknown_keys = set(raw.keys()) - set(defaults.keys())
+        if unknown_keys:
+            raise ValueError(f"Unknown profile keys: {sorted(unknown_keys)}")
+        merged = {**defaults, **raw}
+        return cls(**merged)
+
+
+class ProfileManager:
+    """Loads and saves TunableProfile configurations as formatted JSON files.
+
+    Description:
+        Encapsulates filesystem serialization so GUI widgets, CLI benchmarks,
+        and tests share a single reliable persistence mechanism.
+    """
+
+    @staticmethod
+    def save(profile: TunableProfile, path: Path = settings.DEFAULT_PROFILE_PATH) -> Path:
+        """Persist a TunableProfile to a JSON file on disk.
+
+        Description:
+            Validates the profile, creates parent directories if needed, and
+            writes indented UTF-8 JSON.
+
+        Args:
+            profile (TunableProfile): Profile instance to serialize.
+            path (Path): Destination JSON file path.
+
+        Returns:
+            Path: Resolved path of the saved configuration file.
+        """
+        profile.validate()
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8") as handle:
+            json.dump(profile.to_dict(), handle, indent=2)
+            handle.write("\n")
+        return target
+
+    @staticmethod
+    def load(path: Path = settings.DEFAULT_PROFILE_PATH) -> TunableProfile:
+        """Load and validate a TunableProfile from a JSON file.
+
+        Description:
+            Reads a JSON configuration file and parses it into a validated
+            TunableProfile instance. Falls back to default settings if the
+            target file does not yet exist.
+
+        Args:
+            path (Path): Source JSON file path.
+
+        Returns:
+            TunableProfile: Loaded (or default) validated profile.
+        """
+        target = Path(path)
+        if not target.exists():
+            return TunableProfile()
+        with target.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError(f"Profile JSON in {target} must be an object.")
+        return TunableProfile.from_dict(data)

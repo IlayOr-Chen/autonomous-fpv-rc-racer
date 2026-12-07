@@ -1,0 +1,176 @@
+"""End-to-end color-agnostic computer vision pipeline orchestrator.
+
+Description:
+    Connects ``ColorAgnosticPreprocessor``, ``BottomUpLaneTracker``, and
+    ``SlopeAnalyzer`` into a single stateful real-time pipeline producing
+    ``VisionResult`` outputs and colorized CV debug masks.
+"""
+
+import time
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from src.config import TunableProfile
+from src.vision.lane_tracker import BottomUpLaneTracker
+from src.vision.models import PreprocessOutput, VisionResult
+from src.vision.preprocessor import ColorAgnosticPreprocessor
+from src.vision.slope_analyzer import SlopeAnalyzer
+
+
+class ColorAgnosticVisionPipeline:
+    """Orchestrates ROI preprocessing, bottom-up lane tracking, and slope analysis.
+
+    Description:
+        Runs the identical vision algorithm across live RTSP feeds, local FPV
+        videos in ``data/``, and all simulator track color themes without
+        hardcoded RGB/HSV thresholds.
+
+    Args:
+        profile (Optional[TunableProfile]): Initial tunable vision profile.
+    """
+
+    def __init__(self, profile: Optional[TunableProfile] = None) -> None:
+        """Initialize vision pipeline sub-components.
+
+        Description:
+            Instantiates preprocessor, bottom-up strip tracker, and slope
+            analyzer sharing the active ``TunableProfile``.
+
+        Args:
+            profile (Optional[TunableProfile]): Optional initial profile.
+
+        Returns:
+            None.
+        """
+        self._profile: TunableProfile = profile if profile is not None else TunableProfile()
+        self._preprocessor: ColorAgnosticPreprocessor = ColorAgnosticPreprocessor(
+            self._profile
+        )
+        self._tracker: BottomUpLaneTracker = BottomUpLaneTracker()
+
+    @property
+    def profile(self) -> TunableProfile:
+        """Return the currently active tunable vision profile.
+
+        Description:
+            Exposes active vision parameters for inspection or serialization.
+
+        Args:
+            None.
+
+        Returns:
+            TunableProfile: Active parameter profile.
+        """
+        return self._profile
+
+    def update_profile(self, profile: TunableProfile) -> None:
+        """Apply updated live tuning parameters to all vision stages.
+
+        Description:
+            Propagates live slider adjustments (ROI horizon, contrast offset,
+            polarity override) to the preprocessor immediately.
+
+        Args:
+            profile (TunableProfile): Validated tunable parameter profile.
+
+        Returns:
+            None.
+        """
+        self._profile = profile
+        self._preprocessor.update_profile(profile)
+
+    def reset(self) -> None:
+        """Clear temporal tracking, width learning, and polarity hysteresis state.
+
+        Description:
+            Called when switching video files, restarting a race, or toggling
+            simulator track themes.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._preprocessor.reset()
+        self._tracker.reset()
+
+    def process(self, frame_bgr: np.ndarray) -> VisionResult:
+        """Process one BGR camera frame through all 6 vision stages.
+
+        Description:
+            Executes horizon cropping, CLAHE normalization, automatic polarity
+            and road isolation, bottom-up strip tracking, segment-by-segment
+            slope analysis, and debug-mask synthesis while timing latency.
+
+        Args:
+            frame_bgr (np.ndarray): Input BGR image (H x W x 3, uint8).
+
+        Returns:
+            VisionResult: Full structured tracking, slope, polarity, and debug data.
+        """
+        if frame_bgr is None or frame_bgr.size == 0:
+            raise ValueError("Input frame must be a non-empty NumPy image array.")
+
+        t0 = time.perf_counter()
+        height, width = frame_bgr.shape[:2]
+
+        pre = self._preprocessor.process(frame_bgr)
+        tracking = self._tracker.track(pre=pre, frame_width=width)
+        slope = SlopeAnalyzer.analyze(
+            tracking=tracking,
+            frame_width=width,
+            frame_height=height,
+            roi_y_start=pre.roi_y_start,
+        )
+        debug_mask = self._build_debug_mask(pre)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        return VisionResult(
+            frame_width=width,
+            frame_height=height,
+            roi_y_start=pre.roi_y_start,
+            detected_polarity=pre.detected_polarity,
+            polarity_setting=self._profile.polarity_mode,
+            road_luminance=pre.road_luminance,
+            tracking=tracking,
+            slope=slope,
+            debug_mask=debug_mask,
+            processing_ms=elapsed_ms,
+        )
+
+    @staticmethod
+    def _build_debug_mask(pre: PreprocessOutput) -> np.ndarray:
+        """Compose a color-coded BGR debug visualization of what CV sees in the ROI.
+
+        Description:
+            Renders the isolated road-mat surface in deep slate blue, Sobel/Canny
+            edges in subtle teal, and extracted lane markings in bright cyan-white
+            so engineers can diagnose thresholding in real time.
+
+        Args:
+            pre (PreprocessOutput): Intermediate preprocessing masks.
+
+        Returns:
+            np.ndarray: Colorized BGR debug image matching ROI dimensions.
+        """
+        roi_h, roi_w = pre.marking_mask.shape[:2]
+        debug_bgr = np.zeros((roi_h, roi_w, 3), dtype=np.uint8)
+
+        # Dark blue tint for isolated active track mat region
+        road_bool = pre.road_mask > 0
+        debug_bgr[road_bool] = (55, 32, 18)
+
+        # Subtle teal for Sobel/Canny edges inside ROI
+        edge_bool = (pre.edge_mask > 0) & road_bool
+        debug_bgr[edge_bool] = (110, 110, 30)
+
+        # Bright cyan-white for final extracted lane markings
+        mark_bool = pre.marking_mask > 0
+        debug_bgr[mark_bool] = (255, 245, 90)
+
+        # Crisp border around debug view
+        cv2.rectangle(debug_bgr, (0, 0), (roi_w - 1, roi_h - 1), (180, 210, 255), 1)
+        return debug_bgr

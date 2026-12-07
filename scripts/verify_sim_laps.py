@@ -1,0 +1,201 @@
+"""Headless autonomous lap verification across all simulator track color themes.
+
+Description:
+    Runs a full 60-second autonomous race using the exact same
+    ``ColorAgnosticVisionPipeline`` and ``AutopilotController`` across all
+    three simulator themes (White Mat / Black Lines, Dark Asphalt / White
+    Lines, and High-Contrast Gray). Programmatically verifies:
+      1. Automatic polarity detection matches each theme's ground truth.
+      2. >= 1 full lap completed within 60 seconds.
+      3. ZERO off-track violations across the entire 60-second race.
+    Saves diagnostic overlay + mini-map snapshots to ``tmp_debug/sim/``.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+import time
+from typing import List
+
+import cv2
+import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config import ProfileManager, TunableProfile, settings
+from src.control import AutopilotController
+from src.simulation import SimCarInterface
+from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer
+
+
+@dataclass(frozen=True)
+class ThemeVerificationReport:
+    """Quantitative autonomous 60-second race summary for one simulator theme.
+
+    Description:
+        Captures automatic polarity accuracy, lap count, best lap time, mean
+        cross-track error, off-track violation count, and effective FPS.
+
+    Args:
+        theme_name (str): Simulator track theme name.
+        detected_polarity (str): Most frequent polarity resolved by AUTO vision.
+        polarity_matched (bool): True if resolved polarity equals theme ground truth.
+        laps_completed (int): Total laps completed in 60 seconds.
+        best_lap_sec (float): Fastest single lap duration in seconds (0 if none).
+        mean_cte_m (float): Mean absolute cross-track error in meters.
+        off_track_violations (int): Count of off-track violation events.
+        off_track_frames (int): Count of frames outside track borders.
+        avg_fps (float): Mean end-to-end simulation + vision + control FPS.
+    """
+
+    theme_name: str
+    detected_polarity: str
+    polarity_matched: bool
+    laps_completed: int
+    best_lap_sec: float
+    mean_cte_m: float
+    off_track_violations: int
+    off_track_frames: int
+    avg_fps: float
+
+
+def run_theme_race(
+    theme_name: str,
+    profile: TunableProfile,
+    duration_sec: float = settings.RACE_DURATION_SEC,
+    save_snapshot: bool = True,
+) -> ThemeVerificationReport:
+    """Run one deterministic headless autonomous race on the requested track theme.
+
+    Description:
+        Steps ``SimCarInterface``, ``ColorAgnosticVisionPipeline``, and
+        ``AutopilotController`` in closed loop for ``duration_sec`` simulated
+        seconds and collects lap, CTE, off-track, polarity, and FPS metrics.
+
+    Args:
+        theme_name (str): Track theme from ``settings.SIM_AVAILABLE_THEMES``.
+        profile (TunableProfile): Active vision & PID tuning profile.
+        duration_sec (float): Simulated race length in seconds (default 60.0).
+        save_snapshot (bool): Export an annotated FPV + mini-map JPEG to ``tmp_debug/sim/``.
+
+    Returns:
+        ThemeVerificationReport: Complete benchmark and pass/fail metrics.
+    """
+    sim = SimCarInterface(theme_name=theme_name)
+    sim.connect()
+    pipeline = ColorAgnosticVisionPipeline(profile=profile)
+    autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+    renderer = TeslaOverlayRenderer()
+
+    dt = settings.SIM_DT_SEC
+    total_steps = int(round(duration_sec / dt))
+    snap = sim.reset()
+
+    abs_ctes: List[float] = []
+    polarities: List[str] = []
+    t_start = time.perf_counter()
+    snapshot_step = max(1, total_steps // 6)
+    out_dir = settings.TMP_DEBUG_DIR / "sim"
+    if save_snapshot:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    for step_idx in range(total_steps):
+        vision = pipeline.process(snap.fpv_frame)
+        polarities.append(vision.detected_polarity)
+
+        cmd = autopilot.compute_command(vision=vision, dt=dt)
+        autopilot.apply_to_car(sim, cmd)
+        snap = sim.step(dt=dt)
+        abs_ctes.append(abs(snap.state.cross_track_error_m))
+
+        if save_snapshot and step_idx == snapshot_step:
+            overlay = renderer.render(
+                frame_bgr=snap.fpv_frame,
+                vision=vision,
+                wheel_pct=cmd.wheel_pct,
+                speed_pct=cmd.speed_pct,
+                fps=1000.0 / max(0.1, vision.processing_ms),
+                mode=cmd.mode,
+                show_horizon=True,
+                show_debug_mask=True,
+            )
+            # Paste mini-map into bottom-right corner of diagnostic snapshot
+            mm = snap.minimap_frame
+            mh, mw = mm.shape[:2]
+            overlay[overlay.shape[0] - mh - 10 : overlay.shape[0] - 10, overlay.shape[1] - mw - 10 : overlay.shape[1] - 10] = mm
+            safe_slug = theme_name.lower().replace(" ", "_").replace("/", "_")
+            cv2.imwrite(str(out_dir / f"sim_{safe_slug}.jpg"), overlay)
+
+    elapsed_wall = max(1e-6, time.perf_counter() - t_start)
+    sim.disconnect()
+
+    dominant_pol = max(set(polarities), key=polarities.count) if polarities else "UNKNOWN"
+    final_state = snap.state
+    return ThemeVerificationReport(
+        theme_name=theme_name,
+        detected_polarity=dominant_pol,
+        polarity_matched=(dominant_pol == sim.theme.expected_polarity),
+        laps_completed=final_state.laps_completed,
+        best_lap_sec=float(final_state.best_lap_time_sec or 0.0),
+        mean_cte_m=float(np.mean(abs_ctes)) if abs_ctes else 0.0,
+        off_track_violations=final_state.off_track_violations,
+        off_track_frames=final_state.off_track_frames,
+        avg_fps=float(total_steps) / elapsed_wall,
+    )
+
+
+def main() -> int:
+    """Verify autonomous 60-second lap completion across all 3 track themes.
+
+    Description:
+        Executes ``run_theme_race`` for every theme in
+        ``settings.SIM_AVAILABLE_THEMES``, prints a formatted summary table,
+        and returns exit code 0 only if every theme achieves >= 1 lap in <60s
+        with 0 off-track violations and exact auto polarity detection.
+
+    Args:
+        None.
+
+    Returns:
+        int: 0 when all themes pass strictly, 1 otherwise.
+    """
+    profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+    print(
+        f"{'Track Theme':<28} {'Polarity':<26} {'Laps':>5} "
+        f"{'BestLap':>8} {'MeanCTE':>8} {'OffTrk':>7} {'FPS':>7}"
+    )
+    print("-" * 96)
+
+    all_passed = True
+    for theme_name in settings.SIM_AVAILABLE_THEMES:
+        rep = run_theme_race(theme_name=theme_name, profile=profile)
+        pol_short = (
+            "DARK_ON_LIGHT"
+            if rep.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+            else "LIGHT_ON_DARK"
+        )
+        print(
+            f"{rep.theme_name:<28} {pol_short:<26} {rep.laps_completed:>5d} "
+            f"{rep.best_lap_sec:>7.2f}s {rep.mean_cte_m:>7.3f}m "
+            f"{rep.off_track_violations:>7d} {rep.avg_fps:>7.1f}"
+        )
+        if not (
+            rep.polarity_matched
+            and rep.laps_completed >= 1
+            and rep.off_track_violations == 0
+        ):
+            all_passed = False
+
+    print()
+    if all_passed:
+        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes!")
+        return 0
+
+    print("FAIL: One or more simulator themes failed lap, polarity, or zero off-track criteria.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

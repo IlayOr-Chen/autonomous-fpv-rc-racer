@@ -1,0 +1,296 @@
+"""Animated rotating steering wheel graphic and digital speedometer widget.
+
+Description:
+    Renders a custom QPainter Tesla-style futuristic steering wheel that
+    physically rotates in real time with ``Wheel: XX%`` (50% center, <50% left,
+    >50% right) alongside an animated radial/digital speedometer gauge for
+    ``Speed: XX%``.
+"""
+
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+from src.config import settings
+from src.gui import theme
+
+
+class _SteeringWheelCanvas(QWidget):
+    """QPainter canvas drawing a glowing animated steering wheel.
+
+    Description:
+        Rotates smoothly between ``-GUI_STEERING_MAX_VISUAL_DEG`` (0% wheel)
+        and ``+GUI_STEERING_MAX_VISUAL_DEG`` (100% wheel) with a bright yellow
+        top orientation marker.
+    """
+
+    def __init__(self) -> None:
+        """Initialize neutral centered steering canvas.
+
+        Description:
+            Fixes square canvas size from centralized GUI settings.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        size = settings.GUI_STEERING_WHEEL_SIZE_PX
+        self.setFixedSize(size, size)
+        self._wheel_pct: float = settings.WHEEL_PERCENT_CENTER
+
+    def set_wheel_pct(self, wheel_pct: float) -> None:
+        """Update steering percentage and trigger smooth canvas repaint.
+
+        Description:
+            Clamps input into [0.0, 100.0]% and queues Qt repaint.
+
+        Args:
+            wheel_pct (float): Current steering percentage.
+
+        Returns:
+            None.
+        """
+        self._wheel_pct = max(
+            settings.WHEEL_PERCENT_MIN,
+            min(settings.WHEEL_PERCENT_MAX, float(wheel_pct)),
+        )
+        self.update()
+
+    def paintEvent(self, event: object) -> None:
+        """Render the rotating Tesla-style steering wheel using anti-aliased QPainter.
+
+        Description:
+            Draws outer halo ring, rotated rim, three sporty spokes, top yellow
+            center-stripe indicator, and center Autopilot hub.
+
+        Args:
+            event (object): Qt paint event object.
+
+        Returns:
+            None.
+        """
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        cx, cy = w * 0.5, h * 0.5
+        radius = min(w, h) * 0.40
+
+        # Subtle background gauge arc
+        painter.setPen(QPen(QColor(theme.BORDER_SUBTLE), 3))
+        painter.drawEllipse(QPointF(cx, cy), radius + 7.0, radius + 7.0)
+
+        # Compute rotation angle in degrees (50% = 0 deg)
+        norm = (self._wheel_pct - settings.WHEEL_PERCENT_CENTER) / settings.WHEEL_PERCENT_CENTER
+        angle_deg = norm * settings.GUI_STEERING_MAX_VISUAL_DEG
+
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(angle_deg)
+
+        # Outer steering rim
+        painter.setPen(QPen(QColor(theme.ACCENT_CYAN), 9))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(0.0, 0.0), radius, radius)
+
+        # Three sporty spokes (left, right, bottom)
+        spoke_pen = QPen(QColor("#CBD5E1"), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(spoke_pen)
+        painter.drawLine(QPointF(-radius + 4.0, 2.0), QPointF(-12.0, 2.0))
+        painter.drawLine(QPointF(12.0, 2.0), QPointF(radius - 4.0, 2.0))
+        painter.drawLine(QPointF(0.0, 12.0), QPointF(0.0, radius - 4.0))
+
+        # Bright yellow 12-o'clock orientation marker on rim
+        painter.setPen(QPen(QColor(theme.ACCENT_YELLOW), 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(0.0, -radius - 2.0), QPointF(0.0, -radius + 7.0))
+
+        # Center hub
+        painter.setPen(QPen(QColor(theme.ACCENT_CYAN), 2))
+        painter.setBrush(QColor(theme.BG_CARD))
+        painter.drawEllipse(QPointF(0.0, 0.0), 16.0, 16.0)
+
+        painter.restore()
+        painter.end()
+
+
+class _SpeedometerCanvas(QWidget):
+    """QPainter radial digital speedometer gauge for ``Speed: XX%``.
+
+    Description:
+        Draws a 240-degree futuristic telemetry arc filling proportionally to
+        throttle percentage with dynamic color feedback (cyan/green/amber/red).
+    """
+
+    def __init__(self) -> None:
+        """Initialize speedometer gauge canvas at 0%.
+
+        Description:
+            Matches steering wheel height for balanced sidebar symmetry.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        size = settings.GUI_STEERING_WHEEL_SIZE_PX
+        self.setFixedSize(size, size)
+        self._speed_pct: float = settings.SPEED_PERCENT_MIN
+
+    def set_speed_pct(self, speed_pct: float) -> None:
+        """Update displayed speed percentage and repaint arc.
+
+        Description:
+            Accepts forward [0, 100]% and manual reverse values.
+
+        Args:
+            speed_pct (float): Current throttle percentage.
+
+        Returns:
+            None.
+        """
+        self._speed_pct = float(speed_pct)
+        self.update()
+
+    def paintEvent(self, event: object) -> None:
+        """Render the 240-degree speedometer arc and crisp digital readout.
+
+        Description:
+            Paints background track arc, active speed arc, numeric percentage,
+            and ``SPEED`` subtitle.
+
+        Args:
+            event (object): Qt paint event object.
+
+        Returns:
+            None.
+        """
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        margin = 16.0
+        rect = QRectF(
+            margin,
+            margin,
+            float(self.width()) - 2.0 * margin,
+            float(self.height()) - 2.0 * margin,
+        )
+
+        start_angle_16 = 210 * 16
+        full_span_16 = -240 * 16
+
+        # Track arc
+        painter.setPen(QPen(QColor(theme.BORDER_SUBTLE), 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(rect, start_angle_16, full_span_16)
+
+        # Active speed arc
+        mag = min(100.0, abs(self._speed_pct)) / 100.0
+        if self._speed_pct < 0.0:
+            arc_color = QColor(theme.ACCENT_AMBER)
+        elif mag > 0.70:
+            arc_color = QColor(theme.ACCENT_GREEN)
+        else:
+            arc_color = QColor(theme.ACCENT_CYAN)
+
+        active_span_16 = int(round(full_span_16 * mag))
+        if abs(active_span_16) > 0:
+            painter.setPen(QPen(arc_color, 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawArc(rect, start_angle_16, active_span_16)
+
+        # Digital readout
+        painter.setPen(QColor(theme.TEXT_PRIMARY))
+        painter.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{self._speed_pct:4.0f}%")
+
+        sub_rect = QRectF(rect.x(), rect.y() + rect.height() * 0.64, rect.width(), 22.0)
+        painter.setPen(QColor(theme.TEXT_MUTED))
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        sub_label = "REVERSE" if self._speed_pct < 0.0 else "SPEED"
+        painter.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, sub_label)
+
+        painter.end()
+
+
+class SteeringWheelGaugeWidget(QFrame):
+    """Combined card hosting the rotating steering wheel and digital speedometer.
+
+    Description:
+        Provides a single ``update_controls(wheel_pct, speed_pct)`` entry point
+        for updating both visual gauges and digital telemetry labels together.
+    """
+
+    def __init__(self) -> None:
+        """Construct the Steering & Speed telemetry card layout.
+
+        Description:
+            Places the animated wheel on the left and radial speedometer on the
+            right inside a styled dark card.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self.setObjectName("Card")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(6)
+
+        title = QLabel("ACTUATOR TELEMETRY")
+        title.setObjectName("SectionTitle")
+        root.addWidget(title)
+
+        gauges_row = QHBoxLayout()
+        gauges_row.setSpacing(10)
+
+        wheel_col = QVBoxLayout()
+        wheel_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._wheel_canvas = _SteeringWheelCanvas()
+        self._wheel_label = QLabel("Wheel: 50.0%")
+        self._wheel_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._wheel_label.setStyleSheet(
+            f"color: {theme.ACCENT_YELLOW}; font-weight: 700; background: transparent;"
+        )
+        wheel_col.addWidget(self._wheel_canvas)
+        wheel_col.addWidget(self._wheel_label)
+
+        speed_col = QVBoxLayout()
+        speed_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._speed_canvas = _SpeedometerCanvas()
+        self._speed_label = QLabel("Speed:  0.0%")
+        self._speed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._speed_label.setStyleSheet(
+            f"color: {theme.ACCENT_CYAN}; font-weight: 700; background: transparent;"
+        )
+        speed_col.addWidget(self._speed_canvas)
+        speed_col.addWidget(self._speed_label)
+
+        gauges_row.addLayout(wheel_col)
+        gauges_row.addLayout(speed_col)
+        root.addLayout(gauges_row)
+
+    def update_controls(self, wheel_pct: float, speed_pct: float) -> None:
+        """Refresh steering wheel rotation, speedometer arc, and numeric labels.
+
+        Description:
+            Updates both custom QPainter gauges in one synchronous call.
+
+        Args:
+            wheel_pct (float): Current steering percentage [0.0, 100.0].
+            speed_pct (float): Current speed percentage.
+
+        Returns:
+            None.
+        """
+        self._wheel_canvas.set_wheel_pct(wheel_pct)
+        self._speed_canvas.set_speed_pct(speed_pct)
+        self._wheel_label.setText(f"Wheel: {wheel_pct:5.1f}%")
+        self._speed_label.setText(f"Speed: {speed_pct:5.1f}%")

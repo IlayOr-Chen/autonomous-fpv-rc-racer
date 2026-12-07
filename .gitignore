@@ -221,3 +221,23 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==============================================================================
+# Autonomous FPV RC Racer - Local Media, Recordings & Debug Artifacts
+# ==============================================================================
+# Heavy local FPV test videos must NEVER be committed to GitHub.
+data/*.mp4
+data/*.avi
+data/*.mov
+data/*.mkv
+data/*.MP4
+data/*.AVI
+data/*.MOV
+
+# Runtime race recordings (raw video, overlay video, telemetry CSVs)
+recordings/
+
+# Headless vision evaluation debug frames & temporary outputs
+tmp_debug/
+*.tmp
+

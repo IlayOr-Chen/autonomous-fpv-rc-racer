@@ -1,0 +1,204 @@
+"""Unit and closed-loop autonomous lap tests for the multi-theme FPV simulator.
+
+Description:
+    Verifies racing track geometry, Ackermann/bicycle kinematics, 60-second
+    race timer, off-track detection, ``SimCarInterface`` compliance, and full
+    autonomous lap completion (< 60s, 0 off-track violations, exact auto
+    polarity detection) across ALL 3 simulator track color themes.
+"""
+
+import pytest
+
+from src.config import ProfileManager, settings
+from src.control import AutopilotController
+from src.hardware import CarInterface
+from src.simulation import (
+    CarKinematics,
+    RacingTrack,
+    SimCarInterface,
+    get_theme,
+)
+from src.vision import ColorAgnosticVisionPipeline
+
+
+class TestRacingTrackAndKinematics:
+    """Verifies metric track geometry, CTE projection, and Ackermann dynamics.
+
+    Description:
+        Validates track closedness, off-track thresholds, steering sign
+        conventions, and emergency braking behavior.
+    """
+
+    def test_track_start_pose_is_centered_and_on_track(self) -> None:
+        """Verify canonical starting pose has near-zero CTE and is strictly on track.
+
+        Description:
+            Checks that ``get_start_pose`` places the car dead-center on the
+            opening straightaway and that a large lateral offset triggers
+            ``is_off_track=True``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        track = RacingTrack()
+        assert track.total_length_m > 12.0
+        sx, sy, _ = track.get_start_pose()
+
+        start_q = track.query_pose(sx, sy)
+        assert abs(start_q.cross_track_error_m) < 0.02
+        assert start_q.is_off_track is False
+
+        far_q = track.query_pose(sx, sy + settings.SIM_TRACK_LANE_WIDTH_M * 1.5)
+        assert far_q.is_off_track is True
+
+    def test_kinematics_steering_directions_timer_and_emergency_stop(self) -> None:
+        """Verify wheel > 50% turns right, wheel < 50% turns left, and timer counts down.
+
+        Description:
+            Integrates bicycle kinematics under straight, right-turn, and
+            left-turn commands and verifies immediate velocity arrest on stop.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        track = RacingTrack()
+        kin = CarKinematics(track)
+        _, _, initial_yaw = track.get_start_pose()
+
+        # Right turn (wheel > 50%) increases yaw in y-down world coordinates
+        for _ in range(15):
+            state_r = kin.step(
+                wheel_pct=85.0,
+                speed_pct=60.0,
+                dt=settings.SIM_DT_SEC,
+                theme_name=settings.SIM_THEME_WHITE_MAT,
+            )
+        assert state_r.yaw_rad > initial_yaw + 0.05
+        assert state_r.speed_mps > 0.3
+        assert state_r.remaining_time_sec < settings.RACE_DURATION_SEC
+
+        # Reset and verify left turn (wheel < 50%) decreases yaw
+        kin.reset()
+        for _ in range(15):
+            state_l = kin.step(
+                wheel_pct=15.0,
+                speed_pct=60.0,
+                dt=settings.SIM_DT_SEC,
+                theme_name=settings.SIM_THEME_WHITE_MAT,
+            )
+        assert state_l.yaw_rad < initial_yaw - 0.05
+
+        # Immediate emergency stop zeros speed and steering angle
+        kin.immediate_stop()
+        stopped = kin.snapshot(theme_name=settings.SIM_THEME_WHITE_MAT)
+        assert stopped.speed_mps == pytest.approx(0.0)
+        assert stopped.steer_rad == pytest.approx(0.0)
+
+
+class TestSimCarInterfaceAndAutonomousLaps:
+    """Verifies SimCarInterface contract and multi-theme autonomous lap completion.
+
+    Description:
+        Proves the exact same Vision + PID Control pipeline drives the
+        simulated car for >= 1 full lap in < 60 seconds with ZERO off-track
+        violations across White Mat, Dark Asphalt, and High-Contrast Gray.
+    """
+
+    def test_sim_interface_contract_and_theme_switching(self) -> None:
+        """Verify SimCarInterface implements CarInterface and switches themes cleanly.
+
+        Description:
+            Validates context-manager lifecycle, FPV/mini-map dimensions,
+            dynamic theme switching, and invalid theme rejection.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        assert isinstance(sim, CarInterface)
+        with sim:
+            assert sim.is_connected is True
+            sim.send_control(62.0, 55.0)
+            assert sim.get_last_command() == (62.0, 55.0)
+            snap = sim.step()
+            assert snap.fpv_frame.shape == (
+                settings.SIM_FPV_HEIGHT,
+                settings.SIM_FPV_WIDTH,
+                3,
+            )
+            assert snap.minimap_frame.shape == (
+                settings.SIM_MINIMAP_SIZE_PX,
+                settings.SIM_MINIMAP_SIZE_PX,
+                3,
+            )
+
+            sim.set_theme(settings.SIM_THEME_DARK_ASPHALT)
+            assert sim.theme.name == settings.SIM_THEME_DARK_ASPHALT
+
+        assert sim.is_connected is False
+        with pytest.raises(ValueError, match="Unknown track theme"):
+            get_theme("Neon Rainbow")
+
+    @pytest.mark.parametrize("theme_name", settings.SIM_AVAILABLE_THEMES)
+    def test_autonomous_completes_full_lap_under_60s_zero_off_track(
+        self,
+        theme_name: str,
+    ) -> None:
+        """Verify autonomous control loop completes >= 1 lap < 60s with 0 off-track on each theme.
+
+        Description:
+            Runs the exact ``ColorAgnosticVisionPipeline`` and
+            ``AutopilotController`` in closed loop against ``SimCarInterface``
+            for the parametrized track theme until 1 full lap completes (bounded
+            by 60 simulated seconds), asserting zero off-track violations and
+            accurate automatic polarity detection.
+
+        Args:
+            theme_name (str): Simulator track theme identifier.
+
+        Returns:
+            None.
+        """
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(theme_name=theme_name)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+        )
+
+        dt = settings.SIM_DT_SEC
+        max_steps = int(round(settings.RACE_DURATION_SEC / dt))
+        polarities = []
+
+        with sim:
+            snap = sim.reset()
+            for _ in range(max_steps):
+                vision = pipeline.process(snap.fpv_frame)
+                polarities.append(vision.detected_polarity)
+                cmd = autopilot.compute_command(vision=vision, dt=dt)
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=dt)
+
+                assert snap.state.off_track_violations == 0, (
+                    f"Off-track violation on theme '{theme_name}' at "
+                    f"t={snap.state.elapsed_time_sec:.2f}s, "
+                    f"CTE={snap.state.cross_track_error_m:.3f}m"
+                )
+                if snap.state.laps_completed >= 1:
+                    break
+
+        dominant_polarity = max(set(polarities), key=polarities.count)
+        assert dominant_polarity == sim.theme.expected_polarity
+        assert snap.state.laps_completed >= 1
+        assert snap.state.elapsed_time_sec < settings.RACE_DURATION_SEC
+        assert snap.state.off_track_violations == 0
