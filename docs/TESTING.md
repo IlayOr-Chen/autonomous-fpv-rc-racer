@@ -1,0 +1,71 @@
+# Testing Strategy & Verification Plan (`docs/TESTING.md`)
+
+**Project**: Autonomous FPV RC Racer — Ex4: *The Amazing Race*  
+**Course**: Introduction to Software Engineering, Ariel University  
+**Version**: 1.0 (Living Document — Updated Every Milestone)  
+**Authors**: Ilay & Roie  
+
+---
+
+## 1. Testing Philosophy & Zero-Tolerance Policy
+
+In a previous assignment, omitting a dedicated testing document and leaving algorithmic verification incomplete resulted in a 12-point penalty. For Ex4, we enforce a **Zero-Tolerance Quality Policy**:
+
+1. Every software subsystem has dedicated automated `pytest` unit tests.
+2. End-to-end integration tests verify the full pipeline (`Frame -> Vision -> Control -> CarInterface -> Recorder`).
+3. Color-agnostic vision invariants are tested across **both light-mat and dark-mat synthetic frames** AND evaluated headlessly on **all real FPV videos in `data/`**.
+4. Closed-loop autonomous driving is mathematically verified inside the simulator across **all 3 track color themes** (`>= 1` full lap in `< 60 s` with `0` off-track violations).
+5. Manual live-demo acceptance tests validate GUI responsiveness, keyboard controls (`WASD`/Arrows), Emergency Stop (`SPACE`/`ESC`), and physical RC car safety.
+
+---
+
+## 2. Test Pyramid & Module Coverage Plan
+
+| Layer | Test Module(s) | Scope & Key Assertions | Status |
+| :--- | :--- | :--- | :--- |
+| **Config & Hygiene** | `tests/test_config.py` | Named constants sanity, UDP base packet & bounds, `TunableProfile` validation (odd block size, speed bounds, unknown keys), `ProfileManager` JSON save/load round-trip. | **Implemented & Passing** |
+| **Hardware Comms** | `tests/test_udp_protocol.py`, `tests/test_frame_grabber.py` | 16-byte packet layout, steering/throttle byte clamping, exact XOR checksum (`byte[9]^byte[10]^byte[11]`), 20 Hz heartbeat cadence, 10x stop+center safety burst, thread-safe latest-frame dropping without lag buildup. | Planned (Milestone 2) |
+| **Vision Pipeline** | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py` | Horizon ROI cropping, auto polarity detection on light vs. dark road mats, classroom clutter & adjacent-lane rejection, bottom-up strip tracking, segment-by-segment `dx/dy` slope & curvature accuracy, hairpin single-border turn memory. | Planned (Milestone 3) |
+| **Control Loop** | `tests/test_control_loop.py` | PID proportional/integral/derivative math, anti-windup integral clamp, curvature feedforward, strict `[0, 100]%` wheel & speed clamping, adaptive straight acceleration vs. corner deceleration, manual/auto arbitration & emergency stop override. | Planned (Milestone 4) |
+| **FPV Simulation** | `tests/test_simulation.py` | Bicycle/Ackermann kinematics integration, off-track detection, lap counter & 60s timer, autonomous lap completion (`>= 1` lap `< 60 s`, `0` off-track) across `White Mat`, `Dark Asphalt`, and `High-Contrast Gray`. | Planned (Milestone 5) |
+| **Race Recorder** | `tests/test_recorder.py` | Synchronized creation of `original_<ts>.mp4`, `overlay_<ts>.mp4`, and `telemetry_<ts>.csv`; verifies readable video frames, exact `time,frame,wheel,speed` header, and matching frame count. | Planned (Milestone 6) |
+| **System Integration** | `tests/test_integration.py` | Full end-to-end closed-loop tick from simulated FPV frame through `ColorAgnosticVisionPipeline`, `AutopilotController`, `SimCarInterface`, and `RaceRecorder`. | Planned (Milestone 8) |
+
+---
+
+## 3. Real-Video Headless Verification Protocol
+
+Whenever local FPV recordings exist in `data/` (e.g., `4.mp4` through `8.mp4`), we run:
+
+```bash
+python scripts/evaluate_video.py
+```
+
+**Pass Criteria**:
+- Processes every video in `data/` without runtime exceptions.
+- Exports annotated diagnostic frames into `tmp_debug/` (gitignored) for visual inspection of straightaways and tight hairpins.
+- Reports per-video detection rate (%), steering smoothness (mean frame-to-frame delta %), average latency (ms), and FPS (`>= 25 FPS` target).
+- Yellow center line tracks the active lane smoothly without jumping to classroom shoes, floor reflections, or neighboring track loops.
+
+---
+
+## 4. Manual Live-Demo Acceptance Checklist (Pre-Demo Gate)
+
+Before any live demonstration or final submission, verify every item manually:
+
+- [ ] **AC-01 — Instant Source Switching**: Switch smoothly between `Simulation`, `Video File (data/)`, and `Live RC Car (RTSP/UDP)` without UI freezes or crashes.
+- [ ] **AC-02 — Manual Driving**: In `MANUAL` mode, drive the simulated car and physical RC car smoothly with `W/A/S/D` and Arrow keys while live AI overlay & telemetry remain active.
+- [ ] **AC-03 — Autonomous Mode**: Toggle to `AUTONOMOUS` mode (`M` or GUI button); verify hands-free lane tracking, adaptive corner deceleration, and animated steering wheel alignment.
+- [ ] **AC-04 — Emergency Stop Safety**: Press `SPACE`, `ESC`, or click the Big Red Emergency Stop button; confirm immediate `STOPPED` badge, `Speed: 0%`, `Wheel: 50%`, and 10x stop+center UDP packets dispatched on hardware.
+- [ ] **AC-05 — Simulator Multi-Theme Invariance**: Switch between `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray`; verify automatic polarity switches and the car completes laps cleanly on all 3 themes.
+- [ ] **AC-06 — Video Playback Controls**: Open a video from `data/` and verify Play, Pause, Loop, Step-Frame, and Replay controls update the yellow lane overlay and `Wheel`/`Speed` HUD cleanly.
+- [ ] **AC-07 — Race Recording Output**: Click `RECORD RACE`, run for 10+ seconds, stop recording, and confirm `recordings/` contains valid `original_<ts>.mp4`, `overlay_<ts>.mp4`, and `telemetry_<ts>.csv` (`time,frame,wheel,speed`).
+- [ ] **AC-08 — Live Parameter Persistence**: Adjust ROI and PID sliders in the sidebar, click Save Config, restart the app, and confirm values reload identically.
+
+---
+
+## 5. Automated Test Execution Log
+
+| Milestone | Command | Tests Passed | Failures | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| Milestone 1 (`docs/setup-and-srs`) | `pytest` | **19 passed** | 0 | Config constants, UDP spec invariants & `ProfileManager` validation/JSON round-trip |
