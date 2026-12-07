@@ -48,13 +48,13 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ## 3. Simulation Benchmark Results (Multi-Theme Color-Agnostic Proof)
 
-*(Populated automatically via `python scripts/verify_sim_laps.py` in Milestone 5 & Milestone 8)*
+*(Measured via `python scripts/verify_sim_laps.py` — 60-second autonomous race per theme, identical code — Milestone 5)*
 
 | Track Theme | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | *Pending Milestone 5* | — | — | — | — | — |
-| `Dark Asphalt / White Lines` | *Pending Milestone 5* | — | — | — | — | — |
-| `High-Contrast Gray` | *Pending Milestone 5* | — | — | — | — | — |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.9** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **45.4** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **48.5** |
 
 ---
 

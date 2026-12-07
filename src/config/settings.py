@@ -188,18 +188,18 @@ SPEED_PERCENT_MIN: float = 0.0
 SPEED_PERCENT_MAX: float = 100.0
 
 # PID + curvature feedforward steering defaults
-DEFAULT_PID_KP: float = 34.0
-DEFAULT_PID_KI: float = 0.8
-DEFAULT_PID_KD: float = 7.5
-DEFAULT_CURVATURE_FF_GAIN: float = 22.0
+DEFAULT_PID_KP: float = 58.0
+DEFAULT_PID_KI: float = 0.2
+DEFAULT_PID_KD: float = 3.5
+DEFAULT_CURVATURE_FF_GAIN: float = 8.0
 PID_INTEGRAL_CLAMP: float = 25.0
 PID_DERIVATIVE_FILTER_ALPHA: float = 0.35
 PID_MIN_DT_SEC: float = 1e-4
 PID_MAX_DT_SEC: float = 0.25
 
 # Adaptive speed controller defaults
-DEFAULT_MAX_STRAIGHT_SPEED_PCT: float = 78.0
-DEFAULT_MIN_CURVE_SPEED_PCT: float = 34.0
+DEFAULT_MAX_STRAIGHT_SPEED_PCT: float = 68.0
+DEFAULT_MIN_CURVE_SPEED_PCT: float = 28.0
 SPEED_ERROR_WEIGHT: float = 0.55
 SPEED_CURVATURE_WEIGHT: float = 0.45
 LOW_CONFIDENCE_SPEED_FACTOR: float = 0.75
@@ -224,26 +224,34 @@ SIM_MINIMAP_SIZE_PX: int = 240
 
 # Track geometry (meters in top-down world space)
 SIM_TRACK_LANE_WIDTH_M: float = 1.05
-SIM_TRACK_BORDER_WIDTH_M: float = 0.07
+SIM_TRACK_BORDER_WIDTH_M: float = 0.06
 SIM_TRACK_DASH_WIDTH_M: float = 0.045
-SIM_TRACK_DASH_LENGTH_M: float = 0.28
-SIM_TRACK_DASH_GAP_M: float = 0.24
-SIM_TRACK_SAMPLE_POINTS: int = 720
+SIM_TRACK_DASH_LENGTH_M: float = 0.24
+SIM_TRACK_DASH_GAP_M: float = 0.22
+SIM_TRACK_SAMPLE_POINTS: int = 900
 SIM_OFF_TRACK_MARGIN_RATIO: float = 0.52
+SIM_WORLD_PIXELS_PER_METER: float = 120.0
+SIM_WORLD_PADDING_M: float = 1.60
+SIM_MAT_OUTER_MARGIN_M: float = 0.35
+SIM_TRAIL_MAX_POINTS: int = 180
+SIM_LAP_HALFWAY_CHECKPOINT: float = 0.45
+SIM_LAP_WRAP_HIGH_THRESHOLD: float = 0.85
+SIM_LAP_WRAP_LOW_THRESHOLD: float = 0.15
 
 # Car bicycle / Ackermann kinematics
 SIM_CAR_WHEELBASE_M: float = 0.24
-SIM_CAR_MAX_SPEED_MPS: float = 2.6
-SIM_CAR_MAX_STEER_RAD: float = 0.62
+SIM_CAR_MAX_SPEED_MPS: float = 2.4
+SIM_CAR_MAX_REVERSE_MPS: float = 1.1
+SIM_CAR_MAX_STEER_RAD: float = 0.64
 SIM_CAR_ACCEL_RESPONSE: float = 5.5
-SIM_CAR_STEER_RESPONSE: float = 11.0
+SIM_CAR_STEER_RESPONSE: float = 12.0
 
-# Virtual FPV low-mounted wide-angle camera parameters
-SIM_CAMERA_HEIGHT_M: float = 0.14
-SIM_CAMERA_PITCH_RAD: float = 0.06
-SIM_CAMERA_HFOV_DEG: float = 82.0
-SIM_CAMERA_NEAR_PLANE_M: float = 0.20
-SIM_CAMERA_FAR_PLANE_M: float = 5.50
+# Virtual FPV low-mounted wide-angle camera parameters (matched to 1.05 m metric lane)
+SIM_CAMERA_HEIGHT_M: float = 0.48
+SIM_CAMERA_PITCH_RAD: float = 0.03
+SIM_CAMERA_HFOV_DEG: float = 100.0
+SIM_CAMERA_NEAR_PLANE_M: float = 0.25
+SIM_CAMERA_FAR_PLANE_M: float = 6.50
 
 # Simulator visual theme identifiers
 SIM_THEME_WHITE_MAT: str = "White Mat / Black Lines"
