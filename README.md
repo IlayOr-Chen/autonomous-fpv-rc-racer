@@ -162,13 +162,23 @@ autonomous-fpv-rc-racer/
 
 ---
 
-## Current Milestone Progress & Results Summary
+## Verified Performance & Results Summary
 
-- **Milestone 1 (`docs/setup-and-srs`)**: Repository hygiene (`.gitignore` protects local `data/*.mp4`), centralized zero-magic-numbers configuration (`src/config/`), formal SRS, Simulation Technical Review, Testing Strategy, and Benchmark framework completed.
-- **Milestone 2 (`feature/car-comms`)**: Abstract `CarInterface`, exact 16-byte UDP protocol with XOR checksum, threaded 20 Hz `RCCarDriver` with 10x stop+center emergency shutdown, zero-lag `LatestFrameGrabber`, and `VideoFilePlayer` implemented & verified (**54/54 tests passing**).
-- **Milestone 3 (`feature/vision-pipeline`)**: Complete color-agnostic 6-stage vision pipeline (ROI crop, CLAHE, auto polarity, bottom-anchored road-mat isolation, symmetric triplet bottom-up strip tracker, segment-by-segment `dx/dy` slope/curvature, bright yellow Tesla AR overlay) + headless evaluator verified across **all 5 real FPV videos (`data/4.mp4`–`8.mp4`)**: **99.1%–100% direct lock, 100.0% effective tracking, 42–48 FPS (~21–23 ms latency)**, **67/67 tests passing**.
-- **Milestone 4 (`feature/controller-pid`)**: `PIDSteeringController` (0–100% with anti-windup + curvature feedforward), `AdaptiveSpeedController` (fast on straights, smooth corner braking), and unified `AutopilotController` (Autonomous / Manual WASD / Emergency Stop latch) implemented & verified (**77/77 tests passing**).
-- **Milestone 5 (`feature/simulator`)**: Interactive Multi-Theme FPV Racing Track Simulator (`White Mat`, `Dark Asphalt`, `High-Contrast Gray`), low-angle perspective projector + 2D mini-map, Ackermann kinematics, 60s timer & lap counter verified headlessly: **3 full laps in 60s (`16.53–16.63 s` best lap), `0.089–0.090 m` mean CTE, ZERO off-track violations, and 43.9–48.5 FPS across ALL 3 color themes** (**83/83 tests passing**).
-- **Milestone 6 (`feature/recording-and-csv`)**: Thread-safe `RaceRecorder` producing synchronized `original_<ts>.mp4`, `overlay_<ts>.mp4`, exact `telemetry_<ts>.csv` (`time,frame,wheel,speed`), and PNG screenshots implemented & verified (**86/86 tests passing**).
-- **Milestone 7 (`feature/gui-dashboard`)**: Futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard** (`main.py` + `src/gui/`) with live AR HUD, animated rotating steering wheel, radial speedometer, 2D mini-map, 60s countdown + lap counter, instant source/theme switching, Play/Pause/Step/Replay, global `WASD` + `M` + `SPACE`/`ESC` Emergency Stop hotkeys, live tuning sliders with Save/Load, and synchronized Race Recording (**87/87 tests passing**).
-- **Upcoming Final Milestone**: Full Integration Test Suite, Final Benchmark/Results Polish & Release (`dev` → `main`).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**90/90 `pytest` tests passing**, **0 docstring errors**, **0 unused imports** across 52 Python files).
+
+### Multi-Theme Autonomous Simulation (60-Second Races — Identical Code)
+| Track Theme | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.9** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **45.4** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **48.5** |
+
+### Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames)
+| Metric | Measured Range Across All 5 Real Videos |
+| :--- | :--- |
+| **Direct Lane Lock Rate** | **99.1% – 100.0%** |
+| **Effective Tracking Rate** | **100.0%** (every video) |
+| **Mean Per-Frame Latency** | **20.6 ms – 21.6 ms** |
+| **Throughput** | **46.3 – 48.5 FPS** (`848x478` on laptop CPU) |
+
+See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

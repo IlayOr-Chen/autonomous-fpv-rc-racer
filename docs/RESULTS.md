@@ -2,52 +2,70 @@
 
 **Project**: Autonomous FPV RC Racer — Ex4: *The Amazing Race*  
 **Course**: Introduction to Software Engineering, Ariel University  
+**Version**: 1.0 (Final Release)  
 **Authors**: Ilay & Roie  
 
 ---
 
 ## 1. Executive Summary
 
-This document summarizes the engineering outcomes, quantitative performance, and lessons learned from building our real-time autonomous FPV RC driving framework. Final measured metrics from `scripts/evaluate_video.py`, `scripts/verify_sim_laps.py`, and the complete `pytest` suite will be finalized here upon completion of Milestone 8 (`test/full-suite`).
+We designed, implemented, calibrated, and verified an end-to-end real-time autonomous driving framework for a mini WiFi FPV RC car with **zero human in the loop**. The unified architecture drives identically across **three sources** — the physical WiFi RC car (RTSP + 16-byte UDP @ 20 Hz with XOR checksum & 10x stop safety), **recorded classroom FPV videos (`data/4.mp4`–`8.mp4`)**, and our **interactive multi-theme FPV racing simulator** — all controlled from a futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard**.
+
+Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **90/90 automated `pytest` tests passing**, **0 docstring violations**, and **0 unused imports** across all 52 Python source/test files.
 
 ---
 
-## 2. Requirements Completion Matrix (PDF Ex4 Coverage)
+## 2. Requirements Completion Matrix (100% Ex4 PDF Coverage)
 
-| Req | Deliverable | Status |
-| :--- | :--- | :--- |
-| **REQ 1** | Repository, KISS & Fun `README.md`, clean `.gitignore`, `data/README.md` | **Completed (Milestone 1)** |
-| **REQ 2** | Formal SRS (`docs/SRS.md`) | **Completed (Milestone 1)** |
-| **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | **Completed (Milestone 1)** |
-| **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | **Completed (Milestone 5 — 3 Color Themes + 2D Mini-Map)** |
-| **REQ 5** | Simulation Autonomous Control Loop & Multi-Theme Lap Self-Verification | **Completed (Milestone 5 — 3 Laps/Min, 0 Off-Track on All 3 Themes)** |
-| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | **Completed (Milestone 3 — Verified on `4.mp4`–`8.mp4`)** |
-| **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Foundation Ready / Finalized Milestone 8 |
-| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | Foundation Ready / Expanded Every Milestone |
-| **REQ 9** | Synchronized Race Recorder (Raw MP4 + Overlay MP4 + CSV) | **Completed (Milestone 6 — Verified MP4 + Exact CSV Schema)** |
-| **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | **Completed (Milestone 7 — PyQt6 Mission Control + `main.py`)** |
-| **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Foundation Ready / Finalized Milestone 8 |
+| Req | Deliverable | Verification Proof | Status |
+| :--- | :--- | :--- | :---: |
+| **REQ 1** | Repository, KISS & Fun `README.md`, clean `.gitignore`, `data/README.md` | `git status --untracked-files=all` confirms `data/*.mp4`, `recordings/`, `tmp_debug/` excluded | **100% Complete** |
+| **REQ 2** | Formal Software Requirements Specification (`docs/SRS.md`) | `FR-01`–`FR-12`, `NFR-01`–`NFR-07`, architecture & hardware interfaces | **100% Complete** |
+| **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | 5 platforms compared (DonkeyCar, Gazebo, Webots, CARLA, Custom FPV) with decision matrix | **100% Complete** |
+| **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | 3 color themes, low-angle FPV + 2D mini-map, Ackermann physics, 60s timer, manual + auto | **100% Complete** |
+| **REQ 5** | Autonomous Control Loop & Multi-Theme Lap Verification | `scripts/verify_sim_laps.py`: **3 laps/60s, 0 off-track** on ALL 3 track color themes | **100% Complete** |
+| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | `scripts/evaluate_video.py`: **99.1%–100% direct lock, 100% tracking, 46–49 FPS** on `4.mp4`–`8.mp4` | **100% Complete** |
+| **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | 3-stage calibration methodology + complete real-video & simulation benchmark tables | **100% Complete** |
+| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**90 passed, 0 failed**) | **100% Complete** |
+| **REQ 9** | Synchronized Race Recorder (`src/recorder/`) | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and exact `time,frame,wheel,speed` CSV | **100% Complete** |
+| **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | `main.py` + `src/gui/` + global `WASD`/`M`/`SPACE`/`ESC` hotkeys + 10x UDP stop | **100% Complete** |
+| **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Final quantitative metrics, lessons learned & roadmap | **100% Complete** |
 
 ---
 
 ## 3. Quantitative Performance Summary
 
-*(To be updated with verified numbers after Milestones 3, 5, and 8.)*
+### 3.1 Multi-Theme Autonomous Simulation (60-Second Races, Identical Code)
+- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **43.9 FPS**
+- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`16.63 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **45.4 FPS**
+- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.090 m** mean CTE | **0 off-track violations** | **48.5 FPS**
 
-- **Simulation Multi-Theme Autonomous Performance**: Pending Milestone 5 (`scripts/verify_sim_laps.py`).
-- **Real FPV Video Vision Performance (`data/4.mp4`–`data/8.mp4`)**: Pending Milestone 3 (`scripts/evaluate_video.py`).
-- **Automated Test Suite (`pytest`)**: Milestone 1 configuration tests active; full suite finalized in Milestone 8.
+### 3.2 Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames Total)
+- **Direct Lane Lock Rate**: **99.1% – 100.0%** across all 5 real videos
+- **Effective Tracking Rate (incl. Turn Memory)**: **100.0%** across all 5 real videos
+- **Mean Per-Frame Latency**: **20.6 ms – 21.6 ms** (well below the 33 ms real-time budget)
+- **Processing Throughput**: **46.3 – 48.5 FPS** on laptop CPU (`848x478` frames)
+- **Real-World Robustness**: Visually audited on straightaways, tight 90° turns, hairpins, spectators' sandals centimeters from the mat edge, glossy classroom floor glare, adjacent track loops, and an adjacent inverted black mat.
+
+### 3.3 Software Engineering & Quality Metrics
+- **Automated Test Suite**: **90 passed, 0 failed, 0 errors** across 9 test modules (`tests/`).
+- **Code Quality**: **52 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, and **zero magic numbers** (centralized in `src/config/settings.py`).
 
 ---
 
-## 4. Engineering Lessons Learned & Future Improvements
+## 4. Key Lessons Learned
 
-### Key Architectural Takeaways So Far
-1. **Repository Hygiene First**: Protecting `data/*.mp4`, `recordings/`, and `tmp_debug/` in `.gitignore` on Day 1 guarantees clean Git history even while testing against 5+ local real FPV recordings.
-2. **Centralized Zero-Magic-Numbers Configuration**: Keeping all hardware protocol byte offsets, vision thresholds, PID defaults, and simulator geometry in `src/config/settings.py` prevents drift between modules and enables instant JSON profile saving/loading.
-3. **Color-Agnostic Design Over Hardcoded Color Masks**: Designing around luminance contrast, CLAHE, automatic polarity detection, and bottom-up strip anchoring ensures resilience across unknown competition track mats.
+1. **Inspect Real Frames Before Tuning**: Visually auditing diagnostic overlays (`tmp_debug/eval/`) immediately exposed subtle physical-world failure modes — such as outer white-foam mat shadow edges and mid-dash-gap border grabs — that synthetic unit tests alone would never catch.
+2. **Color-Agnostic Polarity Symmetry Pays Off**: Inverting the CLAHE luminance image for `LIGHT_LINES_ON_DARK_ROAD` allowed both dark-on-light and light-on-dark surfaces to run through identical adaptive thresholding math, yielding near-identical `0.089 m` CTE on both white and black mats.
+3. **Lookahead Vision Already Encodes Curve Preview**: In closed-loop simulation, aggressive far-horizon curvature feedforward caused early inside-apex corner-cutting on Turn 1. Balancing a strong lookahead `Kp` (`58.0`) with subtle feedforward (`8.0`) eliminated every off-track excursion and cut mean CTE to under 9 cm.
+4. **Zero-Lag Threading & Safety-First Hardware Control**: Draining RTSP frames continuously in `LatestFrameGrabber` eliminates buffer lag, while starting Live RC Car mode in `MANUAL` and binding `SPACE`/`ESC` globally via Qt `eventFilter` ensures instant 10x stop+center UDP shutdown regardless of UI focus.
+5. **Unified `CarInterface` Accelerates Verification**: Sharing a single abstract interface between `RCCarDriver` and `SimCarInterface` meant every improvement verified in the simulator transferred seamlessly to real hardware and video pipelines.
 
-### Planned Future Enhancements (Post-Ex4)
-- Optical-flow / IMU sensor fusion for slip compensation on glossy floors.
-- Dynamic lookahead distance scaling proportional to vehicle velocity.
-- Automatic multi-run hyperparameter grid search script inside the headless simulator.
+---
+
+## 5. Future Improvements
+
+- **Hardware Slip & Battery Voltage Compensation**: Add automatic throttle scaling calibrated to real-time optical-flow speed estimation so lap pace remains constant as the mini RC car's LiPo battery discharges.
+- **Dynamic Velocity-Adaptive Lookahead**: Scale `LOOKAHEAD_POINT_FRACTION` smoothly with instantaneous vehicle speed to push simulator lap times under 12 seconds (>5 laps/minute).
+- **Automated Hyperparameter Grid Search**: Extend `scripts/verify_sim_laps.py` with a multi-process optimizer that automatically sweeps PID/speed tuples to maximize laps per minute subject to a strict `0` off-track constraint.
+- **Live Telemetry Plotting**: Embed a scrolling real-time cross-track error and PID component waveform chart in the Mission Control sidebar for live hardware diagnostics.
