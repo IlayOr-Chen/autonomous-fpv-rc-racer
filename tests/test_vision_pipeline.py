@@ -1,0 +1,287 @@
+"""Unit tests for the color-agnostic vision pipeline and Tesla AR renderer.
+
+Description:
+    Validates automatic polarity detection on both white-mat and dark-mat
+    synthetic FPV frames, identical color-agnostic left/right curve tracking,
+    upper-frame clutter rejection, adjacent-lane immunity, single-border
+    hairpin fallback, blind turn memory, and bright yellow AR rendering.
+"""
+
+from typing import Callable
+
+import numpy as np
+import pytest
+
+from src.config import TunableProfile, settings
+from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer
+
+
+class TestColorAgnosticVisionPipeline:
+    """Verifies color-agnostic preprocessing, tracking, and slope integration.
+
+    Description:
+        Exercises the complete ``ColorAgnosticVisionPipeline`` on diverse
+        synthetic lighting and geometry conditions.
+    """
+
+    def test_auto_polarity_detects_light_and_dark_tracks_identically(
+        self,
+        white_mat_straight_frame: np.ndarray,
+        dark_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify AUTO polarity identifies dark-on-light and light-on-dark roads accurately.
+
+        Description:
+            Processes a white mat with black lines, resets, and processes a
+            dark asphalt mat with white lines; confirms both achieve centered
+            lane lock with opposite resolved polarities.
+
+        Args:
+            white_mat_straight_frame (np.ndarray): White-mat test frame fixture.
+            dark_mat_straight_frame (np.ndarray): Dark-mat test frame fixture.
+
+        Returns:
+            None.
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+
+        res_white = pipeline.process(white_mat_straight_frame)
+        assert res_white.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        assert res_white.tracking.detected is True
+        assert abs(res_white.slope.lateral_error) < 0.12
+        assert abs(res_white.slope.curvature) < 0.15
+
+        pipeline.reset()
+        res_dark = pipeline.process(dark_mat_straight_frame)
+        assert res_dark.detected_polarity == settings.POLARITY_LIGHT_ON_DARK
+        assert res_dark.tracking.detected is True
+        assert abs(res_dark.slope.lateral_error) < 0.12
+        assert abs(res_dark.slope.curvature) < 0.15
+
+    @pytest.mark.parametrize(
+        ("road_luma", "line_luma"),
+        [(215, 20), (38, 235)],
+        ids=["white_mat", "dark_mat"],
+    )
+    def test_curves_tracked_with_correct_sign_on_both_track_colors(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+        road_luma: int,
+        line_luma: int,
+    ) -> None:
+        """Verify left and right turns yield matching signed curvature on light and dark mats.
+
+        Description:
+            Runs left-curving and right-curving synthetic tracks on both white
+            and dark mats to prove color-agnostic directional consistency.
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+            road_luma (int): Road surface brightness.
+            line_luma (int): Lane marking brightness.
+
+        Returns:
+            None.
+        """
+        left_frame = frame_factory(
+            road_luma=road_luma,
+            line_luma=line_luma,
+            curve_shift_px=-145.0,
+        )
+        right_frame = frame_factory(
+            road_luma=road_luma,
+            line_luma=line_luma,
+            curve_shift_px=145.0,
+        )
+
+        pipe_left = ColorAgnosticVisionPipeline()
+        res_left = pipe_left.process(left_frame)
+        assert res_left.tracking.detected is True
+        assert res_left.slope.curvature < -0.05
+        assert res_left.slope.lateral_error < 0.0
+
+        pipe_right = ColorAgnosticVisionPipeline()
+        res_right = pipe_right.process(right_frame)
+        assert res_right.tracking.detected is True
+        assert res_right.slope.curvature > 0.05
+        assert res_right.slope.lateral_error > 0.0
+
+    def test_adjacent_lane_and_background_clutter_do_not_hijack_tracking(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+    ) -> None:
+        """Verify upper classroom clutter and a neighboring left lane are rejected.
+
+        Description:
+            Adds heavy background clutter above the horizon and a bold
+            neighboring track line on the far left; confirms lane center stays
+            centered on the car's active lane.
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+
+        Returns:
+            None.
+        """
+        frame = frame_factory(
+            road_luma=215,
+            line_luma=20,
+            curve_shift_px=0.0,
+            include_clutter=True,
+            include_adjacent_lane=True,
+        )
+        pipeline = ColorAgnosticVisionPipeline()
+        result = pipeline.process(frame)
+        assert result.tracking.detected is True
+        assert abs(result.slope.lateral_error) < 0.12
+
+    def test_single_border_hairpin_occlusion_still_tracks_lane(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+    ) -> None:
+        """Verify missing right border during a hairpin still locks onto the lane.
+
+        Description:
+            Drops the right lane border completely during a left bend and
+            verifies the bottom-up tracker infers a valid left-curving center.
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+
+        Returns:
+            None.
+        """
+        frame = frame_factory(
+            road_luma=215,
+            line_luma=20,
+            curve_shift_px=-120.0,
+            drop_right_border=True,
+        )
+        pipeline = ColorAgnosticVisionPipeline()
+        result = pipeline.process(frame)
+        assert result.tracking.detected is True
+        assert result.slope.curvature < 0.0
+
+    def test_turn_memory_fallback_preserves_turn_direction_when_occluded(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+    ) -> None:
+        """Verify blank/occluded frame after a turn uses decaying turn memory.
+
+        Description:
+            Locks onto a sharp right turn and then feeds a featureless blank
+            road frame; confirms ``using_turn_memory=True`` and steering error
+            remains rightward rather than snapping straight to 0.0.
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+
+        Returns:
+            None.
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+        turn_frame = frame_factory(
+            road_luma=215,
+            line_luma=20,
+            curve_shift_px=150.0,
+            bottom_offset_px=35.0,
+        )
+        res_turn = pipeline.process(turn_frame)
+        assert res_turn.tracking.detected is True
+        assert res_turn.slope.lateral_error > 0.05
+
+        blank_frame = np.full_like(turn_frame, 215)
+        res_mem = pipeline.process(blank_frame)
+        assert res_mem.tracking.detected is False
+        assert res_mem.tracking.using_turn_memory is True
+        assert res_mem.slope.lateral_error > 0.0
+
+    def test_manual_polarity_override_is_respected(
+        self,
+        white_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify explicit manual polarity profile setting overrides AUTO detection.
+
+        Description:
+            Configures ``LIGHT_LINES_ON_DARK_ROAD`` manually on a light frame
+            and verifies the pipeline honors the manual setting.
+
+        Args:
+            white_mat_straight_frame (np.ndarray): White-mat frame fixture.
+
+        Returns:
+            None.
+        """
+        profile = TunableProfile(polarity_mode=settings.POLARITY_LIGHT_ON_DARK)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        result = pipeline.process(white_mat_straight_frame)
+        assert result.detected_polarity == settings.POLARITY_LIGHT_ON_DARK
+        assert result.polarity_setting == settings.POLARITY_LIGHT_ON_DARK
+
+    def test_empty_frame_raises_value_error(self) -> None:
+        """Verify empty image input raises ValueError explicitly.
+
+        Description:
+            Guards against accidental None or zero-sized frames from cameras.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+        with pytest.raises(ValueError):
+            pipeline.process(np.array([], dtype=np.uint8))
+
+
+class TestTeslaOverlayRenderer:
+    """Verifies Tesla-style AR overlay rendering and bright yellow centerline.
+
+    Description:
+        Ensures rendered overlays preserve dimensions, do not mutate source
+        frames, and visibly draw the bright YELLOW center trajectory.
+    """
+
+    def test_renderer_draws_yellow_center_line_without_mutating_input(
+        self,
+        white_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify renderer outputs valid overlay containing bright yellow centerline pixels.
+
+        Description:
+            Processes a frame, renders the AR overlay with horizon and debug
+            mask enabled, confirms input immutability, and checks that bright
+            yellow BGR pixels appear in the rendered image.
+
+        Args:
+            white_mat_straight_frame (np.ndarray): White-mat frame fixture.
+
+        Returns:
+            None.
+        """
+        original_copy = white_mat_straight_frame.copy()
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(white_mat_straight_frame)
+
+        renderer = TeslaOverlayRenderer()
+        overlay = renderer.render(
+            frame_bgr=white_mat_straight_frame,
+            vision=vision,
+            wheel_pct=55.0,
+            speed_pct=70.0,
+            fps=30.0,
+            mode=settings.MODE_AUTONOMOUS,
+            show_horizon=True,
+            show_debug_mask=True,
+        )
+
+        assert overlay.shape == white_mat_straight_frame.shape
+        assert np.array_equal(white_mat_straight_frame, original_copy)
+        # Verify bright yellow pixels (B<25, G>200, R>220) exist on the overlay
+        yellow_mask = (
+            (overlay[:, :, 0] < 25)
+            & (overlay[:, :, 1] > 200)
+            & (overlay[:, :, 2] > 220)
+        )
+        assert int(np.count_nonzero(yellow_mask)) > 150

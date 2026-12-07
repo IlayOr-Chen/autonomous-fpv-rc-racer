@@ -1,7 +1,7 @@
 {
-  "roi_top_ratio": 0.52,
+  "roi_top_ratio": 0.55,
   "adaptive_block_size": 31,
-  "adaptive_c_offset": 10.0,
+  "adaptive_c_offset": 12.0,
   "polarity_mode": "AUTO",
   "pid_kp": 34.0,
   "pid_ki": 0.8,

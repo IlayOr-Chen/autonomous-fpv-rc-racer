@@ -21,7 +21,7 @@ This document summarizes the engineering outcomes, quantitative performance, and
 | **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | **Completed (Milestone 1)** |
 | **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | Scheduled (Milestone 5) |
 | **REQ 5** | Simulation Autonomous Control Loop & Multi-Theme Lap Self-Verification | Scheduled (Milestone 5) |
-| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | Scheduled (Milestone 3) |
+| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | **Completed (Milestone 3 — Verified on `4.mp4`–`8.mp4`)** |
 | **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Foundation Ready / Finalized Milestone 8 |
 | **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | Foundation Ready / Expanded Every Milestone |
 | **REQ 9** | Synchronized Race Recorder (Raw MP4 + Overlay MP4 + CSV) | Scheduled (Milestone 6) |
