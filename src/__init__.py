@@ -10,6 +10,7 @@ Description:
 __all__ = [
     "config",
     "control",
+    "gui",
     "hardware",
     "recorder",
     "simulation",

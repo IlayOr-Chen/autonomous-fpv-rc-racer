@@ -1,0 +1,1132 @@
+"""Main Tesla-style Autopilot Mission Control window orchestrating all subsystems.
+
+Description:
+    Connects the three input sources (Interactive Multi-Theme FPV Simulator,
+    Recorded FPV Videos in ``data/``, and Live WiFi RC Car RTSP/UDP) through
+    the exact same ``ColorAgnosticVisionPipeline``, ``AutopilotController``,
+    ``TeslaOverlayRenderer``, and ``RaceRecorder`` inside a responsive dark
+    PyQt6 dashboard with global WASD/Arrow + Emergency Stop hotkeys.
+"""
+
+from pathlib import Path
+import time
+from typing import Optional
+
+import cv2
+import numpy as np
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
+from PyQt6.QtGui import QCloseEvent, QImage, QKeyEvent, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.config import ProfileManager, TunableProfile, settings
+from src.control import AutopilotController, ControlCommand, ManualInputState
+from src.gui import theme
+from src.gui.widgets import (
+    MiniMapWidget,
+    SteeringWheelGaugeWidget,
+    TelemetryPanel,
+    TuningPanel,
+)
+from src.hardware import LatestFrameGrabber, RCCarDriver, VideoFilePlayer
+from src.recorder import RaceRecorder
+from src.simulation import SimCarInterface, SimulationSnapshot
+from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer, VisionResult
+
+
+class MissionControlWindow(QMainWindow):
+    """Primary PyQt6 Mission Control Dashboard for Autonomous FPV RC Racing.
+
+    Description:
+        Runs a non-blocking periodic Qt tick loop driving live FPV vision,
+        AR HUD rendering, animated steering wheel/speedometer gauges, 2D
+        mini-map updates, manual/autonomous control arbitration, live tuning
+        sliders, and synchronized race recording.
+
+    Args:
+        data_dir (Path): Directory scanned for local FPV video files.
+        recordings_dir (Path): Directory where recordings and screenshots save.
+        auto_start_timer (bool): Start the 30 FPS refresh timer immediately
+            (can be disabled in headless unit tests for deterministic stepping).
+    """
+
+    def __init__(
+        self,
+        data_dir: Path = settings.DATA_DIR,
+        recordings_dir: Path = settings.RECORDINGS_DIR,
+        auto_start_timer: bool = True,
+    ) -> None:
+        """Initialize all subsystems, build dashboard layout, and install hotkeys.
+
+        Description:
+            Loads the saved ``TunableProfile``, initializes vision, autopilot,
+            simulator, recorder, and dark Tesla UI layout, and opens the
+            default Simulation source.
+
+        Args:
+            data_dir (Path): Directory containing local ``data/*.mp4`` clips.
+            recordings_dir (Path): Output directory for ``RaceRecorder``.
+            auto_start_timer (bool): Whether to start the QTimer automatically.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self._data_dir: Path = Path(data_dir)
+        self._recordings_dir: Path = Path(recordings_dir)
+        self._profile: TunableProfile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+
+        # Core autonomous driving subsystems
+        self._vision: ColorAgnosticVisionPipeline = ColorAgnosticVisionPipeline(self._profile)
+        self._autopilot: AutopilotController = AutopilotController(
+            profile=self._profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+        )
+        self._renderer: TeslaOverlayRenderer = TeslaOverlayRenderer()
+        self._recorder: RaceRecorder = RaceRecorder(output_dir=self._recordings_dir)
+
+        # Backends (active based on selected source)
+        self._sim: SimCarInterface = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        self._sim.connect()
+        self._video_player: Optional[VideoFilePlayer] = None
+        self._live_grabber: Optional[LatestFrameGrabber] = None
+        self._rc_driver: Optional[RCCarDriver] = None
+
+        # Runtime loop & UI state
+        self._active_source: str = settings.SOURCE_SIMULATION
+        self._sim_paused: bool = False
+        self._manual_keys: ManualInputState = ManualInputState()
+        self._last_tick_mono: float = time.monotonic()
+        self._smoothed_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._last_raw_frame: Optional[np.ndarray] = None
+        self._last_overlay_frame: Optional[np.ndarray] = None
+        self._last_source_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._last_command: ControlCommand = ControlCommand(
+            wheel_pct=settings.WHEEL_PERCENT_CENTER,
+            speed_pct=settings.SPEED_PERCENT_MIN,
+            mode=settings.MODE_AUTONOMOUS,
+        )
+        self._last_sim_snapshot: SimulationSnapshot = self._sim.reset()
+
+        self._build_ui()
+        self._refresh_video_list()
+        self._update_source_controls_visibility()
+        self._update_mode_button_style()
+        self._render_current_sim_frame(step_sim=False)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+        self._timer: QTimer = QTimer(self)
+        self._timer.setInterval(settings.GUI_REFRESH_INTERVAL_MS)
+        self._timer.timeout.connect(self.tick)
+        if auto_start_timer:
+            self._timer.start()
+
+    @property
+    def active_source(self) -> str:
+        """Return currently selected video/control source name.
+
+        Description:
+            Exposed for telemetry inspection and automated GUI tests.
+
+        Args:
+            None.
+
+        Returns:
+            str: Active source identifier from ``settings.AVAILABLE_SOURCES``.
+        """
+        return self._active_source
+
+    @property
+    def autopilot(self) -> AutopilotController:
+        """Return the active ``AutopilotController`` instance.
+
+        Description:
+            Allows tests and diagnostics to inspect mode and emergency stop state.
+
+        Args:
+            None.
+
+        Returns:
+            AutopilotController: Active control arbiter.
+        """
+        return self._autopilot
+
+    @property
+    def recorder(self) -> RaceRecorder:
+        """Return the active ``RaceRecorder`` instance.
+
+        Description:
+            Allows tests to verify synchronized recording session outputs.
+
+        Args:
+            None.
+
+        Returns:
+            RaceRecorder: Synchronized MP4/CSV recorder.
+        """
+        return self._recorder
+
+    def _build_ui(self) -> None:
+        """Assemble the Tesla-style Mission Control window layout and controls.
+
+        Description:
+            Constructs the main FPV AR viewport, source & playback bar, mode
+            and Emergency Stop bar, and scrollable right-hand telemetry sidebar.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self.setWindowTitle(settings.GUI_WINDOW_TITLE)
+        self.setMinimumSize(
+            settings.GUI_MIN_WINDOW_WIDTH,
+            settings.GUI_MIN_WINDOW_HEIGHT,
+        )
+        self.setStyleSheet(theme.build_mission_control_stylesheet())
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QHBoxLayout(central)
+        main_layout.setContentsMargins(12, 12, 12, 12)
+        main_layout.setSpacing(12)
+
+        # ======================================================================
+        # LEFT PRIMARY VIEWPORT & CONTROL DECK
+        # ======================================================================
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
+
+        # Top Source & Theme / Video / RTSP Bar
+        source_card = QFrame()
+        source_card.setObjectName("Card")
+        source_layout = QHBoxLayout(source_card)
+        source_layout.setContentsMargins(10, 8, 10, 8)
+        source_layout.setSpacing(8)
+
+        src_lbl = QLabel("SOURCE:")
+        src_lbl.setObjectName("SectionTitle")
+        self._source_combo = QComboBox()
+        for src_name in settings.AVAILABLE_SOURCES:
+            self._source_combo.addItem(src_name)
+        self._source_combo.currentTextChanged.connect(self.switch_source)
+
+        self._theme_combo = QComboBox()
+        for theme_name in settings.SIM_AVAILABLE_THEMES:
+            self._theme_combo.addItem(theme_name)
+        self._theme_combo.currentTextChanged.connect(self.switch_sim_theme)
+
+        self._video_combo = QComboBox()
+        self._video_combo.currentTextChanged.connect(self._on_video_selected)
+
+        self._rtsp_input = QLineEdit(settings.DEFAULT_RTSP_URL)
+        self._rtsp_input.setPlaceholderText("rtsp://172.16.11.1/live/ch00_1")
+        self._connect_live_btn = QPushButton("Reconnect")
+        self._connect_live_btn.clicked.connect(self._reconnect_live_rc)
+
+        self._horizon_chk = QCheckBox("ROI Horizon")
+        self._horizon_chk.setChecked(True)
+        self._debug_chk = QCheckBox("CV Debug Mask")
+        self._debug_chk.setChecked(True)
+
+        source_layout.addWidget(src_lbl)
+        source_layout.addWidget(self._source_combo)
+        source_layout.addWidget(self._theme_combo)
+        source_layout.addWidget(self._video_combo)
+        source_layout.addWidget(self._rtsp_input, stretch=1)
+        source_layout.addWidget(self._connect_live_btn)
+        source_layout.addStretch(1)
+        source_layout.addWidget(self._horizon_chk)
+        source_layout.addWidget(self._debug_chk)
+        left_col.addWidget(source_card)
+
+        # Live FPV AR Video Display
+        video_frame = QFrame()
+        video_frame.setObjectName("Card")
+        video_box = QVBoxLayout(video_frame)
+        video_box.setContentsMargins(6, 6, 6, 6)
+        self._video_label = QLabel("Initializing FPV Feed...")
+        self._video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._video_label.setMinimumSize(640, 460)
+        self._video_label.setStyleSheet("background-color: #05080F; border-radius: 6px;")
+        video_box.addWidget(self._video_label, stretch=1)
+        left_col.addWidget(video_frame, stretch=1)
+
+        # Playback, Driving Mode, Recording & Emergency Stop Deck
+        action_card = QFrame()
+        action_card.setObjectName("Card")
+        action_vbox = QVBoxLayout(action_card)
+        action_vbox.setContentsMargins(10, 8, 10, 8)
+        action_vbox.setSpacing(8)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self._mode_btn = QPushButton("MODE: AUTONOMOUS (M)")
+        self._mode_btn.clicked.connect(self.toggle_driving_mode)
+        self._play_pause_btn = QPushButton("Pause")
+        self._play_pause_btn.clicked.connect(self.toggle_play_pause)
+        self._step_btn = QPushButton("Step Frame")
+        self._step_btn.clicked.connect(self.step_single_frame)
+        self._loop_chk = QCheckBox("Loop Video")
+        self._loop_chk.setChecked(True)
+        self._loop_chk.toggled.connect(self._on_loop_toggled)
+        self._replay_btn = QPushButton("Replay / Reset")
+        self._replay_btn.clicked.connect(self.replay_or_reset)
+
+        row1.addWidget(self._mode_btn)
+        row1.addWidget(self._play_pause_btn)
+        row1.addWidget(self._step_btn)
+        row1.addWidget(self._replay_btn)
+        row1.addWidget(self._loop_chk)
+        row1.addStretch(1)
+        action_vbox.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self._record_btn = QPushButton("RECORD RACE (Raw + Overlay + CSV)")
+        self._record_btn.clicked.connect(self.toggle_recording)
+        self._screenshot_btn = QPushButton("Screenshot")
+        self._screenshot_btn.clicked.connect(self.capture_screenshot)
+        self._estop_btn = QPushButton("EMERGENCY STOP  [SPACE / ESC]")
+        self._estop_btn.setObjectName("EmergencyStopButton")
+        self._estop_btn.clicked.connect(self.trigger_emergency_stop)
+
+        row2.addWidget(self._record_btn)
+        row2.addWidget(self._screenshot_btn)
+        row2.addWidget(self._estop_btn, stretch=1)
+        action_vbox.addLayout(row2)
+
+        self._status_bar_lbl = QLabel(
+            "Keys: W/A/S/D or Arrows (Manual) | M (Auto/Manual) | SPACE / ESC (Emergency Stop)"
+        )
+        self._status_bar_lbl.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: 11px; background: transparent;"
+        )
+        action_vbox.addWidget(self._status_bar_lbl)
+        left_col.addWidget(action_card)
+
+        main_layout.addLayout(left_col, stretch=1)
+
+        # ======================================================================
+        # RIGHT TELEMETRY & TUNING SIDEBAR (SCROLLABLE)
+        # ======================================================================
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setFixedWidth(settings.GUI_SIDEBAR_WIDTH)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        sidebar_container = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar_container)
+        sidebar_layout.setContentsMargins(0, 0, 4, 0)
+        sidebar_layout.setSpacing(10)
+
+        self._telemetry_panel = TelemetryPanel()
+        self._gauge_widget = SteeringWheelGaugeWidget()
+        self._minimap_widget = MiniMapWidget()
+        self._tuning_panel = TuningPanel(initial_profile=self._profile)
+        self._tuning_panel.profile_changed.connect(self._on_profile_changed)
+        self._tuning_panel.status_message.connect(self._set_status)
+
+        sidebar_layout.addWidget(self._telemetry_panel)
+        sidebar_layout.addWidget(self._gauge_widget)
+        sidebar_layout.addWidget(self._minimap_widget)
+        sidebar_layout.addWidget(self._tuning_panel)
+        sidebar_layout.addStretch(1)
+
+        sidebar_scroll.setWidget(sidebar_container)
+        main_layout.addWidget(sidebar_scroll)
+
+    # ==========================================================================
+    # SOURCE & PLAYBACK ORCHESTRATION
+    # ==========================================================================
+
+    def switch_source(self, source_name: str) -> None:
+        """Switch cleanly between Simulation, Video File (data/), and Live RC Car.
+
+        Description:
+            Stops active recording or hardware threads safely before activating
+            the newly selected source, and resets vision/PID temporal state.
+
+        Args:
+            source_name (str): Target source from ``settings.AVAILABLE_SOURCES``.
+
+        Returns:
+            None.
+        """
+        if source_name == self._active_source:
+            return
+
+        if self._recorder.is_recording:
+            self.toggle_recording()
+
+        self._teardown_non_sim_sources()
+        self._active_source = source_name
+        self._vision.reset()
+        self._autopilot.reset()
+        self._sim_paused = False
+        self._play_pause_btn.setText("Pause")
+
+        if source_name == settings.SOURCE_SIMULATION:
+            self._last_sim_snapshot = self._sim.reset()
+            self._last_source_fps = settings.DEFAULT_VIDEO_FPS
+            self._autopilot.set_mode(settings.MODE_AUTONOMOUS)
+            self._render_current_sim_frame(step_sim=False)
+            self._set_status(f"Switched to Simulation ({self._sim.theme.name})")
+
+        elif source_name == settings.SOURCE_VIDEO_FILE:
+            self._minimap_widget.set_standby("Mini-Map active in Simulation Mode")
+            self._refresh_video_list()
+            self._open_selected_video()
+
+        elif source_name == settings.SOURCE_LIVE_RC_CAR:
+            self._minimap_widget.set_standby("Live FPV Telemetry Active (RTSP + UDP)")
+            # Safety-first: start live hardware in MANUAL until operator toggles AUTO
+            self._autopilot.set_mode(settings.MODE_MANUAL)
+            self._reconnect_live_rc()
+
+        self._update_source_controls_visibility()
+        self._update_mode_button_style()
+
+    def switch_sim_theme(self, theme_name: str) -> None:
+        """Switch the simulator track visual theme dynamically and reset polarity memory.
+
+        Description:
+            Proves live color-agnostic tracking when toggling between White Mat,
+            Dark Asphalt, and High-Contrast Gray.
+
+        Args:
+            theme_name (str): Theme name from ``settings.SIM_AVAILABLE_THEMES``.
+
+        Returns:
+            None.
+        """
+        self._sim.set_theme(theme_name)
+        self._vision.reset()
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._last_sim_snapshot = self._sim.render_snapshot()
+            self._render_current_sim_frame(step_sim=False)
+        self._set_status(f"Simulator track theme set to: {theme_name}")
+
+    def toggle_driving_mode(self) -> None:
+        """Toggle between AUTONOMOUS and MANUAL control modes.
+
+        Description:
+            Updates button color, telemetry badge, and status notification.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        new_mode = self._autopilot.toggle_auto_manual()
+        self._update_mode_button_style()
+        self._set_status(f"Control mode switched to {new_mode}")
+
+    def trigger_emergency_stop(self) -> None:
+        """Execute immediate Emergency Stop across controller and active car backend.
+
+        Description:
+            Latches ``STOPPED`` mode, zeroes steering/throttle gauges, halts
+            the simulator car, and transmits 10x stop+center UDP packets when
+            connected to the real RC car.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._autopilot.trigger_emergency_stop()
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._sim.emergency_stop()
+        if self._rc_driver is not None and self._rc_driver.is_connected:
+            self._rc_driver.emergency_stop()
+
+        self._gauge_widget.update_controls(
+            settings.WHEEL_PERCENT_CENTER,
+            settings.SPEED_PERCENT_MIN,
+        )
+        self._update_mode_button_style()
+        self._set_status("EMERGENCY STOP ENGAGED — Press 'MODE' to resume in MANUAL")
+
+    def toggle_play_pause(self) -> None:
+        """Toggle Play/Pause for Simulation or Video File playback.
+
+        Description:
+            Pauses or resumes frame progression cleanly without freezing UI.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._sim_paused = not self._sim_paused
+            self._play_pause_btn.setText("Play" if self._sim_paused else "Pause")
+            self._set_status("Simulation paused" if self._sim_paused else "Simulation running")
+        elif self._active_source == settings.SOURCE_VIDEO_FILE and self._video_player is not None:
+            paused = self._video_player.toggle_pause()
+            self._play_pause_btn.setText("Play" if paused else "Pause")
+            self._set_status("Video paused" if paused else "Video playing")
+
+    def step_single_frame(self) -> None:
+        """Advance exactly one frame while paused in Simulation or Video File mode.
+
+        Description:
+            Enables frame-by-frame inspection of lane tracking and control outputs.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._sim_paused = True
+            self._play_pause_btn.setText("Play")
+            self._render_current_sim_frame(step_sim=True)
+        elif self._active_source == settings.SOURCE_VIDEO_FILE and self._video_player is not None:
+            self._play_pause_btn.setText("Play")
+            pkt = self._video_player.step_frame()
+            if pkt is not None:
+                self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+
+    def replay_or_reset(self) -> None:
+        """Reset Simulation race to start line or replay active Video File from frame 0.
+
+        Description:
+            Clears vision/PID state and restarts the active run cleanly.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._vision.reset()
+        self._autopilot.reset()
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._last_sim_snapshot = self._sim.reset()
+            self._sim_paused = False
+            self._play_pause_btn.setText("Pause")
+            self._render_current_sim_frame(step_sim=False)
+            self._set_status("Simulation race reset to start/finish line")
+        elif self._active_source == settings.SOURCE_VIDEO_FILE and self._video_player is not None:
+            self._video_player.replay()
+            self._play_pause_btn.setText("Pause")
+            self._set_status("Video replaying from frame 0")
+
+    def toggle_recording(self) -> None:
+        """Start or stop synchronized recording (raw MP4, overlay MP4, CSV).
+
+        Description:
+            Opens ``RaceRecorder`` matching the active frame resolution and
+            source FPS, or finalizes files and displays the output path.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._recorder.is_recording:
+            paths = self._recorder.stop()
+            self._record_btn.setObjectName("")
+            self._record_btn.setText("RECORD RACE (Raw + Overlay + CSV)")
+            self._record_btn.setStyleSheet("")
+            self._telemetry_panel.update_badges(self._autopilot.mode, is_recording=False)
+            if paths is not None:
+                self._set_status(
+                    f"Saved recording: {paths.raw_video_path.name}, "
+                    f"{paths.overlay_video_path.name}, {paths.telemetry_csv_path.name}"
+                )
+            return
+
+        if self._last_raw_frame is None:
+            self._set_status("Cannot start recording before first frame arrives")
+            return
+
+        h, w = self._last_raw_frame.shape[:2]
+        paths = self._recorder.start(
+            frame_width=w,
+            frame_height=h,
+            fps=self._last_source_fps,
+        )
+        self._record_btn.setObjectName("RecordActiveButton")
+        self._record_btn.setText("STOP RECORDING")
+        self._record_btn.setStyleSheet(
+            f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; color: #FEF2F2;"
+        )
+        self._telemetry_panel.update_badges(self._autopilot.mode, is_recording=True)
+        self._set_status(f"Recording race -> {paths.telemetry_csv_path.name}")
+
+    def capture_screenshot(self) -> Optional[Path]:
+        """Save the current annotated AR overlay frame as a PNG screenshot.
+
+        Description:
+            Writes a timestamped PNG into ``recordings/`` via ``RaceRecorder``.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[Path]: Saved PNG path, or None if no frame is available yet.
+        """
+        target = self._last_overlay_frame if self._last_overlay_frame is not None else self._last_raw_frame
+        if target is None:
+            self._set_status("No frame available to capture")
+            return None
+        path = self._recorder.save_screenshot(target)
+        self._set_status(f"Screenshot saved: {path.name}")
+        return path
+
+    # ==========================================================================
+    # MAIN REAL-TIME TICK LOOP
+    # ==========================================================================
+
+    def tick(self) -> None:
+        """Execute one real-time frame acquisition, vision, control, and UI update tick.
+
+        Description:
+            Called periodically by ``QTimer`` (and callable directly in headless
+            automated tests for deterministic stepping).
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        now = time.monotonic()
+        wall_dt = max(1e-3, min(0.1, now - self._last_tick_mono))
+        self._last_tick_mono = now
+        inst_fps = 1.0 / wall_dt
+        self._smoothed_fps = 0.85 * self._smoothed_fps + 0.15 * inst_fps
+
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._render_current_sim_frame(step_sim=not self._sim_paused)
+        elif self._active_source == settings.SOURCE_VIDEO_FILE:
+            if self._video_player is not None and self._video_player.is_opened:
+                if not self._video_player.is_paused:
+                    pkt = self._video_player.next_frame()
+                    if pkt is not None:
+                        self._last_source_fps = pkt.source_fps
+                        self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+        elif self._active_source == settings.SOURCE_LIVE_RC_CAR:
+            if self._live_grabber is not None and self._live_grabber.is_running:
+                pkt = self._live_grabber.read_latest(copy=True)
+                if pkt is not None:
+                    self._last_source_fps = pkt.source_fps
+                    self._process_external_frame(pkt.frame, dt=wall_dt, drive_live_car=True)
+
+    def _render_current_sim_frame(self, step_sim: bool) -> None:
+        """Run one Vision -> Autopilot -> SimCarInterface -> AR Overlay cycle.
+
+        Description:
+            Feeds the simulator's FPV image through the exact same vision and
+            control stack used on the physical car, updates gauges, 2D mini-map,
+            60s timer, and optional race recorder.
+
+        Args:
+            step_sim (bool): When True, advances simulator physics by ``SIM_DT_SEC``.
+
+        Returns:
+            None.
+        """
+        raw_fpv = self._last_sim_snapshot.fpv_frame
+        vision = self._vision.process(raw_fpv)
+        cmd = self._autopilot.compute_command(
+            vision=vision,
+            dt=settings.SIM_DT_SEC,
+            manual_input=self._manual_keys,
+        )
+        self._last_command = cmd
+
+        if step_sim:
+            self._autopilot.apply_to_car(self._sim, cmd)
+            self._last_sim_snapshot = self._sim.step(dt=settings.SIM_DT_SEC)
+            raw_fpv = self._last_sim_snapshot.fpv_frame
+            vision = self._vision.process(raw_fpv)
+
+        state = self._last_sim_snapshot.state
+        overlay = self._renderer.render(
+            frame_bgr=raw_fpv,
+            vision=vision,
+            wheel_pct=cmd.wheel_pct,
+            speed_pct=cmd.speed_pct,
+            fps=self._smoothed_fps,
+            mode=cmd.mode,
+            show_horizon=self._horizon_chk.isChecked(),
+            show_debug_mask=self._debug_chk.isChecked(),
+        )
+        self._display_and_record(
+            raw_frame=raw_fpv,
+            overlay_frame=overlay,
+            vision=vision,
+            cmd=cmd,
+            remaining_sec=state.remaining_time_sec,
+            laps=state.laps_completed,
+            off_track_count=state.off_track_violations,
+            best_lap_sec=state.best_lap_time_sec,
+            elapsed_for_csv=state.elapsed_time_sec if step_sim else None,
+        )
+        self._minimap_widget.update_minimap(self._last_sim_snapshot.minimap_frame)
+
+    def _process_external_frame(
+        self,
+        raw_frame: np.ndarray,
+        dt: float,
+        drive_live_car: bool = False,
+    ) -> None:
+        """Process a frame from a local video file or live RTSP camera stream.
+
+        Description:
+            Runs ``ColorAgnosticVisionPipeline`` and ``AutopilotController``,
+            optionally transmits commands to ``RCCarDriver`` in Live RC mode,
+            renders the Tesla AR overlay, updates gauges, and records if active.
+
+        Args:
+            raw_frame (np.ndarray): Raw BGR frame from video file or RTSP stream.
+            dt (float): Time step duration in seconds.
+            drive_live_car (bool): Dispatch command to ``self._rc_driver`` when True.
+
+        Returns:
+            None.
+        """
+        vision = self._vision.process(raw_frame)
+        cmd = self._autopilot.compute_command(
+            vision=vision,
+            dt=dt,
+            manual_input=self._manual_keys,
+        )
+        self._last_command = cmd
+
+        if drive_live_car and self._rc_driver is not None and self._rc_driver.is_connected:
+            self._autopilot.apply_to_car(self._rc_driver, cmd)
+
+        overlay = self._renderer.render(
+            frame_bgr=raw_frame,
+            vision=vision,
+            wheel_pct=cmd.wheel_pct,
+            speed_pct=cmd.speed_pct,
+            fps=self._smoothed_fps,
+            mode=cmd.mode,
+            show_horizon=self._horizon_chk.isChecked(),
+            show_debug_mask=self._debug_chk.isChecked(),
+        )
+        self._display_and_record(
+            raw_frame=raw_frame,
+            overlay_frame=overlay,
+            vision=vision,
+            cmd=cmd,
+            remaining_sec=settings.RACE_DURATION_SEC,
+            laps=0,
+            off_track_count=0,
+            best_lap_sec=None,
+            elapsed_for_csv=None,
+        )
+
+    def _display_and_record(
+        self,
+        raw_frame: np.ndarray,
+        overlay_frame: np.ndarray,
+        vision: VisionResult,
+        cmd: ControlCommand,
+        remaining_sec: float,
+        laps: int,
+        off_track_count: int,
+        best_lap_sec: Optional[float],
+        elapsed_for_csv: Optional[float],
+    ) -> None:
+        """Push annotated overlay to QLabel, update sidebar widgets, and record frame.
+
+        Description:
+            Centralizes UI display and synchronized ``RaceRecorder`` writes.
+
+        Args:
+            raw_frame (np.ndarray): Unmodified BGR frame.
+            overlay_frame (np.ndarray): Annotated AR BGR frame.
+            vision (VisionResult): Vision metadata for telemetry panel.
+            cmd (ControlCommand): Active wheel/speed/mode command.
+            remaining_sec (float): Remaining race seconds.
+            laps (int): Completed laps.
+            off_track_count (int): Off-track violations.
+            best_lap_sec (Optional[float]): Best lap duration.
+            elapsed_for_csv (Optional[float]): Optional explicit CSV timestamp.
+
+        Returns:
+            None.
+        """
+        self._last_raw_frame = raw_frame
+        self._last_overlay_frame = overlay_frame
+
+        if self._recorder.is_recording:
+            self._recorder.write_frame(
+                raw_frame_bgr=raw_frame,
+                overlay_frame_bgr=overlay_frame,
+                wheel_pct=cmd.wheel_pct,
+                speed_pct=cmd.speed_pct,
+                elapsed_time_sec=elapsed_for_csv,
+            )
+
+        rgb = cv2.cvtColor(overlay_frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        pix = QPixmap.fromImage(qimg).scaled(
+            self._video_label.width(),
+            self._video_label.height(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        self._video_label.setPixmap(pix)
+
+        self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
+        pol_short = (
+            "DARK/LIGHT"
+            if vision.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+            else "LIGHT/DARK"
+        )
+        prefix = "AUTO" if vision.polarity_setting == settings.POLARITY_AUTO else "MAN"
+        self._telemetry_panel.update_metrics(
+            remaining_sec=remaining_sec,
+            laps=laps,
+            fps=self._smoothed_fps,
+            latency_ms=vision.processing_ms,
+            polarity_text=f"{prefix} ({pol_short})",
+            off_track_count=off_track_count,
+            best_lap_sec=best_lap_sec,
+        )
+        self._telemetry_panel.update_badges(cmd.mode, is_recording=self._recorder.is_recording)
+
+    # ==========================================================================
+    # HELPER SLOTS & GLOBAL KEYBOARD EVENT FILTER
+    # ==========================================================================
+
+    def _refresh_video_list(self) -> None:
+        """Scan ``data/`` directory and populate the local video file dropdown.
+
+        Description:
+            Lists all supported video files (``.mp4``, ``.avi``, ``.mov``, ``.mkv``)
+            sorted alphabetically.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._video_combo.blockSignals(True)
+        self._video_combo.clear()
+        if self._data_dir.exists():
+            for path in sorted(self._data_dir.iterdir()):
+                if (
+                    path.is_file()
+                    and path.suffix.lower() in settings.SUPPORTED_VIDEO_EXTENSIONS
+                ):
+                    self._video_combo.addItem(path.name, str(path))
+        if self._video_combo.count() == 0:
+            self._video_combo.addItem("(No videos in data/)", "")
+        self._video_combo.blockSignals(False)
+
+    def _on_video_selected(self, _name: str) -> None:
+        """Open the newly selected video when in Video File source mode.
+
+        Description:
+            Responds to dropdown changes by switching ``VideoFilePlayer``.
+
+        Args:
+            _name (str): Selected filename label.
+
+        Returns:
+            None.
+        """
+        if self._active_source == settings.SOURCE_VIDEO_FILE:
+            self._open_selected_video()
+
+    def _open_selected_video(self) -> None:
+        """Instantiate and open ``VideoFilePlayer`` for the selected file in ``data/``.
+
+        Description:
+            Resets vision/PID memory and decodes the first frame immediately.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._video_player is not None:
+            self._video_player.close()
+            self._video_player = None
+
+        file_path_str = self._video_combo.currentData()
+        if not file_path_str:
+            self._video_label.setText("Place .mp4 FPV recordings inside data/")
+            self._set_status("No local video files found in data/")
+            return
+
+        player = VideoFilePlayer(file_path_str, loop=self._loop_chk.isChecked())
+        if not player.open():
+            self._set_status(f"Failed to open video: {file_path_str}")
+            return
+
+        self._video_player = player
+        self._last_source_fps = player.source_fps
+        self._vision.reset()
+        self._autopilot.reset()
+        self._play_pause_btn.setText("Pause")
+        pkt = player.next_frame()
+        if pkt is not None:
+            self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+        self._set_status(f"Loaded video: {Path(file_path_str).name} ({player.source_fps:.1f} FPS)")
+
+    def _reconnect_live_rc(self) -> None:
+        """Connect zero-lag ``LatestFrameGrabber`` (RTSP) and ``RCCarDriver`` (UDP).
+
+        Description:
+            Gracefully handles unreachable WiFi RC cars without crashing the GUI.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._teardown_non_sim_sources()
+        rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
+
+        driver = RCCarDriver()
+        driver.connect()
+        self._rc_driver = driver
+
+        grabber = LatestFrameGrabber(source=rtsp_url)
+        opened = grabber.start()
+        self._live_grabber = grabber
+        if opened:
+            self._set_status(f"Connected to Live RC Car RTSP ({rtsp_url}) & UDP 20Hz")
+        else:
+            self._video_label.setText(
+                f"Live RTSP Stream Offline\n({rtsp_url})\nConnect to RC Car WiFi and click Reconnect"
+            )
+            self._set_status("UDP ready (MANUAL); RTSP stream unreachable — check RC Car WiFi")
+
+    def _teardown_non_sim_sources(self) -> None:
+        """Safely release VideoFilePlayer, LatestFrameGrabber, and RCCarDriver.
+
+        Description:
+            Guarantees 10x stop+center UDP packets are sent whenever leaving
+            Live RC Car mode.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._video_player is not None:
+            self._video_player.close()
+            self._video_player = None
+        if self._live_grabber is not None:
+            self._live_grabber.stop()
+            self._live_grabber = None
+        if self._rc_driver is not None:
+            self._rc_driver.disconnect()
+            self._rc_driver = None
+
+    def _on_loop_toggled(self, enabled: bool) -> None:
+        """Sync loop checkbox state to the active ``VideoFilePlayer``.
+
+        Description:
+            Allows toggling continuous video looping on the fly.
+
+        Args:
+            enabled (bool): New loop toggle value.
+
+        Returns:
+            None.
+        """
+        if self._video_player is not None:
+            self._video_player.loop = enabled
+
+    def _on_profile_changed(self, profile: TunableProfile) -> None:
+        """Propagate live tuning slider changes immediately to vision & control.
+
+        Description:
+            Updates both ``ColorAgnosticVisionPipeline`` and ``AutopilotController``.
+
+        Args:
+            profile (TunableProfile): Validated parameter profile from ``TuningPanel``.
+
+        Returns:
+            None.
+        """
+        self._profile = profile
+        self._vision.update_profile(profile)
+        self._autopilot.update_profile(profile)
+
+    def _update_source_controls_visibility(self) -> None:
+        """Show only the contextual controls relevant to the active source.
+
+        Description:
+            Displays Theme selector in Simulation, Video dropdown + Loop in
+            Video File mode, and RTSP URL + Reconnect in Live RC Car mode.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        is_sim = self._active_source == settings.SOURCE_SIMULATION
+        is_vid = self._active_source == settings.SOURCE_VIDEO_FILE
+        is_live = self._active_source == settings.SOURCE_LIVE_RC_CAR
+
+        self._theme_combo.setVisible(is_sim)
+        self._video_combo.setVisible(is_vid)
+        self._rtsp_input.setVisible(is_live)
+        self._connect_live_btn.setVisible(is_live)
+
+        self._play_pause_btn.setEnabled(is_sim or is_vid)
+        self._step_btn.setEnabled(is_sim or is_vid)
+        self._replay_btn.setEnabled(is_sim or is_vid)
+        self._loop_chk.setVisible(is_vid)
+
+    def _update_mode_button_style(self) -> None:
+        """Sync mode toggle button label and color with active autopilot mode.
+
+        Description:
+            Visually differentiates AUTONOMOUS (green), MANUAL (amber), and
+            STOPPED (red resume prompt).
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        mode = self._autopilot.mode
+        if mode == settings.MODE_AUTONOMOUS:
+            self._mode_btn.setText("MODE: AUTONOMOUS (M)")
+            self._mode_btn.setStyleSheet(
+                f"background-color: #064E3B; border: 1px solid {theme.ACCENT_GREEN}; color: #ECFDF5;"
+            )
+        elif mode == settings.MODE_MANUAL:
+            self._mode_btn.setText("MODE: MANUAL [WASD] (M)")
+            self._mode_btn.setStyleSheet(
+                f"background-color: #78350F; border: 1px solid {theme.ACCENT_AMBER}; color: #FFFBEB;"
+            )
+        else:
+            self._mode_btn.setText("STOPPED — Click to Resume MANUAL")
+            self._mode_btn.setStyleSheet(
+                f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; color: #FEF2F2;"
+            )
+        self._telemetry_panel.update_badges(mode, is_recording=self._recorder.is_recording)
+
+    def _set_status(self, message: str) -> None:
+        """Update the bottom Mission Control status banner text.
+
+        Description:
+            Provides immediate visual confirmation for user actions.
+
+        Args:
+            message (str): Human-readable status string.
+
+        Returns:
+            None.
+        """
+        self._status_bar_lbl.setText(message)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Capture global WASD/Arrow, Mode (M), and Emergency Stop (SPACE/ESC) keys.
+
+        Description:
+            Intercepts key press/release events across the entire window so
+            Emergency Stop and Manual Driving work reliably even if another
+            widget holds focus (ignores typing inside the RTSP URL box).
+
+        Args:
+            watched (QObject): Qt object receiving the event.
+            event (QEvent): Incoming Qt event.
+
+        Returns:
+            bool: True if event was consumed, False to propagate normally.
+        """
+        if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            return super().eventFilter(watched, event)
+
+        # Allow normal typing when editing RTSP URL text field (except ESC emergency stop)
+        if isinstance(self.focusWidget(), QLineEdit):
+            key_ev = event
+            if isinstance(key_ev, QKeyEvent) and key_ev.key() != Qt.Key.Key_Escape:
+                return super().eventFilter(watched, event)
+
+        if not isinstance(event, QKeyEvent):
+            return super().eventFilter(watched, event)
+
+        key = event.key()
+        is_press = event.type() == QEvent.Type.KeyPress
+
+        if is_press and key in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
+            self.trigger_emergency_stop()
+            return True
+
+        if is_press and not event.isAutoRepeat() and key == Qt.Key.Key_M:
+            self.toggle_driving_mode()
+            return True
+
+        if key in (Qt.Key.Key_W, Qt.Key.Key_Up):
+            self._manual_keys.forward = is_press
+            return True
+        if key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+            self._manual_keys.backward = is_press
+            return True
+        if key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+            self._manual_keys.left = is_press
+            return True
+        if key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+            self._manual_keys.right = is_press
+            return True
+
+        return super().eventFilter(watched, event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Cleanly halt timers, finalize recordings, and safely stop RC car on exit.
+
+        Description:
+            Guarantees zero leaked threads, cleanly flushed MP4/CSV files, and
+            10x stop+center UDP packets on window close.
+
+        Args:
+            event (QCloseEvent): Qt window close event.
+
+        Returns:
+            None.
+        """
+        self._timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+        if self._recorder.is_recording:
+            self._recorder.stop()
+        self._teardown_non_sim_sources()
+        self._sim.disconnect()
+        super().closeEvent(event)
