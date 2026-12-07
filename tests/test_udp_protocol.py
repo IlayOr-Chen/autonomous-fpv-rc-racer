@@ -1,0 +1,340 @@
+"""Unit tests for the 16-byte UDP protocol encoder and threaded RCCarDriver.
+
+Description:
+    Verifies exact packet hex layout matching ``beginner_car_control.py``,
+    steering/throttle clamping, Byte 14 XOR checksum calculation, 20 Hz
+    heartbeat transmission, 10x stop+center emergency stop burst, and safe
+    context-manager exception handling.
+"""
+
+import threading
+import time
+from typing import List, Tuple
+
+import pytest
+
+from src.config import settings
+from src.hardware import RCCarDriver, UDPProtocol
+
+
+class MockUDPSocket:
+    """Thread-safe in-memory UDP socket stub for deterministic driver tests.
+
+    Description:
+        Records every ``sendto`` datagram and destination address while
+        supporting simulated ``OSError`` fault injection.
+    """
+
+    def __init__(self, fail_on_send: bool = False) -> None:
+        """Initialize recorded datagram list and optional fault toggle.
+
+        Description:
+            Prepares thread-safe capture buffer for test assertions.
+
+        Args:
+            fail_on_send (bool): When True, ``sendto`` raises ``OSError``.
+
+        Returns:
+            None.
+        """
+        self.sent: List[Tuple[bytes, Tuple[str, int]]] = []
+        self.fail_on_send: bool = fail_on_send
+        self.closed: bool = False
+        self._lock: threading.Lock = threading.Lock()
+
+    def sendto(self, data: bytes, address: Tuple[str, int]) -> int:
+        """Record an outgoing UDP datagram or raise OSError if fault injected.
+
+        Description:
+            Mimics ``socket.socket.sendto`` for unit testing without network I/O.
+
+        Args:
+            data (bytes): Datagram bytes to send.
+            address (Tuple[str, int]): Target ``(ip, port)`` tuple.
+
+        Returns:
+            int: Number of bytes recorded.
+        """
+        if self.fail_on_send:
+            raise OSError("Simulated WiFi drop")
+        with self._lock:
+            self.sent.append((bytes(data), address))
+        return len(data)
+
+    def close(self) -> None:
+        """Mark the mock socket as closed.
+
+        Description:
+            Tracks socket lifecycle state.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self.closed = True
+
+
+class TestUDPProtocol:
+    """Verifies 16-byte UDP packet encoding, clamping, and validation.
+
+    Description:
+        Tests every hardware protocol invariant required by the mini RC car.
+    """
+
+    def test_stop_packet_matches_starter_hex_exactly(self) -> None:
+        """Verify stop+center packet equals exact base hex from starter code.
+
+        Description:
+            Compares ``build_stop_packet()`` byte-for-byte against
+            ``ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        expected = bytes.fromhex("ca47d500000000006680808000008099")
+        packet = UDPProtocol.build_stop_packet()
+        assert packet == expected
+        assert UDPProtocol.validate_packet(packet)
+
+    def test_steering_percentage_mapping_and_clamping(self) -> None:
+        """Verify wheel percentage maps cleanly to [0x40, 0xC0] with 50% = 0x80.
+
+        Description:
+            Confirms center, full left, full right, and out-of-range inputs
+            clamp safely within hardware bounds.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        assert UDPProtocol.wheel_pct_to_byte(0.0) == settings.STEERING_BYTE_MIN
+        assert UDPProtocol.wheel_pct_to_byte(50.0) == settings.STEERING_BYTE_CENTER
+        assert UDPProtocol.wheel_pct_to_byte(100.0) == settings.STEERING_BYTE_MAX
+        assert UDPProtocol.wheel_pct_to_byte(-40.0) == settings.STEERING_BYTE_MIN
+        assert UDPProtocol.wheel_pct_to_byte(150.0) == settings.STEERING_BYTE_MAX
+        assert UDPProtocol.wheel_pct_to_byte(55.0) > settings.STEERING_BYTE_CENTER
+        assert UDPProtocol.wheel_pct_to_byte(45.0) < settings.STEERING_BYTE_CENTER
+
+    def test_throttle_mapping_forward_stop_and_reverse_gating(self) -> None:
+        """Verify speed percentage maps safely and blocks reverse by default.
+
+        Description:
+            Confirms 0% -> 0x80, positive speeds -> [0x84, 0xB8], negative
+            speed clamps to 0x80 unless ``allow_reverse=True``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        assert UDPProtocol.speed_pct_to_byte(0.0) == settings.THROTTLE_BYTE_STOP
+        assert UDPProtocol.speed_pct_to_byte(100.0) == settings.THROTTLE_BYTE_MAX_FWD
+        assert UDPProtocol.speed_pct_to_byte(1.0) >= settings.THROTTLE_BYTE_MIN_FWD
+        assert UDPProtocol.speed_pct_to_byte(-50.0, allow_reverse=False) == settings.THROTTLE_BYTE_STOP
+        rev_byte = UDPProtocol.speed_pct_to_byte(-100.0, allow_reverse=True)
+        assert rev_byte == settings.THROTTLE_BYTE_MAX_REV
+        assert rev_byte < settings.THROTTLE_BYTE_STOP
+
+    @pytest.mark.parametrize("wheel_pct", [0.0, 25.0, 50.0, 55.0, 75.0, 100.0])
+    @pytest.mark.parametrize("speed_pct", [0.0, 20.0, 60.0, 100.0])
+    def test_xor_checksum_integrity_across_commands(
+        self,
+        wheel_pct: float,
+        speed_pct: float,
+    ) -> None:
+        """Verify Byte 14 equals packet[9] ^ packet[10] ^ packet[11] for all inputs.
+
+        Description:
+            Sweeps steering and speed combinations and validates packet format
+            and XOR checksum equality.
+
+        Args:
+            wheel_pct (float): Steering percentage test value.
+            speed_pct (float): Speed percentage test value.
+
+        Returns:
+            None.
+        """
+        packet = UDPProtocol.build_packet(wheel_pct, speed_pct)
+        assert len(packet) == settings.UDP_PACKET_LENGTH
+        steer, throttle, aux, checksum = UDPProtocol.decode_bytes(packet)
+        assert checksum == (steer ^ throttle ^ aux)
+        assert UDPProtocol.validate_packet(packet)
+
+    def test_validate_packet_rejects_corrupted_frames(self) -> None:
+        """Verify corrupted length, header, bounds, or checksum fail validation.
+
+        Description:
+            Mutates valid packets in multiple ways to confirm ``validate_packet``
+            detects every corruption class.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        valid = bytearray(UDPProtocol.build_packet(65.0, 50.0))
+        assert UDPProtocol.validate_packet(bytes(valid))
+
+        # Wrong length
+        assert not UDPProtocol.validate_packet(bytes(valid[:-1]))
+
+        # Bad checksum
+        bad_crc = bytearray(valid)
+        bad_crc[settings.UDP_CHECKSUM_BYTE_INDEX] ^= 0x01
+        assert not UDPProtocol.validate_packet(bytes(bad_crc))
+
+        # Bad header byte
+        bad_hdr = bytearray(valid)
+        bad_hdr[0] = 0x00
+        assert not UDPProtocol.validate_packet(bytes(bad_hdr))
+
+        # Out-of-bounds steering byte with matching checksum
+        bad_steer = bytearray(valid)
+        bad_steer[settings.UDP_STEERING_BYTE_INDEX] = 0xFF
+        bad_steer[settings.UDP_CHECKSUM_BYTE_INDEX] = (
+            bad_steer[9] ^ bad_steer[10] ^ bad_steer[11]
+        )
+        assert not UDPProtocol.validate_packet(bytes(bad_steer))
+
+
+class TestRCCarDriver:
+    """Verifies RCCarDriver heartbeat, immediate control, and 10x stop safety.
+
+    Description:
+        Uses ``MockUDPSocket`` to deterministically test threaded UDP behavior.
+    """
+
+    def test_heartbeat_transmits_continuously_and_updates_payload(self) -> None:
+        """Verify heartbeat thread resends active command packets periodically.
+
+        Description:
+            Connects driver with a fast test heartbeat interval, updates control
+            to right-turn forward, and verifies multiple valid packets arrive.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        sock = MockUDPSocket()
+        driver = RCCarDriver(
+            heartbeat_interval_sec=0.015,
+            safety_stop_interval_sec=0.0,
+            sock=sock,
+        )
+        driver.connect()
+        try:
+            driver.send_control(75.0, 60.0)
+            time.sleep(0.08)
+            assert driver.is_connected
+            assert driver.get_last_command() == (75.0, 60.0)
+            expected_pkt = UDPProtocol.build_packet(75.0, 60.0)
+            matching = [pkt for pkt, _ in sock.sent if pkt == expected_pkt]
+            assert len(matching) >= 3
+            assert all(addr == (settings.DEFAULT_CAR_IP, settings.DEFAULT_CAR_UDP_PORT) for _, addr in sock.sent)
+        finally:
+            driver.disconnect()
+
+        assert not driver.is_connected
+        assert not sock.closed  # externally injected socket remains owned by caller
+
+    def test_emergency_stop_sends_ten_consecutive_stop_packets(self) -> None:
+        """Verify emergency_stop immediately resets state and transmits 10 stop packets.
+
+        Description:
+            Confirms safety requirement: 10 consecutive stop+center UDP packets
+            are sent upon emergency stop.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        sock = MockUDPSocket()
+        driver = RCCarDriver(
+            heartbeat_interval_sec=1.0,
+            safety_stop_interval_sec=0.0,
+            sock=sock,
+        )
+        driver.connect()
+        try:
+            driver.send_control(85.0, 80.0)
+            sock.sent.clear()
+            driver.emergency_stop()
+            stop_pkt = UDPProtocol.build_stop_packet()
+            assert driver.get_last_command() == (
+                settings.WHEEL_PERCENT_CENTER,
+                settings.SPEED_PERCENT_MIN,
+            )
+            assert len(sock.sent) == settings.SAFETY_STOP_PACKET_COUNT == 10
+            assert all(pkt == stop_pkt for pkt, _ in sock.sent)
+        finally:
+            driver.disconnect()
+
+    def test_context_manager_sends_safety_stop_on_exception(self) -> None:
+        """Verify exiting a ``with`` block on error still transmits 10x stop packets.
+
+        Description:
+            Simulates a runtime crash inside the autonomous driving loop and
+            verifies the last 10 transmitted packets are stop+center packets.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        sock = MockUDPSocket()
+        stop_pkt = UDPProtocol.build_stop_packet()
+
+        with pytest.raises(RuntimeError, match="Simulated crash"):
+            with RCCarDriver(
+                heartbeat_interval_sec=1.0,
+                safety_stop_interval_sec=0.0,
+                sock=sock,
+            ) as driver:
+                driver.send_control(20.0, 90.0)
+                raise RuntimeError("Simulated crash")
+
+        assert len(sock.sent) >= settings.SAFETY_STOP_PACKET_COUNT
+        tail = [pkt for pkt, _ in sock.sent[-settings.SAFETY_STOP_PACKET_COUNT :]]
+        assert all(pkt == stop_pkt for pkt in tail)
+
+    def test_socket_oserror_is_handled_gracefully(self) -> None:
+        """Verify WiFi OSError is captured in last_error without crashing.
+
+        Description:
+            Injects a failing socket and confirms ``send_control`` survives and
+            exposes the diagnostic error string.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        sock = MockUDPSocket(fail_on_send=True)
+        driver = RCCarDriver(
+            heartbeat_interval_sec=0.5,
+            safety_stop_interval_sec=0.0,
+            sock=sock,
+        )
+        driver.connect()
+        try:
+            driver.send_control(50.0, 40.0)
+            assert driver.last_error is not None
+            assert "Simulated WiFi drop" in driver.last_error
+        finally:
+            driver.disconnect()

@@ -166,4 +166,5 @@ autonomous-fpv-rc-racer/
 ## Current Milestone Progress & Results Summary
 
 - **Milestone 1 (`docs/setup-and-srs`)**: Repository hygiene (`.gitignore` protects local `data/*.mp4`), centralized zero-magic-numbers configuration (`src/config/`), formal SRS, Simulation Technical Review, Testing Strategy, and Benchmark framework completed.
-- **Upcoming Milestones**: Hardware comms & LatestFrameGrabber → Color-agnostic Vision + Real-video self-test (`4.mp4`–`8.mp4`) → PID & Adaptive Speed Controller → Multi-Theme FPV Simulator → Race Recorder → Tesla Autopilot GUI → Full Integration & Final Benchmarks. *(Measured FPS, detection rates, and lap counts will be populated here and in `docs/RESULTS.md` as each module is verified.)*
+- **Milestone 2 (`feature/car-comms`)**: Abstract `CarInterface`, exact 16-byte UDP protocol with XOR checksum, threaded 20 Hz `RCCarDriver` with 10x stop+center emergency shutdown, zero-lag `LatestFrameGrabber`, and `VideoFilePlayer` implemented & verified (**54/54 tests passing**).
+- **Upcoming Milestones**: Color-agnostic Vision + Real-video self-test (`4.mp4`–`8.mp4`) → PID & Adaptive Speed Controller → Multi-Theme FPV Simulator → Race Recorder → Tesla Autopilot GUI → Full Integration & Final Benchmarks. *(Measured FPS, detection rates, and lap counts will be populated here and in `docs/RESULTS.md` as each module is verified.)*

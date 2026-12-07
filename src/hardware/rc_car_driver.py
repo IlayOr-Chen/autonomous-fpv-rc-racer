@@ -1,0 +1,341 @@
+"""Real UDP hardware driver with 20 Hz watchdog heartbeat and 10x safety stop.
+
+Description:
+    Implements ``CarInterface`` for the physical WiFi mini RC car. Runs a
+    background daemon thread that continuously resends the latest 16-byte UDP
+    control packet at 20 Hz (0.05 s interval) to satisfy the vehicle's motor
+    watchdog, and dispatches 10 consecutive stop+center packets on emergency
+    stop or disconnect.
+"""
+
+import socket
+import threading
+import time
+from typing import Any, Optional, Tuple
+
+from src.config import settings
+from src.hardware.car_interface import CarInterface
+from src.hardware.udp_protocol import UDPProtocol
+
+
+class RCCarDriver(CarInterface):
+    """Thread-safe UDP driver for the physical mini WiFi FPV RC car.
+
+    Description:
+        Manages UDP socket lifecycle, immediate command dispatch, 20 Hz
+        background heartbeat transmission, and failsafe 10-packet stop bursts.
+
+    Args:
+        ip (str): Target RC car IPv4 address (default ``172.16.11.1``).
+        port (int): Target RC car UDP port (default ``23458``).
+        heartbeat_interval_sec (float): Delay between watchdog heartbeat
+            packets in seconds (default ``0.05`` for 20 Hz).
+        safety_stop_interval_sec (float): Delay between consecutive packets
+            during the 10x emergency stop burst.
+        sock (Optional[Any]): Optional injected UDP socket-like object for
+            deterministic unit testing without network I/O.
+    """
+
+    def __init__(
+        self,
+        ip: str = settings.DEFAULT_CAR_IP,
+        port: int = settings.DEFAULT_CAR_UDP_PORT,
+        heartbeat_interval_sec: float = settings.HEARTBEAT_INTERVAL_SEC,
+        safety_stop_interval_sec: float = settings.SAFETY_STOP_INTERVAL_SEC,
+        sock: Optional[Any] = None,
+    ) -> None:
+        """Initialize driver configuration and thread synchronization state.
+
+        Description:
+            Stores network endpoints, timing intervals, and initializes neutral
+            stop+center state prior to calling ``connect()``.
+
+        Args:
+            ip (str): Target RC car IPv4 address.
+            port (int): Target RC car UDP port.
+            heartbeat_interval_sec (float): Heartbeat resend interval in seconds.
+            safety_stop_interval_sec (float): Interval between safety stop packets.
+            sock (Optional[Any]): Optional externally provided socket object.
+
+        Returns:
+            None.
+        """
+        self._ip: str = ip
+        self._port: int = port
+        self._heartbeat_interval_sec: float = heartbeat_interval_sec
+        self._safety_stop_interval_sec: float = safety_stop_interval_sec
+        self._external_socket: Optional[Any] = sock
+        self._socket: Optional[Any] = None
+
+        self._lock: threading.Lock = threading.Lock()
+        self._stop_event: threading.Event = threading.Event()
+        self._heartbeat_thread: Optional[threading.Thread] = None
+
+        self._connected: bool = False
+        self._wheel_pct: float = settings.WHEEL_PERCENT_CENTER
+        self._speed_pct: float = settings.SPEED_PERCENT_MIN
+        self._current_packet: bytes = UDPProtocol.build_stop_packet()
+        self._packets_sent: int = 0
+        self._last_error: Optional[str] = None
+
+    @property
+    def is_connected(self) -> bool:
+        """Return True if the UDP driver and heartbeat thread are active.
+
+        Description:
+            Thread-safely reads connection status.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Active connection state.
+        """
+        with self._lock:
+            return self._connected
+
+    @property
+    def packets_sent(self) -> int:
+        """Return total number of UDP control packets transmitted since connect.
+
+        Description:
+            Provides diagnostic visibility into heartbeat and command throughput.
+
+        Args:
+            None.
+
+        Returns:
+            int: Count of transmitted UDP datagrams.
+        """
+        with self._lock:
+            return self._packets_sent
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """Return the most recent socket transmission error message, if any.
+
+        Description:
+            Allows GUI status badges to surface WiFi link issues without
+            crashing the control loop.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[str]: Error string or None if healthy.
+        """
+        with self._lock:
+            return self._last_error
+
+    def connect(self) -> None:
+        """Open UDP socket and start the 20 Hz background heartbeat thread.
+
+        Description:
+            Initializes the UDP socket (or uses the injected test socket),
+            resets commands to neutral stop+center, and launches the daemon
+            heartbeat loop. Safe to call when already connected (no-op).
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        with self._lock:
+            if self._connected:
+                return
+            if self._external_socket is not None:
+                self._socket = self._external_socket
+            else:
+                udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp_sock.settimeout(settings.UDP_SOCKET_TIMEOUT_SEC)
+                self._socket = udp_sock
+
+            self._wheel_pct = settings.WHEEL_PERCENT_CENTER
+            self._speed_pct = settings.SPEED_PERCENT_MIN
+            self._current_packet = UDPProtocol.build_stop_packet()
+            self._last_error = None
+            self._stop_event.clear()
+            self._connected = True
+
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="RCCarHeartbeat",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+
+    def send_control(
+        self,
+        wheel_pct: float,
+        speed_pct: float,
+        allow_reverse: bool = False,
+    ) -> None:
+        """Update active steering/speed command and transmit immediately.
+
+        Description:
+            Encodes the 16-byte UDP packet with XOR checksum, stores it for
+            subsequent 20 Hz heartbeat retransmissions, and transmits one
+            packet immediately for minimal control latency.
+
+        Args:
+            wheel_pct (float): Desired steering percentage in [0.0, 100.0].
+            speed_pct (float): Desired speed percentage in [0.0, 100.0] (or
+                negative if ``allow_reverse=True``).
+            allow_reverse (bool): Allow manual reverse throttle when True.
+
+        Returns:
+            None.
+        """
+        clamped_wheel = UDPProtocol.clamp_float(
+            wheel_pct,
+            settings.WHEEL_PERCENT_MIN,
+            settings.WHEEL_PERCENT_MAX,
+        )
+        lower_speed = (
+            settings.SPEED_PERCENT_MIN_REVERSE
+            if allow_reverse
+            else settings.SPEED_PERCENT_MIN
+        )
+        clamped_speed = UDPProtocol.clamp_float(
+            speed_pct,
+            lower_speed,
+            settings.SPEED_PERCENT_MAX,
+        )
+        packet = UDPProtocol.build_packet(
+            clamped_wheel,
+            clamped_speed,
+            allow_reverse=allow_reverse,
+        )
+
+        with self._lock:
+            self._wheel_pct = clamped_wheel
+            self._speed_pct = clamped_speed
+            self._current_packet = packet
+            if not self._connected:
+                return
+            self._transmit_locked(packet)
+
+    def emergency_stop(self) -> None:
+        """Reset command to stop+center and send 10 consecutive safety packets.
+
+        Description:
+            Overrides any active steering or throttle immediately and transmits
+            ``SAFETY_STOP_PACKET_COUNT`` (10) neutral stop+center UDP packets
+            so packet loss over WiFi cannot leave the RC car moving.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        stop_packet = UDPProtocol.build_stop_packet()
+        with self._lock:
+            self._wheel_pct = settings.WHEEL_PERCENT_CENTER
+            self._speed_pct = settings.SPEED_PERCENT_MIN
+            self._current_packet = stop_packet
+            if self._socket is None:
+                return
+
+        for idx in range(settings.SAFETY_STOP_PACKET_COUNT):
+            with self._lock:
+                if self._socket is None:
+                    break
+                self._transmit_locked(stop_packet)
+            if (
+                idx < settings.SAFETY_STOP_PACKET_COUNT - 1
+                and self._safety_stop_interval_sec > 0.0
+            ):
+                time.sleep(self._safety_stop_interval_sec)
+
+    def disconnect(self) -> None:
+        """Stop heartbeat thread, transmit 10x stop safety burst, and close socket.
+
+        Description:
+            Guarantees the car receives 10 stop+center packets before releasing
+            socket resources. Owned sockets are closed; externally injected
+            test sockets are left open for post-disconnect inspection.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._stop_event.set()
+        thread_to_join: Optional[threading.Thread] = None
+        with self._lock:
+            thread_to_join = self._heartbeat_thread
+            self._heartbeat_thread = None
+
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=settings.THREAD_JOIN_TIMEOUT_SEC)
+
+        if self._socket is not None:
+            self.emergency_stop()
+
+        with self._lock:
+            if self._socket is not None and self._external_socket is None:
+                try:
+                    self._socket.close()
+                except OSError:
+                    pass
+            self._socket = None
+            self._connected = False
+
+    def get_last_command(self) -> Tuple[float, float]:
+        """Return the latest commanded (wheel_pct, speed_pct) pair.
+
+        Description:
+            Thread-safely exposes the active normalized control percentages.
+
+        Args:
+            None.
+
+        Returns:
+            Tuple[float, float]: ``(wheel_pct, speed_pct)``.
+        """
+        with self._lock:
+            return (self._wheel_pct, self._speed_pct)
+
+    def _heartbeat_loop(self) -> None:
+        """Background daemon loop resending the active UDP packet at 20 Hz.
+
+        Description:
+            Maintains continuous communication with the RC car's firmware
+            watchdog while connected. Exits cleanly when ``_stop_event`` is set.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        while not self._stop_event.is_set():
+            with self._lock:
+                if self._connected and self._socket is not None:
+                    self._transmit_locked(self._current_packet)
+            self._stop_event.wait(timeout=self._heartbeat_interval_sec)
+
+    def _transmit_locked(self, packet: bytes) -> None:
+        """Send a single UDP packet while holding ``self._lock``.
+
+        Description:
+            Wraps ``socket.sendto`` with OSError resilience so temporary WiFi
+            glitches are recorded in ``last_error`` instead of crashing threads.
+
+        Args:
+            packet (bytes): Validated 16-byte UDP packet.
+
+        Returns:
+            None.
+        """
+        if self._socket is None:
+            return
+        try:
+            self._socket.sendto(packet, (self._ip, self._port))
+            self._packets_sent += 1
+            self._last_error = None
+        except OSError as exc:
+            self._last_error = str(exc)
