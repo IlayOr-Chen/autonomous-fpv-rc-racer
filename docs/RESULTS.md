@@ -19,8 +19,8 @@ This document summarizes the engineering outcomes, quantitative performance, and
 | **REQ 1** | Repository, KISS & Fun `README.md`, clean `.gitignore`, `data/README.md` | **Completed (Milestone 1)** |
 | **REQ 2** | Formal SRS (`docs/SRS.md`) | **Completed (Milestone 1)** |
 | **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | **Completed (Milestone 1)** |
-| **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | Scheduled (Milestone 5) |
-| **REQ 5** | Simulation Autonomous Control Loop & Multi-Theme Lap Self-Verification | Scheduled (Milestone 5) |
+| **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | **Completed (Milestone 5 — 3 Color Themes + 2D Mini-Map)** |
+| **REQ 5** | Simulation Autonomous Control Loop & Multi-Theme Lap Self-Verification | **Completed (Milestone 5 — 3 Laps/Min, 0 Off-Track on All 3 Themes)** |
 | **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | **Completed (Milestone 3 — Verified on `4.mp4`–`8.mp4`)** |
 | **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Foundation Ready / Finalized Milestone 8 |
 | **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | Foundation Ready / Expanded Every Milestone |
