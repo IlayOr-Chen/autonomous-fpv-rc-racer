@@ -9,4 +9,5 @@ Description:
 
 __all__ = [
     "config",
+    "hardware",
 ]

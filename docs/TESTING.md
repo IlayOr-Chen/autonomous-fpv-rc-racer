@@ -24,7 +24,7 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 | Layer | Test Module(s) | Scope & Key Assertions | Status |
 | :--- | :--- | :--- | :--- |
 | **Config & Hygiene** | `tests/test_config.py` | Named constants sanity, UDP base packet & bounds, `TunableProfile` validation (odd block size, speed bounds, unknown keys), `ProfileManager` JSON save/load round-trip. | **Implemented & Passing** |
-| **Hardware Comms** | `tests/test_udp_protocol.py`, `tests/test_frame_grabber.py` | 16-byte packet layout, steering/throttle byte clamping, exact XOR checksum (`byte[9]^byte[10]^byte[11]`), 20 Hz heartbeat cadence, 10x stop+center safety burst, thread-safe latest-frame dropping without lag buildup. | Planned (Milestone 2) |
+| **Hardware Comms** | `tests/test_udp_protocol.py`, `tests/test_frame_grabber.py` | 16-byte packet layout, steering/throttle byte clamping, exact XOR checksum (`byte[9]^byte[10]^byte[11]`), 20 Hz heartbeat cadence, 10x stop+center safety burst, thread-safe latest-frame dropping without lag buildup, `VideoFilePlayer` controls. | **Implemented & Passing** |
 | **Vision Pipeline** | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py` | Horizon ROI cropping, auto polarity detection on light vs. dark road mats, classroom clutter & adjacent-lane rejection, bottom-up strip tracking, segment-by-segment `dx/dy` slope & curvature accuracy, hairpin single-border turn memory. | Planned (Milestone 3) |
 | **Control Loop** | `tests/test_control_loop.py` | PID proportional/integral/derivative math, anti-windup integral clamp, curvature feedforward, strict `[0, 100]%` wheel & speed clamping, adaptive straight acceleration vs. corner deceleration, manual/auto arbitration & emergency stop override. | Planned (Milestone 4) |
 | **FPV Simulation** | `tests/test_simulation.py` | Bicycle/Ackermann kinematics integration, off-track detection, lap counter & 60s timer, autonomous lap completion (`>= 1` lap `< 60 s`, `0` off-track) across `White Mat`, `Dark Asphalt`, and `High-Contrast Gray`. | Planned (Milestone 5) |
@@ -69,3 +69,4 @@ Before any live demonstration or final submission, verify every item manually:
 | Milestone | Command | Tests Passed | Failures | Notes |
 | :--- | :--- | :---: | :---: | :--- |
 | Milestone 1 (`docs/setup-and-srs`) | `pytest` | **19 passed** | 0 | Config constants, UDP spec invariants & `ProfileManager` validation/JSON round-trip |
+| Milestone 2 (`feature/car-comms`) | `pytest` | **54 passed** | 0 | Added 35 tests for 16-byte UDP protocol, XOR checksum, 20 Hz heartbeat, 10x safety stop, `LatestFrameGrabber` & `VideoFilePlayer` |

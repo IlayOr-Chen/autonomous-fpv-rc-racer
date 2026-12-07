@@ -1,0 +1,684 @@
+"""Zero-lag threaded RTSP frame grabber and controllable local video player.
+
+Description:
+    Provides ``LatestFrameGrabber``, a dedicated background-thread reader that
+    continuously drains OpenCV/FFmpeg buffers so live RTSP consumers ALWAYS
+    receive the freshest frame with zero queuing lag. Also provides
+    ``VideoFilePlayer`` for local FPV videos in ``data/`` with Play, Pause,
+    Loop, Step-Frame, and Replay controls.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import threading
+import time
+from typing import Any, Callable, Optional, Union
+
+import cv2
+import numpy as np
+
+from src.config import settings
+
+
+@dataclass(frozen=True)
+class FramePacket:
+    """Immutable container for a single acquired video frame and its metadata.
+
+    Description:
+        Bundles the BGR image array together with capture timestamp, monotonic
+        frame counter, and reported stream FPS.
+
+    Args:
+        frame (np.ndarray): Captured BGR image array.
+        timestamp (float): Capture timestamp in monotonic seconds.
+        frame_id (int): Monotonically increasing frame sequence identifier.
+        source_fps (float): Nominal source frame rate in FPS.
+    """
+
+    frame: np.ndarray
+    timestamp: float
+    frame_id: int
+    source_fps: float
+
+
+CaptureFactory = Callable[[Union[str, int]], Any]
+
+
+class LatestFrameGrabber:
+    """Zero-lag background frame grabber for live RTSP and camera streams.
+
+    Description:
+        Continuously invokes ``cap.read()`` on a dedicated daemon thread and
+        atomically overwrites a single latest-frame slot protected by a lock.
+        Stale frames are intentionally discarded so downstream vision and
+        control loops never lag behind real time.
+
+    Args:
+        source (Union[str, int]): RTSP URL (default ``DEFAULT_RTSP_URL``) or
+            local camera index.
+        capture_factory (Optional[CaptureFactory]): Optional factory creating
+            an OpenCV ``VideoCapture``-compatible object (for unit tests).
+        poll_sleep_sec (float): Brief yield sleep when capture returns no frame.
+        reconnect_delay_sec (float): Delay before attempting stream reopen after
+            a disconnect.
+    """
+
+    def __init__(
+        self,
+        source: Union[str, int] = settings.DEFAULT_RTSP_URL,
+        capture_factory: Optional[CaptureFactory] = None,
+        poll_sleep_sec: float = settings.FRAME_GRABBER_POLL_SLEEP_SEC,
+        reconnect_delay_sec: float = settings.FRAME_GRABBER_RECONNECT_DELAY_SEC,
+    ) -> None:
+        """Initialize grabber state without opening the video stream yet.
+
+        Description:
+            Configures stream target, thread locks, and telemetry counters.
+
+        Args:
+            source (Union[str, int]): RTSP URL or camera index.
+            capture_factory (Optional[CaptureFactory]): Custom capture factory.
+            poll_sleep_sec (float): Sleep interval on transient read miss.
+            reconnect_delay_sec (float): Sleep interval before reconnect retry.
+
+        Returns:
+            None.
+        """
+        self._source: Union[str, int] = source
+        self._capture_factory: CaptureFactory = (
+            capture_factory if capture_factory is not None else self._default_capture_factory
+        )
+        self._poll_sleep_sec: float = poll_sleep_sec
+        self._reconnect_delay_sec: float = reconnect_delay_sec
+
+        self._lock: threading.Lock = threading.Lock()
+        self._stop_event: threading.Event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._capture: Optional[Any] = None
+
+        self._latest_packet: Optional[FramePacket] = None
+        self._unread_flag: bool = False
+        self._frames_grabbed: int = 0
+        self._dropped_frames: int = 0
+        self._source_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._is_running: bool = False
+        self._is_opened: bool = False
+
+    @staticmethod
+    def _default_capture_factory(source: Union[str, int]) -> cv2.VideoCapture:
+        """Create an OpenCV VideoCapture configured for minimal internal buffering.
+
+        Description:
+            Instantiates ``cv2.VideoCapture`` and requests a 1-frame internal
+            buffer size to minimize FFmpeg/RTSP latency.
+
+        Args:
+            source (Union[str, int]): RTSP URL or camera index.
+
+        Returns:
+            cv2.VideoCapture: Configured OpenCV capture object.
+        """
+        cap = cv2.VideoCapture(source)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, settings.CAPTURE_BUFFER_SIZE)
+        return cap
+
+    @property
+    def is_running(self) -> bool:
+        """Return True if the background grabber thread is active.
+
+        Description:
+            Thread-safely checks whether the grabber has been started.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Active running state.
+        """
+        with self._lock:
+            return self._is_running
+
+    @property
+    def is_opened(self) -> bool:
+        """Return True if the underlying video capture handle is open.
+
+        Description:
+            Indicates live stream readiness to callers and GUI indicators.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Capture open state.
+        """
+        with self._lock:
+            return self._is_opened
+
+    @property
+    def frames_grabbed(self) -> int:
+        """Return total frames read by the background thread since start.
+
+        Description:
+            Counts every successfully decoded frame regardless of whether the
+            consumer read or skipped it.
+
+        Args:
+            None.
+
+        Returns:
+            int: Total captured frames.
+        """
+        with self._lock:
+            return self._frames_grabbed
+
+    @property
+    def dropped_frames(self) -> int:
+        """Return number of stale unread frames overwritten by fresher frames.
+
+        Description:
+            Measures zero-lag buffer draining activity when capture rate exceeds
+            consumer processing rate.
+
+        Args:
+            None.
+
+        Returns:
+            int: Count of overwritten stale frames.
+        """
+        with self._lock:
+            return self._dropped_frames
+
+    def start(self) -> bool:
+        """Open the capture stream and launch the latest-frame reader thread.
+
+        Description:
+            Opens the underlying capture source, extracts nominal FPS, and
+            starts a daemon thread that drains frames continuously.
+
+        Args:
+            None.
+
+        Returns:
+            bool: True if the stream opened successfully, False otherwise.
+        """
+        with self._lock:
+            if self._is_running:
+                return self._is_opened
+
+            cap = self._capture_factory(self._source)
+            opened = bool(cap is not None and cap.isOpened())
+            self._capture = cap
+            self._is_opened = opened
+            if not opened:
+                if cap is not None:
+                    cap.release()
+                self._capture = None
+                return False
+
+            reported_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            self._source_fps = (
+                reported_fps if reported_fps > 0.0 else settings.DEFAULT_VIDEO_FPS
+            )
+            self._latest_packet = None
+            self._unread_flag = False
+            self._frames_grabbed = 0
+            self._dropped_frames = 0
+            self._stop_event.clear()
+            self._is_running = True
+
+            self._thread = threading.Thread(
+                target=self._reader_loop,
+                name="LatestFrameGrabber",
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+
+    def read_latest(self, copy: bool = True) -> Optional[FramePacket]:
+        """Return only the single newest available frame packet without blocking.
+
+        Description:
+            Acquires the state lock, clears the unread marker, and returns the
+            freshest ``FramePacket`` (or None if no frame has arrived yet).
+
+        Args:
+            copy (bool): When True, returns an independent copy of the NumPy
+                image buffer so downstream drawing never mutates shared state.
+
+        Returns:
+            Optional[FramePacket]: Most recent frame packet, or None.
+        """
+        with self._lock:
+            if self._latest_packet is None:
+                return None
+            packet = self._latest_packet
+            self._unread_flag = False
+
+        if copy:
+            return FramePacket(
+                frame=packet.frame.copy(),
+                timestamp=packet.timestamp,
+                frame_id=packet.frame_id,
+                source_fps=packet.source_fps,
+            )
+        return packet
+
+    def stop(self) -> None:
+        """Stop the background grabber thread and release capture resources.
+
+        Description:
+            Signals thread termination, joins cleanly within timeout, and
+            releases the underlying OpenCV capture handle.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._stop_event.set()
+        thread_to_join: Optional[threading.Thread] = None
+        with self._lock:
+            thread_to_join = self._thread
+            self._thread = None
+
+        if thread_to_join is not None and thread_to_join.is_alive():
+            thread_to_join.join(timeout=settings.THREAD_JOIN_TIMEOUT_SEC)
+
+        with self._lock:
+            if self._capture is not None:
+                try:
+                    self._capture.release()
+                except Exception:
+                    pass
+            self._capture = None
+            self._is_running = False
+            self._is_opened = False
+
+    def _reader_loop(self) -> None:
+        """Continuously grab frames and keep only the newest one in memory.
+
+        Description:
+            Drains the underlying stream as fast as frames arrive, replacing
+            any unread stale frame and updating dropped-frame telemetry.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        while not self._stop_event.is_set():
+            cap = self._capture
+            if cap is None:
+                break
+
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                self._stop_event.wait(timeout=self._poll_sleep_sec)
+                continue
+
+            now = time.monotonic()
+            with self._lock:
+                if self._unread_flag:
+                    self._dropped_frames += 1
+                self._frames_grabbed += 1
+                self._latest_packet = FramePacket(
+                    frame=frame,
+                    timestamp=now,
+                    frame_id=self._frames_grabbed,
+                    source_fps=self._source_fps,
+                )
+                self._unread_flag = True
+
+    def __enter__(self) -> "LatestFrameGrabber":
+        """Start the frame grabber on context entry.
+
+        Description:
+            Opens and launches the grabber inside a ``with`` block.
+
+        Args:
+            None.
+
+        Returns:
+            LatestFrameGrabber: Running grabber instance.
+        """
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Stop the frame grabber safely on context exit.
+
+        Description:
+            Ensures background thread and camera handles are always released.
+
+        Args:
+            exc_type (Any): Exception class if raised.
+            exc_val (Any): Exception value if raised.
+            exc_tb (Any): Traceback if raised.
+
+        Returns:
+            None.
+        """
+        self.stop()
+
+
+class VideoFilePlayer:
+    """Controllable offline video player for recorded FPV clips in ``data/``.
+
+    Description:
+        Provides deterministic Play, Pause, Loop, Step-Frame, and Replay
+        controls over local video files, returning ``FramePacket`` instances
+        compatible with the exact same Vision + Control pipeline as live RTSP.
+
+    Args:
+        video_path (Union[str, Path]): Path to the local video file.
+        loop (bool): Whether to automatically wrap back to frame 0 at EOF.
+    """
+
+    def __init__(
+        self,
+        video_path: Union[str, Path],
+        loop: bool = True,
+    ) -> None:
+        """Initialize video player state for a local media path.
+
+        Description:
+            Stores path and playback flags without opening the file until
+            ``open()`` is called.
+
+        Args:
+            video_path (Union[str, Path]): Path to local FPV video file.
+            loop (bool): Enable continuous looping on end-of-file.
+
+        Returns:
+            None.
+        """
+        self._path: Path = Path(video_path)
+        self._loop: bool = loop
+        self._cap: Optional[cv2.VideoCapture] = None
+        self._paused: bool = False
+        self._source_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._total_frames: int = 0
+        self._current_index: int = 0
+        self._last_packet: Optional[FramePacket] = None
+
+    @property
+    def is_opened(self) -> bool:
+        """Return True if the video file capture handle is open.
+
+        Description:
+            Reports open status for GUI validation.
+
+        Args:
+            None.
+
+        Returns:
+            bool: True when opened cleanly.
+        """
+        return self._cap is not None and bool(self._cap.isOpened())
+
+    @property
+    def is_paused(self) -> bool:
+        """Return True if playback is currently paused.
+
+        Description:
+            Reports pause state for Play/Pause UI button synchronization.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Current pause state.
+        """
+        return self._paused
+
+    @property
+    def loop(self) -> bool:
+        """Return True if automatic end-of-file looping is enabled.
+
+        Description:
+            Reports current loop mode.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Loop setting.
+        """
+        return self._loop
+
+    @loop.setter
+    def loop(self, enabled: bool) -> None:
+        """Enable or disable automatic looping on end-of-file.
+
+        Description:
+            Updates loop preference dynamically from the GUI.
+
+        Args:
+            enabled (bool): New loop toggle state.
+
+        Returns:
+            None.
+        """
+        self._loop = bool(enabled)
+
+    @property
+    def source_fps(self) -> float:
+        """Return the original video's frame rate in FPS.
+
+        Description:
+            Used by the GUI timer and RaceRecorder to preserve original FPS.
+
+        Args:
+            None.
+
+        Returns:
+            float: Video FPS.
+        """
+        return self._source_fps
+
+    @property
+    def total_frames(self) -> int:
+        """Return total number of frames reported by the video container.
+
+        Description:
+            Useful for progress indicators and headless evaluation scripts.
+
+        Args:
+            None.
+
+        Returns:
+            int: Total frame count.
+        """
+        return self._total_frames
+
+    @property
+    def current_index(self) -> int:
+        """Return the 1-based index of the most recently decoded frame.
+
+        Description:
+            Tracks current playback cursor position.
+
+        Args:
+            None.
+
+        Returns:
+            int: Current frame number.
+        """
+        return self._current_index
+
+    def open(self) -> bool:
+        """Open the video file and inspect FPS and total frame count.
+
+        Description:
+            Initializes OpenCV ``VideoCapture`` for the configured file path.
+
+        Args:
+            None.
+
+        Returns:
+            bool: True if opened successfully, False otherwise.
+        """
+        self.close()
+        cap = cv2.VideoCapture(str(self._path))
+        if not cap.isOpened():
+            cap.release()
+            return False
+
+        reported_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        self._source_fps = (
+            reported_fps if reported_fps > 0.0 else settings.DEFAULT_VIDEO_FPS
+        )
+        self._total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        self._current_index = 0
+        self._paused = False
+        self._last_packet = None
+        self._cap = cap
+        return True
+
+    def play(self) -> None:
+        """Resume continuous frame advancement.
+
+        Description:
+            Clears paused state so subsequent ``next_frame()`` calls advance.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._paused = False
+
+    def pause(self) -> None:
+        """Pause continuous frame advancement.
+
+        Description:
+            Holds playback on the current frame until resumed or stepped.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._paused = True
+
+    def toggle_pause(self) -> bool:
+        """Toggle between paused and playing states.
+
+        Description:
+            Convenience helper for GUI Play/Pause buttons.
+
+        Args:
+            None.
+
+        Returns:
+            bool: New paused state (True if now paused).
+        """
+        self._paused = not self._paused
+        return self._paused
+
+    def replay(self) -> None:
+        """Seek back to frame 0 and resume playback from the beginning.
+
+        Description:
+            Resets playback position and unpauses for instant video replay.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._cap is not None:
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        self._current_index = 0
+        self._paused = False
+        self._last_packet = None
+
+    def step_frame(self) -> Optional[FramePacket]:
+        """Advance exactly one frame while keeping playback paused.
+
+        Description:
+            Allows frame-by-frame inspection of lane tracking through tricky
+            hairpins in the Mission Control GUI.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[FramePacket]: Next decoded frame packet, or None at EOF.
+        """
+        self._paused = True
+        return self._decode_one_frame()
+
+    def next_frame(self) -> Optional[FramePacket]:
+        """Return the next frame when playing, or hold the current frame if paused.
+
+        Description:
+            Drives periodic GUI video playback smoothly without duplicating
+            decoding work while paused.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[FramePacket]: Active or newly decoded ``FramePacket``.
+        """
+        if not self.is_opened:
+            return None
+        if self._paused and self._last_packet is not None:
+            return self._last_packet
+        return self._decode_one_frame()
+
+    def close(self) -> None:
+        """Release the underlying OpenCV video capture handle.
+
+        Description:
+            Frees file descriptors cleanly on source switch or exit.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+    def _decode_one_frame(self) -> Optional[FramePacket]:
+        """Read one frame from disk, handling optional looping on EOF.
+
+        Description:
+            Internal helper shared by ``next_frame()`` and ``step_frame()``.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[FramePacket]: Decoded frame packet, or None if finished.
+        """
+        if self._cap is None:
+            return None
+
+        ret, frame = self._cap.read()
+        if not ret or frame is None:
+            if self._loop:
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                self._current_index = 0
+                ret, frame = self._cap.read()
+            if not ret or frame is None:
+                return None
+
+        self._current_index += 1
+        packet = FramePacket(
+            frame=frame,
+            timestamp=time.monotonic(),
+            frame_id=self._current_index,
+            source_fps=self._source_fps,
+        )
+        self._last_packet = packet
+        return packet
