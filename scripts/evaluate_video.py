@@ -12,7 +12,7 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import cv2
 import numpy as np
@@ -23,8 +23,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import ProfileManager, TunableProfile, settings
+from src.control import AutopilotController
 from src.hardware import VideoFilePlayer
-from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer, VisionResult
+from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer
 
 
 @dataclass(frozen=True)
@@ -58,54 +59,6 @@ class VideoEvaluationReport:
     saved_frames: int
 
 
-def estimate_preview_controls(
-    vision: VisionResult,
-    profile: TunableProfile,
-) -> Tuple[float, float]:
-    """Compute preview Wheel (0-100%) and Speed (0-100%) commands from VisionResult.
-
-    Description:
-        Uses the full ``AutopilotController`` when available, or a matching
-        proportional + curvature feedforward estimate during standalone vision
-        evaluation so HUD readouts and stability metrics remain consistent.
-
-    Args:
-        vision (VisionResult): Vision pipeline output for the current frame.
-        profile (TunableProfile): Active tuning profile gains and speed bounds.
-
-    Returns:
-        Tuple[float, float]: ``(wheel_pct, speed_pct)`` clamped to [0.0, 100.0].
-    """
-    steer_offset = (
-        profile.pid_kp * vision.slope.lateral_error
-        + profile.curvature_ff_gain * vision.slope.curvature
-    )
-    wheel_pct = float(
-        np.clip(
-            settings.WHEEL_PERCENT_CENTER + steer_offset,
-            settings.WHEEL_PERCENT_MIN,
-            settings.WHEEL_PERCENT_MAX,
-        )
-    )
-    demand = min(
-        1.0,
-        settings.SPEED_ERROR_WEIGHT * abs(vision.slope.lateral_error)
-        + settings.SPEED_CURVATURE_WEIGHT * abs(vision.slope.curvature),
-    )
-    speed_span = profile.max_straight_speed_pct - profile.min_curve_speed_pct
-    speed_pct = profile.max_straight_speed_pct - demand * speed_span
-    if not vision.tracking.detected:
-        speed_pct *= settings.LOW_CONFIDENCE_SPEED_FACTOR
-    speed_pct = float(
-        np.clip(
-            speed_pct,
-            settings.SPEED_PERCENT_MIN,
-            settings.SPEED_PERCENT_MAX,
-        )
-    )
-    return (wheel_pct, speed_pct)
-
-
 def evaluate_single_video(
     video_path: Path,
     profile: TunableProfile,
@@ -115,13 +68,14 @@ def evaluate_single_video(
     """Evaluate one local FPV video headlessly and export diagnostic frames.
 
     Description:
-        Runs every frame through ``ColorAgnosticVisionPipeline``, records
-        detection rate, latency, FPS, and steering stability, and saves evenly
-        spaced plus peak-curvature hairpin overlay snapshots to ``output_dir``.
+        Runs every frame through the exact ``ColorAgnosticVisionPipeline`` and
+        ``AutopilotController``, records detection rate, latency, FPS, and
+        steering stability, and saves evenly spaced plus peak-curvature hairpin
+        overlay snapshots to ``output_dir``.
 
     Args:
         video_path (Path): Path to the input video file.
-        profile (TunableProfile): Active vision and speed parameters.
+        profile (TunableProfile): Active vision and control parameters.
         output_dir (Path): Directory where diagnostic overlay JPEGs are saved.
         samples_per_video (int): Number of evenly spaced snapshots to export.
 
@@ -133,9 +87,11 @@ def evaluate_single_video(
         raise RuntimeError(f"Failed to open video file: {video_path}")
 
     pipeline = ColorAgnosticVisionPipeline(profile=profile)
+    autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
     renderer = TeslaOverlayRenderer()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    frame_dt = 1.0 / max(1.0, player.source_fps)
     total_est = max(1, player.total_frames)
     sample_indices = {
         max(1, int(round(total_est * frac)))
@@ -173,7 +129,9 @@ def evaluate_single_video(
             elif vision.tracking.using_turn_memory:
                 effective_locks += 1
 
-            wheel_pct, speed_pct = estimate_preview_controls(vision, profile)
+            cmd = autopilot.compute_command(vision=vision, dt=frame_dt)
+            wheel_pct = cmd.wheel_pct
+            speed_pct = cmd.speed_pct
             wheel_history.append(wheel_pct)
             inst_fps = 1000.0 / max(0.1, vision.processing_ms)
 

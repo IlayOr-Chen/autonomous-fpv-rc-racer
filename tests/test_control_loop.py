@@ -1,0 +1,424 @@
+"""Unit tests for PID steering, adaptive speed control, and AutopilotController.
+
+Description:
+    Validates proportional/integral/derivative math, anti-windup clamping,
+    curvature feedforward, strict [0, 100]% output bounds, adaptive straight
+    acceleration vs. corner braking, manual keyboard driving, mode transitions,
+    and emergency stop dispatch to ``CarInterface``.
+"""
+
+from typing import List, Tuple
+
+import pytest
+
+from src.config import TunableProfile, settings
+from src.control import (
+    AdaptiveSpeedController,
+    AutopilotController,
+    ManualInputState,
+    PIDSteeringController,
+)
+from src.hardware import CarInterface
+from src.vision import ColorAgnosticVisionPipeline
+
+
+class StubCar(CarInterface):
+    """Lightweight in-memory CarInterface stub capturing commands and stops.
+
+    Description:
+        Used to verify ``AutopilotController.apply_to_car`` dispatches regular
+        control packets and emergency stop calls accurately.
+    """
+
+    def __init__(self) -> None:
+        """Initialize stub recording buffers.
+
+        Description:
+            Tracks received commands, emergency stop invocations, and state.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._connected: bool = True
+        self.commands: List[Tuple[float, float, bool]] = []
+        self.emergency_stops: int = 0
+
+    def connect(self) -> None:
+        """Mark stub car as connected.
+
+        Description:
+            Implements ``CarInterface.connect``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._connected = True
+
+    def send_control(
+        self,
+        wheel_pct: float,
+        speed_pct: float,
+        allow_reverse: bool = False,
+    ) -> None:
+        """Record an applied control command.
+
+        Description:
+            Implements ``CarInterface.send_control``.
+
+        Args:
+            wheel_pct (float): Steering percentage.
+            speed_pct (float): Speed percentage.
+            allow_reverse (bool): Reverse permission flag.
+
+        Returns:
+            None.
+        """
+        self.commands.append((wheel_pct, speed_pct, allow_reverse))
+
+    def emergency_stop(self) -> None:
+        """Record an emergency stop call and apply neutral stop+center.
+
+        Description:
+            Implements ``CarInterface.emergency_stop``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self.emergency_stops += 1
+        self.commands.append(
+            (settings.WHEEL_PERCENT_CENTER, settings.SPEED_PERCENT_MIN, False)
+        )
+
+    def disconnect(self) -> None:
+        """Mark stub car as disconnected.
+
+        Description:
+            Implements ``CarInterface.disconnect``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        self._connected = False
+
+    @property
+    def is_connected(self) -> bool:
+        """Return stub connection status.
+
+        Description:
+            Implements ``CarInterface.is_connected``.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Connected flag.
+        """
+        return self._connected
+
+    def get_last_command(self) -> Tuple[float, float]:
+        """Return the last recorded (wheel_pct, speed_pct).
+
+        Description:
+            Implements ``CarInterface.get_last_command``.
+
+        Args:
+            None.
+
+        Returns:
+            Tuple[float, float]: Latest command or neutral center/stop.
+        """
+        if not self.commands:
+            return (settings.WHEEL_PERCENT_CENTER, settings.SPEED_PERCENT_MIN)
+        wheel, speed, _ = self.commands[-1]
+        return (wheel, speed)
+
+
+class TestPIDSteeringController:
+    """Verifies PID + curvature feedforward steering behavior and clamping.
+
+    Description:
+        Tests zero error, directional symmetry, integral windup protection,
+        derivative damping without startup kick, and strict [0, 100]% bounds.
+    """
+
+    def test_zero_error_and_zero_curvature_outputs_exact_center(self) -> None:
+        """Verify centered straight lane produces exactly 50.0% steering.
+
+        Description:
+            Confirms neutral straight-ahead equilibrium with zero PID terms.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        pid = PIDSteeringController()
+        wheel, p, i, d, ff = pid.compute(lateral_error=0.0, curvature=0.0, dt=0.033)
+        assert wheel == pytest.approx(50.0)
+        assert (p, i, d, ff) == (0.0, 0.0, 0.0, 0.0)
+
+    def test_steering_direction_symmetry_and_clamping(self) -> None:
+        """Verify positive error steers right (>50%), negative left (<50%), clamped [0, 100].
+
+        Description:
+            Checks directional signs and extreme saturation bounds.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        profile = TunableProfile(pid_kp=40.0, pid_ki=0.0, pid_kd=0.0, curvature_ff_gain=25.0)
+        pid_right = PIDSteeringController(profile)
+        wheel_r, *_ = pid_right.compute(lateral_error=0.5, curvature=0.2, dt=0.033)
+        assert wheel_r == pytest.approx(50.0 + 20.0 + 5.0)
+
+        pid_left = PIDSteeringController(profile)
+        wheel_l, *_ = pid_left.compute(lateral_error=-0.5, curvature=-0.2, dt=0.033)
+        assert wheel_l == pytest.approx(50.0 - 20.0 - 5.0)
+
+        # Extreme error + curvature must clamp strictly to [0, 100]
+        pid_sat = PIDSteeringController(TunableProfile(pid_kp=90.0, curvature_ff_gain=50.0))
+        w_max, *_ = pid_sat.compute(lateral_error=1.0, curvature=1.0, dt=0.033)
+        w_min, *_ = pid_sat.compute(lateral_error=-1.0, curvature=-1.0, dt=0.033)
+        assert w_max == settings.WHEEL_PERCENT_MAX
+        assert w_min == settings.WHEEL_PERCENT_MIN
+
+    def test_integral_anti_windup_and_reset(self) -> None:
+        """Verify integral accumulator clamps at PID_INTEGRAL_CLAMP and resets cleanly.
+
+        Description:
+            Feeds sustained maximum error for many steps and verifies windup
+            ceiling enforcement and zeroing upon ``reset()``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        pid = PIDSteeringController(TunableProfile(pid_kp=0.0, pid_ki=1.0, pid_kd=0.0, curvature_ff_gain=0.0))
+        for _ in range(300):
+            pid.compute(lateral_error=1.0, curvature=0.0, dt=0.2)
+        assert pid.integral_state == pytest.approx(settings.PID_INTEGRAL_CLAMP)
+
+        pid.reset()
+        assert pid.integral_state == 0.0
+
+    def test_derivative_has_no_startup_kick_and_responds_to_error_change(self) -> None:
+        """Verify first step produces zero derivative and subsequent step damps change.
+
+        Description:
+            Ensures clean startup without derivative spike followed by non-zero
+            derivative response when error changes between ticks.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        pid = PIDSteeringController(TunableProfile(pid_kp=0.0, pid_ki=0.0, pid_kd=10.0, curvature_ff_gain=0.0))
+        _, _, _, d1, _ = pid.compute(lateral_error=0.4, curvature=0.0, dt=0.05)
+        assert d1 == pytest.approx(0.0)
+
+        _, _, _, d2, _ = pid.compute(lateral_error=0.6, curvature=0.0, dt=0.05)
+        assert d2 > 0.0
+
+
+class TestAdaptiveSpeedController:
+    """Verifies adaptive straightaway acceleration and curve deceleration.
+
+    Description:
+        Confirms speed stays in [0, 100]% (no reverse), slows cleanly into
+        hairpins, and reduces speed during low-confidence turn memory.
+    """
+
+    def test_fast_on_straights_and_slower_in_sharp_curves(self) -> None:
+        """Verify straightaway targets max speed while sharp curve decelerates to min.
+
+        Description:
+            Compares straight, medium turn, and sharp hairpin speeds.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        profile = TunableProfile(max_straight_speed_pct=82.0, min_curve_speed_pct=32.0)
+        ctrl = AdaptiveSpeedController(profile)
+
+        straight = ctrl.compute(lateral_error=0.0, curvature=0.0, lane_detected=True)
+        medium = ctrl.compute(lateral_error=0.35, curvature=0.4, lane_detected=True)
+        hairpin = ctrl.compute(lateral_error=1.0, curvature=1.0, lane_detected=True)
+
+        assert straight == pytest.approx(82.0)
+        assert hairpin == pytest.approx(32.0)
+        assert hairpin < medium < straight
+
+    def test_turn_memory_reduces_speed_and_lost_lane_stops(self) -> None:
+        """Verify blind turn memory applies safety factor and total lane loss stops.
+
+        Description:
+            Checks safe graceful degradation when vision temporarily loses lock.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        ctrl = AdaptiveSpeedController(TunableProfile(max_straight_speed_pct=80.0, min_curve_speed_pct=40.0))
+        locked = ctrl.compute(0.2, 0.2, lane_detected=True, using_turn_memory=False)
+        memory = ctrl.compute(0.2, 0.2, lane_detected=False, using_turn_memory=True)
+        lost = ctrl.compute(0.2, 0.2, lane_detected=False, using_turn_memory=False)
+
+        assert memory == pytest.approx(locked * settings.LOW_CONFIDENCE_SPEED_FACTOR)
+        assert lost == pytest.approx(settings.LOST_LANE_SPEED_PCT)
+        assert 0.0 <= lost <= 100.0
+
+
+class TestAutopilotController:
+    """Verifies mode arbitration, manual WASD driving, and Emergency Stop latch.
+
+    Description:
+        Tests integration between ``VisionResult``, ``AutopilotController``,
+        and ``CarInterface`` actuation.
+    """
+
+    def test_autonomous_mode_steers_correctly_from_vision_result(
+        self,
+        frame_factory,
+    ) -> None:
+        """Verify AUTONOMOUS mode turns right on a right-curving frame with valid speed.
+
+        Description:
+            Feeds a synthetic right-curving white-mat frame through the vision
+            pipeline into ``AutopilotController`` and asserts right steering
+            (>50%) and positive non-reverse speed.
+
+        Args:
+            frame_factory: Pytest synthetic FPV frame generator fixture.
+
+        Returns:
+            None.
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        frame = frame_factory(road_luma=215, line_luma=20, curve_shift_px=140.0)
+        vision = pipeline.process(frame)
+
+        cmd = autopilot.compute_command(vision=vision, dt=0.033)
+        assert cmd.mode == settings.MODE_AUTONOMOUS
+        assert cmd.emergency_stop is False
+        assert cmd.allow_reverse is False
+        assert 50.0 < cmd.wheel_pct <= 100.0
+        assert 0.0 < cmd.speed_pct <= 100.0
+
+    def test_manual_mode_keyboard_controls(self) -> None:
+        """Verify WASD/Arrow manual inputs map cleanly to left/right/forward/reverse.
+
+        Description:
+            Exercises forward-left, backward-right (with reverse enabled), and
+            neutral idle keyboard states.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        autopilot = AutopilotController(initial_mode=settings.MODE_MANUAL)
+
+        cmd_fl = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(forward=True, left=True),
+        )
+        assert cmd_fl.mode == settings.MODE_MANUAL
+        assert cmd_fl.wheel_pct < 50.0
+        assert cmd_fl.speed_pct == pytest.approx(settings.MANUAL_DRIVE_SPEED_PCT)
+        assert cmd_fl.allow_reverse is False
+
+        cmd_br = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(backward=True, right=True),
+        )
+        assert cmd_br.wheel_pct > 50.0
+        assert cmd_br.speed_pct == pytest.approx(settings.MANUAL_REVERSE_SPEED_PCT)
+        assert cmd_br.allow_reverse is True
+
+        cmd_idle = autopilot.compute_command(vision=None, dt=0.033, manual_input=ManualInputState())
+        assert cmd_idle.wheel_pct == pytest.approx(50.0)
+        assert cmd_idle.speed_pct == pytest.approx(0.0)
+
+    def test_emergency_stop_latches_and_dispatches_to_car_interface(self) -> None:
+        """Verify Emergency Stop latches STOPPED and calls car.emergency_stop().
+
+        Description:
+            Triggers emergency stop, verifies subsequent ticks remain stopped
+            even with forward manual keys held, confirms ``apply_to_car`` calls
+            ``car.emergency_stop()``, and checks safe resume into MANUAL mode.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        car = StubCar()
+
+        autopilot.trigger_emergency_stop()
+        assert autopilot.is_emergency_stopped is True
+        assert autopilot.mode == settings.MODE_STOPPED
+
+        cmd = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(forward=True, right=True),
+        )
+        assert cmd.emergency_stop is True
+        assert cmd.wheel_pct == pytest.approx(50.0)
+        assert cmd.speed_pct == pytest.approx(0.0)
+
+        autopilot.apply_to_car(car, cmd)
+        assert car.emergency_stops == 1
+        assert car.get_last_command() == (50.0, 0.0)
+
+        # Toggling from STOPPED resumes safely in MANUAL first
+        resumed = autopilot.toggle_auto_manual()
+        assert resumed == settings.MODE_MANUAL
+        assert autopilot.is_emergency_stopped is False
+
+    def test_invalid_mode_raises_value_error(self) -> None:
+        """Verify setting an unrecognized mode raises ValueError.
+
+        Description:
+            Guards against typoed mode strings in UI or CLI code.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        autopilot = AutopilotController()
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            autopilot.set_mode("HYPERDRIVE")
