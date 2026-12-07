@@ -1,0 +1,403 @@
+"""Synchronized race recording system for raw video, overlay video, and CSV telemetry.
+
+Description:
+    Implements ``RaceRecorder``, which captures three perfectly synchronized
+    artifacts into ``recordings/`` on every recorded run:
+      1. ``original_<timestamp>.mp4`` (unmodified source video)
+      2. ``overlay_<timestamp>.mp4`` (Tesla-style AR annotated video)
+      3. ``telemetry_<timestamp>.csv`` (exact columns: ``time,frame,wheel,speed``)
+    Also provides a thread-safe PNG screenshot capture helper for the GUI.
+"""
+
+import csv
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+import threading
+import time
+from typing import IO, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from src.config import settings
+
+
+@dataclass(frozen=True)
+class RecordingSessionPaths:
+    """Filesystem paths of all three synchronized artifacts for one race recording.
+
+    Description:
+        Returned when a recording session starts or stops so callers and GUI
+        toasts can report exact saved locations.
+
+    Args:
+        raw_video_path (Path): Path to ``original_<timestamp>.mp4``.
+        overlay_video_path (Path): Path to ``overlay_<timestamp>.mp4``.
+        telemetry_csv_path (Path): Path to ``telemetry_<timestamp>.csv``.
+        timestamp_tag (str): Shared timestamp suffix linking all three files.
+    """
+
+    raw_video_path: Path
+    overlay_video_path: Path
+    telemetry_csv_path: Path
+    timestamp_tag: str
+
+
+class RaceRecorder:
+    """Thread-safe synchronized recorder for raw MP4, overlay MP4, and telemetry CSV.
+
+    Description:
+        Records frames at the original source video FPS and writes one CSV row
+        per frame with exact columns ``time,frame,wheel,speed``. Safely flushes
+        and closes all file handles upon ``stop()`` or context-manager exit.
+
+    Args:
+        output_dir (Path): Directory where recordings are stored (default ``recordings/``).
+    """
+
+    def __init__(self, output_dir: Path = settings.RECORDINGS_DIR) -> None:
+        """Initialize recorder configuration in idle (not recording) state.
+
+        Description:
+            Stores destination directory and thread synchronization lock.
+
+        Args:
+            output_dir (Path): Target output directory for race recordings.
+
+        Returns:
+            None.
+        """
+        self._output_dir: Path = Path(output_dir)
+        self._lock: threading.Lock = threading.Lock()
+        self._is_recording: bool = False
+        self._paths: Optional[RecordingSessionPaths] = None
+        self._raw_writer: Optional[cv2.VideoWriter] = None
+        self._overlay_writer: Optional[cv2.VideoWriter] = None
+        self._csv_file: Optional[IO[str]] = None
+        self._csv_writer: Optional[csv.writer] = None
+        self._frame_size: Optional[Tuple[int, int]] = None
+        self._fps: float = settings.DEFAULT_VIDEO_FPS
+        self._frame_count: int = 0
+        self._start_monotonic: float = 0.0
+
+    @property
+    def is_recording(self) -> bool:
+        """Return True if a synchronized race recording session is currently active.
+
+        Description:
+            Thread-safely exposes recording state to GUI status badges.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Active recording status.
+        """
+        with self._lock:
+            return self._is_recording
+
+    @property
+    def frames_recorded(self) -> int:
+        """Return number of synchronized frames written in the current/last session.
+
+        Description:
+            Allows telemetry indicators and unit tests to inspect frame counts.
+
+        Args:
+            None.
+
+        Returns:
+            int: Total recorded frames.
+        """
+        with self._lock:
+            return self._frame_count
+
+    @property
+    def session_paths(self) -> Optional[RecordingSessionPaths]:
+        """Return paths of the active or most recently completed recording session.
+
+        Description:
+            Provides file locations for UI notifications and verification tests.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[RecordingSessionPaths]: Artifact paths or None if never started.
+        """
+        with self._lock:
+            return self._paths
+
+    def start(
+        self,
+        frame_width: int,
+        frame_height: int,
+        fps: float = settings.DEFAULT_VIDEO_FPS,
+        timestamp_tag: Optional[str] = None,
+    ) -> RecordingSessionPaths:
+        """Open raw MP4, overlay MP4, and telemetry CSV writers for a new session.
+
+        Description:
+            Creates ``output_dir`` if absent, initializes two ``cv2.VideoWriter``
+            streams at ``fps`` and ``(frame_width, frame_height)``, and opens
+            the CSV file writing exact header ``time,frame,wheel,speed``.
+
+        Args:
+            frame_width (int): Width of recorded video frames in pixels.
+            frame_height (int): Height of recorded video frames in pixels.
+            fps (float): Original source frame rate in frames per second.
+            timestamp_tag (Optional[str]): Optional custom timestamp suffix
+                (auto-generated via ``RECORDER_TIMESTAMP_FORMAT`` if omitted).
+
+        Returns:
+            RecordingSessionPaths: Paths of the three created output files.
+        """
+        if frame_width <= 0 or frame_height <= 0:
+            raise ValueError(
+                f"Frame dimensions must be positive, got ({frame_width}, {frame_height})."
+            )
+        safe_fps = float(fps) if fps > 0.0 else settings.DEFAULT_VIDEO_FPS
+
+        with self._lock:
+            if self._is_recording:
+                self._close_locked()
+
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+            tag = (
+                timestamp_tag
+                if timestamp_tag
+                else datetime.now().strftime(settings.RECORDER_TIMESTAMP_FORMAT)
+            )
+            raw_path = self._output_dir / f"{settings.RECORDER_RAW_PREFIX}_{tag}.mp4"
+            overlay_path = self._output_dir / f"{settings.RECORDER_OVERLAY_PREFIX}_{tag}.mp4"
+            csv_path = self._output_dir / f"{settings.RECORDER_TELEMETRY_PREFIX}_{tag}.csv"
+
+            fourcc = cv2.VideoWriter_fourcc(*settings.RECORDER_VIDEO_FOURCC)
+            raw_writer = cv2.VideoWriter(
+                str(raw_path),
+                fourcc,
+                safe_fps,
+                (frame_width, frame_height),
+            )
+            overlay_writer = cv2.VideoWriter(
+                str(overlay_path),
+                fourcc,
+                safe_fps,
+                (frame_width, frame_height),
+            )
+            if not raw_writer.isOpened() or not overlay_writer.isOpened():
+                raw_writer.release()
+                overlay_writer.release()
+                raise RuntimeError(
+                    f"Failed to open MP4 VideoWriter in {self._output_dir}."
+                )
+
+            csv_file = csv_path.open("w", newline="", encoding="utf-8")
+            csv_writer = csv.writer(csv_file)
+            csv_writer.writerow(settings.RECORDER_CSV_COLUMNS)
+            csv_file.flush()
+
+            self._raw_writer = raw_writer
+            self._overlay_writer = overlay_writer
+            self._csv_file = csv_file
+            self._csv_writer = csv_writer
+            self._frame_size = (frame_width, frame_height)
+            self._fps = safe_fps
+            self._frame_count = 0
+            self._start_monotonic = time.monotonic()
+            self._paths = RecordingSessionPaths(
+                raw_video_path=raw_path,
+                overlay_video_path=overlay_path,
+                telemetry_csv_path=csv_path,
+                timestamp_tag=tag,
+            )
+            self._is_recording = True
+            return self._paths
+
+    def write_frame(
+        self,
+        raw_frame_bgr: np.ndarray,
+        overlay_frame_bgr: np.ndarray,
+        wheel_pct: float,
+        speed_pct: float,
+        elapsed_time_sec: Optional[float] = None,
+    ) -> bool:
+        """Write one synchronized raw frame, overlay frame, and telemetry CSV row.
+
+        Description:
+            Ensures both frames match the active writer resolution (resizing
+            automatically if a source resolution changes mid-run), writes both
+            video frames, and logs ``time,frame,wheel,speed`` to CSV.
+
+        Args:
+            raw_frame_bgr (np.ndarray): Original unmodified BGR frame.
+            overlay_frame_bgr (np.ndarray): Annotated AR overlay BGR frame.
+            wheel_pct (float): Steering percentage in [0.0, 100.0].
+            speed_pct (float): Speed percentage in [0.0, 100.0] (or manual).
+            elapsed_time_sec (Optional[float]): Explicit timestamp in seconds;
+                if omitted, computes ``frame_index / fps`` for exact source-FPS
+                synchronization (or monotonic elapsed time).
+
+        Returns:
+            bool: True if written successfully, False if not currently recording.
+        """
+        with self._lock:
+            if (
+                not self._is_recording
+                or self._raw_writer is None
+                or self._overlay_writer is None
+                or self._csv_writer is None
+                or self._frame_size is None
+            ):
+                return False
+
+            raw_ready = self._ensure_frame_size(raw_frame_bgr, self._frame_size)
+            overlay_ready = self._ensure_frame_size(overlay_frame_bgr, self._frame_size)
+
+            frame_idx = self._frame_count
+            if elapsed_time_sec is not None:
+                timestamp_sec = float(elapsed_time_sec)
+            else:
+                timestamp_sec = float(frame_idx) / self._fps
+
+            self._raw_writer.write(raw_ready)
+            self._overlay_writer.write(overlay_ready)
+            self._csv_writer.writerow(
+                [
+                    f"{timestamp_sec:.3f}",
+                    frame_idx,
+                    f"{float(wheel_pct):.2f}",
+                    f"{float(speed_pct):.2f}",
+                ]
+            )
+            self._frame_count += 1
+            return True
+
+    def stop(self) -> Optional[RecordingSessionPaths]:
+        """Finalize MP4 containers, flush CSV telemetry, and stop recording.
+
+        Description:
+            Safe to call multiple times (idempotent). Returns paths of the
+            saved artifacts so the caller can confirm completion.
+
+        Args:
+            None.
+
+        Returns:
+            Optional[RecordingSessionPaths]: Paths of saved files, or None.
+        """
+        with self._lock:
+            paths = self._paths
+            self._close_locked()
+            return paths
+
+    def save_screenshot(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp_tag: Optional[str] = None,
+    ) -> Path:
+        """Save a single annotated or raw frame as a PNG screenshot into output_dir.
+
+        Description:
+            Supports the Mission Control GUI's ``SCREENSHOT`` action cleanly.
+
+        Args:
+            frame_bgr (np.ndarray): BGR image to save.
+            timestamp_tag (Optional[str]): Optional timestamp tag suffix.
+
+        Returns:
+            Path: Filesystem path of the saved PNG image.
+        """
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        tag = (
+            timestamp_tag
+            if timestamp_tag
+            else datetime.now().strftime(settings.RECORDER_TIMESTAMP_FORMAT)
+        )
+        out_path = self._output_dir / f"{settings.RECORDER_SCREENSHOT_PREFIX}_{tag}.png"
+        ok = cv2.imwrite(str(out_path), frame_bgr)
+        if not ok:
+            raise RuntimeError(f"Failed to write screenshot to {out_path}.")
+        return out_path
+
+    def _close_locked(self) -> None:
+        """Release VideoWriters and close CSV file while holding ``self._lock``.
+
+        Description:
+            Internal cleanup helper guaranteeing MP4 trailers and CSV buffers
+            are flushed to disk even after exceptions.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        if self._raw_writer is not None:
+            self._raw_writer.release()
+            self._raw_writer = None
+        if self._overlay_writer is not None:
+            self._overlay_writer.release()
+            self._overlay_writer = None
+        if self._csv_file is not None:
+            try:
+                self._csv_file.flush()
+            finally:
+                self._csv_file.close()
+            self._csv_file = None
+            self._csv_writer = None
+        self._is_recording = False
+
+    @staticmethod
+    def _ensure_frame_size(
+        frame: np.ndarray,
+        target_size: Tuple[int, int],
+    ) -> np.ndarray:
+        """Resize a frame to ``(width, height)`` only if its shape differs.
+
+        Description:
+            Protects ``cv2.VideoWriter`` from silently dropping frames if input
+            resolution changes during a live recording.
+
+        Args:
+            frame (np.ndarray): Input BGR image.
+            target_size (Tuple[int, int]): Expected ``(width, height)``.
+
+        Returns:
+            np.ndarray: BGR image guaranteed to match ``target_size``.
+        """
+        target_w, target_h = target_size
+        if frame.shape[1] == target_w and frame.shape[0] == target_h:
+            return frame
+        return cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+    def __enter__(self) -> "RaceRecorder":
+        """Enter context manager returning the RaceRecorder instance.
+
+        Description:
+            Enables safe ``with RaceRecorder(...) as rec:`` resource scoping.
+
+        Args:
+            None.
+
+        Returns:
+            RaceRecorder: Active recorder object.
+        """
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Guarantee all video and CSV handles close cleanly on context exit.
+
+        Description:
+            Flushes and finalizes MP4 files even if an exception interrupts a race.
+
+        Args:
+            exc_type (object): Exception class if raised.
+            exc_val (object): Exception instance if raised.
+            exc_tb (object): Traceback object if raised.
+
+        Returns:
+            None.
+        """
+        self.stop()

@@ -24,7 +24,7 @@ This document summarizes the engineering outcomes, quantitative performance, and
 | **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | **Completed (Milestone 3 — Verified on `4.mp4`–`8.mp4`)** |
 | **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Foundation Ready / Finalized Milestone 8 |
 | **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | Foundation Ready / Expanded Every Milestone |
-| **REQ 9** | Synchronized Race Recorder (Raw MP4 + Overlay MP4 + CSV) | Scheduled (Milestone 6) |
+| **REQ 9** | Synchronized Race Recorder (Raw MP4 + Overlay MP4 + CSV) | **Completed (Milestone 6 — Verified MP4 + Exact CSV Schema)** |
 | **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | Scheduled (Milestone 7) |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Foundation Ready / Finalized Milestone 8 |
 

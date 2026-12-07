@@ -11,6 +11,7 @@ __all__ = [
     "config",
     "control",
     "hardware",
+    "recorder",
     "simulation",
     "vision",
 ]
