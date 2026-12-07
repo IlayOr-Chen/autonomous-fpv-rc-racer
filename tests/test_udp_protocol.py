@@ -206,6 +206,28 @@ class TestUDPProtocol:
         )
         assert not UDPProtocol.validate_packet(bytes(bad_steer))
 
+    def test_non_finite_nan_and_inf_inputs_fail_safely(self) -> None:
+        """Verify NaN/Inf inputs map to safe neutral center/stop or safe bounds.
+
+        Description:
+            Guards against NaN steering biasing full right or NaN throttle
+            commanding full speed if upstream math ever emits non-finite floats.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        assert UDPProtocol.wheel_pct_to_byte(float("nan")) == settings.STEERING_BYTE_CENTER
+        assert UDPProtocol.speed_pct_to_byte(float("nan")) == settings.THROTTLE_BYTE_STOP
+        assert UDPProtocol.wheel_pct_to_byte(float("inf")) == settings.STEERING_BYTE_MAX
+        assert UDPProtocol.wheel_pct_to_byte(float("-inf")) == settings.STEERING_BYTE_MIN
+        assert UDPProtocol.speed_pct_to_byte(float("inf")) == settings.THROTTLE_BYTE_MAX_FWD
+        assert UDPProtocol.speed_pct_to_byte(float("-inf")) == settings.THROTTLE_BYTE_STOP
+        pkt = UDPProtocol.build_packet(float("nan"), float("nan"))
+        assert pkt == UDPProtocol.build_stop_packet()
+
 
 class TestRCCarDriver:
     """Verifies RCCarDriver heartbeat, immediate control, and 10x stop safety.

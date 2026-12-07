@@ -239,6 +239,38 @@ class TestPIDSteeringController:
         _, _, _, d2, _ = pid.compute(lateral_error=0.6, curvature=0.0, dt=0.05)
         assert d2 > 0.0
 
+    def test_nan_inputs_center_steering_and_slow_speed_conservatively(self) -> None:
+        """Verify non-finite NaN error or curvature fail safely in PID and speed control.
+
+        Description:
+            Ensures ``PIDSteeringController`` stays centered (50%) and
+            ``AdaptiveSpeedController`` drops to ``min_curve_speed_pct``
+            instead of commanding full throttle or hard-right steering.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        pid = PIDSteeringController()
+        wheel, p_term, i_term, d_term, ff_term = pid.compute(
+            lateral_error=float("nan"),
+            curvature=float("nan"),
+            dt=float("nan"),
+        )
+        assert wheel == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+        assert (p_term, i_term, d_term, ff_term) == (0.0, 0.0, 0.0, 0.0)
+
+        profile = TunableProfile(max_straight_speed_pct=80.0, min_curve_speed_pct=30.0)
+        spd = AdaptiveSpeedController(profile)
+        safe_speed = spd.compute(
+            lateral_error=float("nan"),
+            curvature=float("nan"),
+            lane_detected=True,
+        )
+        assert safe_speed == pytest.approx(30.0)
+
 
 class TestAdaptiveSpeedController:
     """Verifies adaptive straightaway acceleration and curve deceleration.

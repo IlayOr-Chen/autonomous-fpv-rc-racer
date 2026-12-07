@@ -12,7 +12,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from src.config import TunableProfile
+from src.config import TunableProfile, settings
 from src.vision.lane_tracker import BottomUpLaneTracker
 from src.vision.models import PreprocessOutput, VisionResult
 from src.vision.preprocessor import ColorAgnosticPreprocessor
@@ -126,7 +126,7 @@ class ColorAgnosticVisionPipeline:
             roi_y_start=pre.roi_y_start,
         )
         debug_mask = self._build_debug_mask(pre)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
 
         return VisionResult(
             frame_width=width,
@@ -157,20 +157,26 @@ class ColorAgnosticVisionPipeline:
             np.ndarray: Colorized BGR debug image matching ROI dimensions.
         """
         roi_h, roi_w = pre.marking_mask.shape[:2]
-        debug_bgr = np.zeros((roi_h, roi_w, 3), dtype=np.uint8)
+        debug_bgr = np.zeros((roi_h, roi_w, settings.BGR_CHANNEL_COUNT), dtype=np.uint8)
 
         # Dark blue tint for isolated active track mat region
         road_bool = pre.road_mask > 0
-        debug_bgr[road_bool] = (55, 32, 18)
+        debug_bgr[road_bool] = settings.COLOR_DEBUG_ROAD_BGR
 
         # Subtle teal for Sobel/Canny edges inside ROI
         edge_bool = (pre.edge_mask > 0) & road_bool
-        debug_bgr[edge_bool] = (110, 110, 30)
+        debug_bgr[edge_bool] = settings.COLOR_DEBUG_EDGE_BGR
 
         # Bright cyan-white for final extracted lane markings
         mark_bool = pre.marking_mask > 0
-        debug_bgr[mark_bool] = (255, 245, 90)
+        debug_bgr[mark_bool] = settings.COLOR_DEBUG_MARKING_BGR
 
         # Crisp border around debug view
-        cv2.rectangle(debug_bgr, (0, 0), (roi_w - 1, roi_h - 1), (180, 210, 255), 1)
+        cv2.rectangle(
+            debug_bgr,
+            (0, 0),
+            (roi_w - 1, roi_h - 1),
+            settings.COLOR_DEBUG_BORDER_BGR,
+            1,
+        )
         return debug_bgr

@@ -12,7 +12,7 @@ import math
 from typing import Optional
 
 from src.config import settings
-from src.simulation.track import RacingTrack
+from src.simulation.track import RacingTrack, TrackQueryResult
 
 
 @dataclass(frozen=True)
@@ -174,7 +174,7 @@ class CarKinematics:
         Returns:
             CarTelemetryState: Updated pose and race telemetry snapshot.
         """
-        safe_dt = max(1e-4, min(0.1, float(dt)))
+        safe_dt = max(settings.SIM_MIN_DT_SEC, min(settings.SIM_MAX_DT_SEC, float(dt)))
 
         # Normalized steering in [-1.0, +1.0]: >50% = right (+steer_rad)
         steer_norm = (
@@ -188,7 +188,8 @@ class CarKinematics:
             spd_norm = min(settings.SPEED_PERCENT_MAX, float(speed_pct)) / settings.SPEED_PERCENT_MAX
             target_speed_mps = spd_norm * settings.SIM_CAR_MAX_SPEED_MPS
         else:
-            rev_norm = min(100.0, abs(float(speed_pct))) / 100.0
+            rev_scale = abs(settings.SPEED_PERCENT_MIN_REVERSE)
+            rev_norm = min(rev_scale, abs(float(speed_pct))) / rev_scale
             target_speed_mps = -rev_norm * settings.SIM_CAR_MAX_REVERSE_MPS
 
         # First-order actuator lag for smooth, realistic RC dynamics
@@ -210,7 +211,11 @@ class CarKinematics:
         query = self._track.query_pose(self._x_m, self._y_m)
 
         # Checkpoint-gated forward lap counting
-        if query.progress >= settings.SIM_LAP_HALFWAY_CHECKPOINT and query.progress <= 0.75:
+        if (
+            settings.SIM_LAP_HALFWAY_CHECKPOINT
+            <= query.progress
+            <= settings.SIM_LAP_HALFWAY_UPPER_CHECKPOINT
+        ):
             self._passed_halfway = True
 
         if (
@@ -240,7 +245,7 @@ class CarKinematics:
     def snapshot(
         self,
         theme_name: str,
-        precomputed_query: Optional[object] = None,
+        precomputed_query: Optional[TrackQueryResult] = None,
     ) -> CarTelemetryState:
         """Build an immutable ``CarTelemetryState`` for the current pose.
 
@@ -250,7 +255,8 @@ class CarKinematics:
 
         Args:
             theme_name (str): Active simulator visual theme identifier.
-            precomputed_query (Optional[object]): Optional ``TrackQueryResult``.
+            precomputed_query (Optional[TrackQueryResult]): Optional precomputed
+                track projection result.
 
         Returns:
             CarTelemetryState: Current vehicle telemetry snapshot.

@@ -131,7 +131,7 @@ class BottomUpLaneTracker:
                 pred_center=pred_center,
                 expected_half_w=expected_half_w,
                 frame_width=frame_width,
-                is_bottom_zone=(strip_idx < 3),
+                is_bottom_zone=(strip_idx < settings.BOTTOM_ZONE_STRIP_COUNT),
             )
             if matched is None:
                 pred_center = self._advance_prediction(pred_center, running_dx, frame_width)
@@ -144,16 +144,22 @@ class BottomUpLaneTracker:
                 prev_obs = observations[-1]
                 max_shift = float(frame_width) * settings.MAX_STRIP_STEP_SHIFT_RATIO
                 step_delta = fused_center - prev_obs.center_x
-                if abs(step_delta) > max_shift * 1.65:
+                if abs(step_delta) > max_shift * settings.MAX_STEP_JUMP_MULTIPLIER:
                     pred_center = self._advance_prediction(pred_center, running_dx, frame_width)
                     continue
-                running_dx = 0.6 * running_dx + 0.4 * float(
+                dx_alpha = settings.RUNNING_DX_SMOOTHING_ALPHA
+                running_dx = (1.0 - dx_alpha) * running_dx + dx_alpha * float(
                     np.clip(step_delta, -max_shift, max_shift)
                 )
 
-            if left_x is not None and right_x is not None and strip_idx < 4:
+            if (
+                left_x is not None
+                and right_x is not None
+                and strip_idx < settings.WIDTH_LEARNING_STRIP_LIMIT
+            ):
                 inferred_bottom_hw = (right_x - left_x) * 0.5 / max(
-                    0.35, 1.0 - progress * 0.55
+                    settings.PERSPECTIVE_WIDTH_DECAY_MIN,
+                    1.0 - progress * settings.PERSPECTIVE_WIDTH_DECAY_SLOPE,
                 )
                 min_hw = float(frame_width) * settings.MIN_LANE_WIDTH_RATIO * 0.5
                 max_hw = float(frame_width) * settings.MAX_LANE_WIDTH_RATIO * 0.5
@@ -214,7 +220,14 @@ class BottomUpLaneTracker:
 
         coverage = float(len(observations)) / float(num_strips)
         mean_strip_conf = float(np.mean([o.confidence for o in observations]))
-        overall_conf = float(np.clip(0.55 * coverage + 0.45 * mean_strip_conf, 0.0, 1.0))
+        overall_conf = float(
+            np.clip(
+                settings.CONFIDENCE_COVERAGE_WEIGHT * coverage
+                + settings.CONFIDENCE_STRIP_WEIGHT * mean_strip_conf,
+                0.0,
+                1.0,
+            )
+        )
 
         return LaneTrackingResult(
             detected=True,
@@ -298,7 +311,7 @@ class BottomUpLaneTracker:
                 ``(left_x, dash_x, right_x, fused_center, half_w, confidence)``
                 or None if no runs fall inside the active lane corridor.
         """
-        zone_boost = 1.25 if is_bottom_zone else 1.0
+        zone_boost = settings.BOTTOM_ZONE_TOLERANCE_BOOST if is_bottom_zone else 1.0
         center_tol = float(frame_width) * settings.CENTER_SEARCH_TOLERANCE_RATIO * zone_boost
         border_tol = float(frame_width) * settings.BORDER_SEARCH_TOLERANCE_RATIO * zone_boost
         min_lane_w = float(frame_width) * settings.MIN_LANE_WIDTH_RATIO
@@ -307,7 +320,7 @@ class BottomUpLaneTracker:
         # 0. Priority Check: symmetric (left_border, center_dash, right_border) triplet!
         # Prevents an outer solid border from ever being misclassified as a center dash
         # when all three lane features are visible in the strip.
-        if len(runs) >= 3:
+        if len(runs) >= settings.TRIPLET_MIN_RUNS:
             best_triplet: Optional[Tuple[float, float, float, float]] = None
             best_score = float("inf")
             centers_only = [cx for cx, _ in runs]
@@ -319,10 +332,15 @@ class BottomUpLaneTracker:
                     if not (min_lane_w <= span <= max_lane_w):
                         continue
                     # Width must stay reasonably consistent with perspective expectation
-                    if not (0.55 * (2.0 * expected_half_w) <= span <= 1.65 * (2.0 * expected_half_w)):
+                    expected_full_w = 2.0 * expected_half_w
+                    if not (
+                        settings.TRIPLET_MIN_WIDTH_FACTOR * expected_full_w
+                        <= span
+                        <= settings.TRIPLET_MAX_WIDTH_FACTOR * expected_full_w
+                    ):
                         continue
                     mid = 0.5 * (lx_cand + rx_cand)
-                    if abs(mid - pred_center) > center_tol * 1.45:
+                    if abs(mid - pred_center) > center_tol * settings.TRIPLET_MID_TOLERANCE_MULTIPLIER:
                         continue
                     for i_c in range(i_l + 1, i_r):
                         cx_cand = centers_only[i_c]
@@ -331,7 +349,10 @@ class BottomUpLaneTracker:
                         sym_err = abs(cx_cand - mid) / span
                         if sym_err > settings.TRIPLET_SYMMETRY_TOLERANCE:
                             continue
-                        score = abs(cx_cand - pred_center) + 0.6 * abs(mid - pred_center)
+                        score = (
+                            abs(cx_cand - pred_center)
+                            + settings.TRIPLET_MID_SCORE_WEIGHT * abs(mid - pred_center)
+                        )
                         if score < best_score:
                             best_score = score
                             best_triplet = (lx_cand, cx_cand, rx_cand, 0.5 * span)
@@ -390,11 +411,12 @@ class BottomUpLaneTracker:
             pred_right = dash_x + expected_half_w
 
         # 2. Match left and right solid borders strictly on their respective sides
+        min_dash_offset = expected_half_w * settings.BORDER_MIN_OFFSET_FROM_DASH_RATIO
         left_match = _pick_nearest(pred_left, border_tol)
         left_x: Optional[float] = None
         if left_match is not None:
             candidate_left = left_match[1]
-            if dash_x is None or candidate_left < (dash_x - expected_half_w * 0.30):
+            if dash_x is None or candidate_left < (dash_x - min_dash_offset):
                 used_indices.add(left_match[0])
                 left_x = candidate_left
 
@@ -402,7 +424,7 @@ class BottomUpLaneTracker:
         right_x: Optional[float] = None
         if right_match is not None:
             candidate_right = right_match[1]
-            if dash_x is None or candidate_right > (dash_x + expected_half_w * 0.30):
+            if dash_x is None or candidate_right > (dash_x + min_dash_offset):
                 used_indices.add(right_match[0])
                 right_x = candidate_right
 
@@ -430,7 +452,7 @@ class BottomUpLaneTracker:
         if left_x is not None and right_x is not None:
             fused = 0.5 * (left_x + right_x)
             used_half_w = 0.5 * (right_x - left_x)
-            return (left_x, None, right_x, fused, used_half_w, 0.90)
+            return (left_x, None, right_x, fused, used_half_w, settings.STRIP_CONF_TWO_BORDERS)
 
         if dash_x is not None and left_x is not None:
             inferred = left_x + expected_half_w
@@ -438,7 +460,7 @@ class BottomUpLaneTracker:
                 settings.SINGLE_BORDER_CENTER_WEIGHT * dash_x
                 + (1.0 - settings.SINGLE_BORDER_CENTER_WEIGHT) * inferred
             )
-            return (left_x, dash_x, None, fused, expected_half_w, 0.85)
+            return (left_x, dash_x, None, fused, expected_half_w, settings.STRIP_CONF_DASH_AND_BORDER)
 
         if dash_x is not None and right_x is not None:
             inferred = right_x - expected_half_w
@@ -446,16 +468,30 @@ class BottomUpLaneTracker:
                 settings.SINGLE_BORDER_CENTER_WEIGHT * dash_x
                 + (1.0 - settings.SINGLE_BORDER_CENTER_WEIGHT) * inferred
             )
-            return (None, dash_x, right_x, fused, expected_half_w, 0.85)
+            return (None, dash_x, right_x, fused, expected_half_w, settings.STRIP_CONF_DASH_AND_BORDER)
 
         if dash_x is not None:
-            return (None, dash_x, None, dash_x, expected_half_w, 0.72)
+            return (None, dash_x, None, dash_x, expected_half_w, settings.STRIP_CONF_DASH_ONLY)
 
         if left_x is not None:
-            return (left_x, None, None, left_x + expected_half_w, expected_half_w, 0.58)
+            return (
+                left_x,
+                None,
+                None,
+                left_x + expected_half_w,
+                expected_half_w,
+                settings.STRIP_CONF_SINGLE_BORDER,
+            )
 
         if right_x is not None:
-            return (None, None, right_x, right_x - expected_half_w, expected_half_w, 0.58)
+            return (
+                None,
+                None,
+                right_x,
+                right_x - expected_half_w,
+                expected_half_w,
+                settings.STRIP_CONF_SINGLE_BORDER,
+            )
 
         return None
 
@@ -540,7 +576,7 @@ class BottomUpLaneTracker:
         for y_val in sample_ys:
             dy = y_val - y_mean
             cx = float(np.clip(np.polyval(coeffs, dy), 0.0, max_x))
-            hw = max(12.0, float(np.polyval(hw_coeffs, dy)))
+            hw = max(settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX, float(np.polyval(hw_coeffs, dy)))
             lx = float(np.clip(cx - hw, 0.0, max_x))
             rx = float(np.clip(cx + hw, 0.0, max_x))
             y_int = int(round(y_val))
@@ -606,7 +642,7 @@ class BottomUpLaneTracker:
             return LaneTrackingResult(
                 detected=False,
                 using_turn_memory=True,
-                confidence=float(0.35 * decay),
+                confidence=float(settings.TURN_MEMORY_BASE_CONFIDENCE * decay),
                 center_points=decayed_center,
                 left_boundary=self._last_left_boundary,
                 right_boundary=self._last_right_boundary,

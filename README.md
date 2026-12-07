@@ -162,7 +162,7 @@ python scripts/verify_sim_laps.py
 ```
 
 ### 6. Automated Test Suite (`pytest`)
-Runs all 90 unit, vision, hardware protocol, simulation, recorder, offscreen GUI, and integration tests:
+Runs all 97 unit, vision, hardware protocol, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -222,21 +222,21 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**90/90 `pytest` tests passing**, **0 docstring errors**, **0 unused imports** across 52 Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**97/97 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 52 Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Identical Code)
 | Track Theme | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.9** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **45.4** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **48.5** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.2** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **43.4** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **44.1** |
 
 ### Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames)
 | Metric | Measured Range Across All 5 Real Videos |
 | :--- | :--- |
 | **Direct Lane Lock Rate** | **99.1% – 100.0%** |
 | **Effective Tracking Rate** | **100.0%** (every video) |
-| **Mean Per-Frame Latency** | **20.6 ms – 21.6 ms** |
-| **Throughput** | **46.3 – 48.5 FPS** (`848x478` on laptop CPU) |
+| **Mean Per-Frame Latency** | **18.94 ms – 20.97 ms** |
+| **Throughput** | **47.7 – 52.8 FPS** (`848x478` on laptop CPU) |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

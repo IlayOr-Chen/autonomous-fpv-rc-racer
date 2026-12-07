@@ -78,11 +78,12 @@ class _SteeringWheelCanvas(QWidget):
         w = float(self.width())
         h = float(self.height())
         cx, cy = w * 0.5, h * 0.5
-        radius = min(w, h) * 0.40
+        radius = min(w, h) * theme.WHEEL_RADIUS_RATIO
 
         # Subtle background gauge arc
-        painter.setPen(QPen(QColor(theme.BORDER_SUBTLE), 3))
-        painter.drawEllipse(QPointF(cx, cy), radius + 7.0, radius + 7.0)
+        painter.setPen(QPen(QColor(theme.BORDER_SUBTLE), theme.WHEEL_HALO_PEN_WIDTH_PX))
+        halo_r = radius + theme.WHEEL_HALO_EXTRA_RADIUS_PX
+        painter.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
 
         # Compute rotation angle in degrees (50% = 0 deg)
         norm = (self._wheel_pct - settings.WHEEL_PERCENT_CENTER) / settings.WHEEL_PERCENT_CENTER
@@ -93,25 +94,46 @@ class _SteeringWheelCanvas(QWidget):
         painter.rotate(angle_deg)
 
         # Outer steering rim
-        painter.setPen(QPen(QColor(theme.ACCENT_CYAN), 9))
+        painter.setPen(QPen(QColor(theme.ACCENT_CYAN), theme.WHEEL_RIM_PEN_WIDTH_PX))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QPointF(0.0, 0.0), radius, radius)
 
         # Three sporty spokes (left, right, bottom)
-        spoke_pen = QPen(QColor("#CBD5E1"), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        spoke_pen = QPen(
+            QColor(theme.STEERING_SPOKE_COLOR),
+            theme.WHEEL_SPOKE_PEN_WIDTH_PX,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
         painter.setPen(spoke_pen)
-        painter.drawLine(QPointF(-radius + 4.0, 2.0), QPointF(-12.0, 2.0))
-        painter.drawLine(QPointF(12.0, 2.0), QPointF(radius - 4.0, 2.0))
-        painter.drawLine(QPointF(0.0, 12.0), QPointF(0.0, radius - 4.0))
+        rim_inset = theme.WHEEL_SPOKE_RIM_INSET_PX
+        hub_off = theme.WHEEL_SPOKE_HUB_OFFSET_PX
+        painter.drawLine(QPointF(-radius + rim_inset, 2.0), QPointF(-hub_off, 2.0))
+        painter.drawLine(QPointF(hub_off, 2.0), QPointF(radius - rim_inset, 2.0))
+        painter.drawLine(QPointF(0.0, hub_off), QPointF(0.0, radius - rim_inset))
 
         # Bright yellow 12-o'clock orientation marker on rim
-        painter.setPen(QPen(QColor(theme.ACCENT_YELLOW), 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(0.0, -radius - 2.0), QPointF(0.0, -radius + 7.0))
+        painter.setPen(
+            QPen(
+                QColor(theme.ACCENT_YELLOW),
+                theme.WHEEL_MARKER_PEN_WIDTH_PX,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
+        painter.drawLine(
+            QPointF(0.0, -radius - 2.0),
+            QPointF(0.0, -radius + theme.WHEEL_MARKER_INNER_LEN_PX),
+        )
 
         # Center hub
         painter.setPen(QPen(QColor(theme.ACCENT_CYAN), 2))
         painter.setBrush(QColor(theme.BG_CARD))
-        painter.drawEllipse(QPointF(0.0, 0.0), 16.0, 16.0)
+        painter.drawEllipse(
+            QPointF(0.0, 0.0),
+            theme.WHEEL_HUB_RADIUS_PX,
+            theme.WHEEL_HUB_RADIUS_PX,
+        )
 
         painter.restore()
         painter.end()
@@ -173,7 +195,7 @@ class _SpeedometerCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        margin = 16.0
+        margin = theme.SPEEDO_MARGIN_PX
         rect = QRectF(
             margin,
             margin,
@@ -181,35 +203,55 @@ class _SpeedometerCanvas(QWidget):
             float(self.height()) - 2.0 * margin,
         )
 
-        start_angle_16 = 210 * 16
-        full_span_16 = -240 * 16
+        start_angle_16 = theme.SPEEDO_START_ANGLE_DEG * theme.QT_ANGLE_UNIT_SCALE
+        full_span_16 = theme.SPEEDO_FULL_SPAN_DEG * theme.QT_ANGLE_UNIT_SCALE
 
         # Track arc
-        painter.setPen(QPen(QColor(theme.BORDER_SUBTLE), 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setPen(
+            QPen(
+                QColor(theme.BORDER_SUBTLE),
+                theme.SPEEDO_ARC_PEN_WIDTH_PX,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+        )
         painter.drawArc(rect, start_angle_16, full_span_16)
 
         # Active speed arc
-        mag = min(100.0, abs(self._speed_pct)) / 100.0
+        max_spd = settings.SPEED_PERCENT_MAX
+        mag = min(max_spd, abs(self._speed_pct)) / max_spd
         if self._speed_pct < 0.0:
             arc_color = QColor(theme.ACCENT_AMBER)
-        elif mag > 0.70:
+        elif mag > theme.SPEEDO_HIGH_SPEED_RATIO:
             arc_color = QColor(theme.ACCENT_GREEN)
         else:
             arc_color = QColor(theme.ACCENT_CYAN)
 
         active_span_16 = int(round(full_span_16 * mag))
         if abs(active_span_16) > 0:
-            painter.setPen(QPen(arc_color, 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(
+                QPen(
+                    arc_color,
+                    theme.SPEEDO_ARC_PEN_WIDTH_PX,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                )
+            )
             painter.drawArc(rect, start_angle_16, active_span_16)
 
         # Digital readout
         painter.setPen(QColor(theme.TEXT_PRIMARY))
-        painter.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
+        painter.setFont(QFont("Segoe UI", theme.SPEEDO_VALUE_FONT_PT, QFont.Weight.Bold))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{self._speed_pct:4.0f}%")
 
-        sub_rect = QRectF(rect.x(), rect.y() + rect.height() * 0.64, rect.width(), 22.0)
+        sub_rect = QRectF(
+            rect.x(),
+            rect.y() + rect.height() * theme.SPEEDO_SUBLABEL_Y_RATIO,
+            rect.width(),
+            theme.SPEEDO_SUBLABEL_HEIGHT_PX,
+        )
         painter.setPen(QColor(theme.TEXT_MUTED))
-        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        painter.setFont(QFont("Segoe UI", theme.SPEEDO_SUBLABEL_FONT_PT, QFont.Weight.Bold))
         sub_label = "REVERSE" if self._speed_pct < 0.0 else "SPEED"
         painter.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, sub_label)
 
@@ -241,15 +283,20 @@ class SteeringWheelGaugeWidget(QFrame):
         self.setObjectName("Card")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(6)
+        root.setContentsMargins(
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+        )
+        root.setSpacing(theme.CARD_SPACING_TIGHT_PX)
 
         title = QLabel("ACTUATOR TELEMETRY")
         title.setObjectName("SectionTitle")
         root.addWidget(title)
 
         gauges_row = QHBoxLayout()
-        gauges_row.setSpacing(10)
+        gauges_row.setSpacing(theme.GAUGE_ROW_SPACING_PX)
 
         wheel_col = QVBoxLayout()
         wheel_col.setAlignment(Qt.AlignmentFlag.AlignCenter)

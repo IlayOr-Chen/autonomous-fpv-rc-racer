@@ -6,6 +6,7 @@ Description:
     filtered derivative, and road-curvature feedforward terms.
 """
 
+import math
 from typing import Optional, Tuple
 
 from src.config import TunableProfile, settings
@@ -110,12 +111,16 @@ class PIDSteeringController:
             Tuple[float, float, float, float, float]:
                 ``(wheel_pct, p_term, i_term, d_term, ff_term)``.
         """
-        safe_dt = max(
-            settings.PID_MIN_DT_SEC,
-            min(settings.PID_MAX_DT_SEC, float(dt)),
+        raw_dt = float(dt)
+        safe_dt = (
+            settings.PID_MIN_DT_SEC
+            if not math.isfinite(raw_dt)
+            else max(settings.PID_MIN_DT_SEC, min(settings.PID_MAX_DT_SEC, raw_dt))
         )
-        err = max(-1.0, min(1.0, float(lateral_error)))
-        curv = max(-1.0, min(1.0, float(curvature)))
+        raw_err = float(lateral_error)
+        err = 0.0 if not math.isfinite(raw_err) else max(-1.0, min(1.0, raw_err))
+        raw_curv = float(curvature)
+        curv = 0.0 if not math.isfinite(raw_curv) else max(-1.0, min(1.0, raw_curv))
 
         # Proportional term
         p_term = self._profile.pid_kp * err
