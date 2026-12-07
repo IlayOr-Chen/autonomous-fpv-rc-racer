@@ -69,44 +69,102 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Quick Start & Setup (`.venv` Virtual Environment)
 
 ### 1. Prerequisites
-- Python **3.10+** (verified on Python 3.15)
-- Git
+- **Python 3.10+** (verified on Python 3.15)
+- **Git**
 
-### 2. Installation
+### 2. Clone & Set Up a Virtual Environment (`.venv`)
+
+Always install dependencies inside an isolated `.venv` virtual environment so your system Python stays clean.
+
+**a. Clone the repository and enter the project folder:**
 ```bash
 git clone https://github.com/IlayOr-Chen/autonomous-fpv-rc-racer.git
 cd autonomous-fpv-rc-racer
+```
+
+**b. Create the virtual environment:**
+```bash
+python -m venv .venv
+```
+
+**c. Activate `.venv` (pick the command for your terminal):**
+
+| Platform / Terminal | Activation Command |
+| :--- | :--- |
+| **Windows — Git Bash** | `source .venv/Scripts/activate` |
+| **Windows — PowerShell** | `.\.venv\Scripts\Activate.ps1` |
+| **Windows — Command Prompt (CMD)** | `.venv\Scripts\activate.bat` |
+| **macOS / Linux** | `source .venv/bin/activate` |
+
+> **PowerShell tip:** If Windows PowerShell blocks script activation, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once and retry `.\.venv\Scripts\Activate.ps1`.
+
+*(You should now see `(.venv)` at the start of your terminal prompt.)*
+
+**d. Upgrade `pip` and install project dependencies:**
+```bash
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 3. Launch the Mission Control Dashboard
+**e. Exit the virtual environment when finished:**
+```bash
+deactivate
+```
+
+---
+
+## How to Run (By Use Case)
+
+Make sure your `.venv` is activated before running any command below.
+
+### 1. Launch Mission Control GUI (Simulator, Video Replay & Live RC)
 ```bash
 python main.py
 ```
+Starts directly in the **Interactive Multi-Theme FPV Simulator** (`White Mat / Black Lines`, `Dark Asphalt / White Lines`, `High-Contrast Gray`) with live Tesla-style AR overlay, rotating steering wheel, speedometer, 2D mini-map, 60-second timer, live tuning sliders, and one-click Race Recording.
 
-### 4. Keyboard Controls (Simulation & Live RC Car)
+### 2. Live RC Car Mode (Physical Mini WiFi FPV Car)
+Before driving the physical car, follow this 3-step pre-flight checklist:
+1. **Power on** the mini WiFi FPV RC car and place it centered inside the track lane.
+2. **Connect your laptop** to the RC car's WiFi access point (`172.16.11.1`).
+3. Run `python main.py`, choose **`Live RC Car (RTSP/UDP)`** in the top **SOURCE** dropdown (starts safely in **`MANUAL`** mode), and press **`M`** (or click **MODE**) when ready for hands-free **`AUTONOMOUS`** driving.
+
+### 3. Keyboard Controls (Simulation & Live RC Car)
 | Key | Action |
 | :--- | :--- |
 | `W` / `Up` | Accelerate forward (Manual Mode) |
-| `S` / `Down` | Slow down / stop (Manual Mode) |
+| `S` / `Down` | Reverse / slow down (Manual Mode) |
 | `A` / `Left` | Steer Left (Manual Mode) |
 | `D` / `Right` | Steer Right (Manual Mode) |
 | `M` | Toggle **AUTONOMOUS** / **MANUAL** mode |
-| `SPACE` / `ESC` | **EMERGENCY STOP** (immediate 10x stop+center safety packets) |
+| `SPACE` / `ESC` | **EMERGENCY STOP** (immediate 10x stop+center UDP safety packets) |
 
-### 5. Run Automated Verification & Tests
+### 4. Offline Real Video Evaluation (`data/`)
+Place recorded FPV videos (`.mp4`, `.avi`, `.mov`, or `.mkv`) inside `data/` (see [data/README.md](data/README.md)), then either replay them inside `python main.py` (**SOURCE → `Video File (data/)`**) or run headless batch evaluation:
 ```bash
-# Run full unit & integration test suite
-pytest
-
-# Evaluate vision pipeline headlessly on all real FPV videos in data/
+# Evaluate all videos in data/ and save diagnostic overlays to tmp_debug/eval/
 python scripts/evaluate_video.py
 
-# Verify autonomous lap completion across all simulator track color themes
+# Evaluate a single specific video file
+python scripts/evaluate_video.py --path data/4.mp4
+
+# Customize how many diagnostic overlay frames are exported per video (default: 6)
+python scripts/evaluate_video.py --samples 4
+```
+
+### 5. Autonomous Simulation Benchmark (All 3 Track Color Themes)
+Runs a full 60-second headless autonomous race on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray`, verifying `>= 1` full lap `< 60s` with `0` off-track violations and saving snapshots to `tmp_debug/sim/`:
+```bash
 python scripts/verify_sim_laps.py
+```
+
+### 6. Automated Test Suite (`pytest`)
+Runs all 90 unit, vision, hardware protocol, simulation, recorder, offscreen GUI, and integration tests:
+```bash
+pytest -v
 ```
 
 ---

@@ -34,17 +34,25 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 
 ---
 
-## 3. Real-Video Headless Verification Protocol
+## 3. Running Automated Tests & Headless Verification (`.venv`)
 
-Whenever local FPV recordings exist in `data/` (e.g., `4.mp4` through `8.mp4`), we run:
+Activate the project's virtual environment first (see root [README.md](../README.md) for Windows Git Bash, PowerShell, CMD, and macOS/Linux activation commands):
 
 ```bash
+# 1. Run the complete unit, GUI & integration test suite (90 tests)
+pytest -v
+
+# 2. Verify 60-second autonomous lap completion across all 3 simulator track color themes
+python scripts/verify_sim_laps.py
+
+# 3. Evaluate the color-agnostic vision pipeline across all local FPV videos in data/
 python scripts/evaluate_video.py
+# Optional flags: --path data/4.mp4  --samples 4
 ```
 
-**Pass Criteria**:
+**Real-Video Verification Pass Criteria**:
 - Processes every video in `data/` without runtime exceptions.
-- Exports annotated diagnostic frames into `tmp_debug/` (gitignored) for visual inspection of straightaways and tight hairpins.
+- Exports annotated diagnostic frames into `tmp_debug/eval/` (gitignored) for visual inspection of straightaways and tight hairpins.
 - Reports per-video detection rate (%), steering smoothness (mean frame-to-frame delta %), average latency (ms), and FPS (`>= 25 FPS` target).
 - Yellow center line tracks the active lane smoothly without jumping to classroom shoes, floor reflections, or neighboring track loops.
 
