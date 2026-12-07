@@ -60,12 +60,26 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ## 4. Real FPV Video Benchmark Results (`data/`)
 
-*(Measured headlessly via `python scripts/evaluate_video.py` on all 5 real RC car FPV videos — Milestone 3)*
+*(Final verification via `python scripts/evaluate_video.py` using the calibrated `config/default_profile.json` and full `AutopilotController` — Milestone 8)*
 
 | Video File | Frames | Resolution | Direct Lock (%) | Effective Track (%) | Mean Latency (ms) | Avg FPS | Steering Stability (d%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `data/4.mp4` | 818 | `848x478` | **99.1%** | **100.0%** | **23.5 ms** | **42.6** | **3.57%** |
-| `data/5.mp4` | 1501 | `848x478` | **99.4%** | **100.0%** | **21.6 ms** | **46.2** | **5.20%** |
-| `data/6.mp4` | 595 | `848x478` | **100.0%** | **100.0%** | **20.8 ms** | **48.0** | **6.58%** |
-| `data/7.mp4` | 899 | `848x478` | **99.4%** | **100.0%** | **21.8 ms** | **45.9** | **4.19%** |
-| `data/8.mp4` | 1455 | `848x478` | **100.0%** | **100.0%** | **23.9 ms** | **41.8** | **3.41%** |
+| `data/4.mp4` | 818 | `848x478` | **99.1%** | **100.0%** | **21.6 ms** | **46.3** | **4.03%** |
+| `data/5.mp4` | 1501 | `848x478` | **99.4%** | **100.0%** | **21.2 ms** | **47.2** | **5.91%** |
+| `data/6.mp4` | 595 | `848x478` | **100.0%** | **100.0%** | **20.8 ms** | **48.1** | **7.25%** |
+| `data/7.mp4` | 899 | `848x478` | **99.4%** | **100.0%** | **21.4 ms** | **46.7** | **4.94%** |
+| `data/8.mp4` | 1455 | `848x478` | **100.0%** | **100.0%** | **20.6 ms** | **48.5** | **4.81%** |
+
+---
+
+## 5. Final Calibrated Production Profile (`config/default_profile.json`)
+
+| Parameter | Calibrated Value | Engineering Rationale |
+| :--- | :---: | :--- |
+| `roi_top_ratio` | `0.55` | Excludes top 55% classroom clutter (desks, projector, spectators' shoes) while preserving full hairpin lookahead. |
+| `adaptive_block_size` | `31` | Wide enough to span thick center dashes without hollowing out markings. |
+| `adaptive_c_offset` | `12.0` | Rejects mild floor shadows/glare while preserving crisp high-contrast lines on all mat polarities. |
+| `polarity_mode` | `AUTO` | Automatically switches between `DARK_LINES_ON_LIGHT_ROAD` and `LIGHT_LINES_ON_DARK_ROAD` with hysteresis. |
+| `pid_kp` / `pid_ki` / `pid_kd` | `58.0` / `0.2` / `3.5` | Crisp lookahead lane centering (`0.089 m` mean CTE) without oscillation or derivative jitter. |
+| `curvature_ff_gain` | `8.0` | Subtle curve pre-steering assist that avoids early inside-apex corner-cutting. |
+| `max_straight_speed_pct` / `min_curve_speed_pct` | `68.0%` / `28.0%` | Delivers 3 clean laps/minute in simulation with **0 off-track violations** across all 3 track themes. |

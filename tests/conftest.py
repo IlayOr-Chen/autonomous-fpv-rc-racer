@@ -7,7 +7,7 @@ Description:
     and configurable straight/curved lane geometry for unit tests.
 """
 
-from typing import Callable, Tuple
+from typing import Callable
 
 import cv2
 import numpy as np
