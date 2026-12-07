@@ -9,6 +9,7 @@ Description:
 
 __all__ = [
     "config",
+    "control",
     "hardware",
     "vision",
 ]
