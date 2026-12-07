@@ -8,10 +8,12 @@ Description:
     stop or disconnect.
 """
 
+import atexit
 import socket
 import threading
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
+import weakref
 
 from src.config import settings
 from src.hardware.car_interface import CarInterface
@@ -77,6 +79,7 @@ class RCCarDriver(CarInterface):
         self._current_packet: bytes = UDPProtocol.build_stop_packet()
         self._packets_sent: int = 0
         self._last_error: Optional[str] = None
+        self._atexit_callback: Optional[Callable[[], None]] = None
 
     @property
     def is_connected(self) -> bool:
@@ -165,6 +168,28 @@ class RCCarDriver(CarInterface):
             )
             self._heartbeat_thread.start()
 
+            driver_ref = weakref.ref(self)
+
+            def _atexit_safety_stop() -> None:
+                """Send failsafe 10x stop burst if interpreter exits while connected.
+
+                Description:
+                    Weakref-bound process-exit guard preventing runaway motors
+                    without retaining a strong reference to driver instances.
+
+                Args:
+                    None.
+
+                Returns:
+                    None.
+                """
+                inst = driver_ref()
+                if inst is not None and inst.is_connected:
+                    inst.disconnect()
+
+            self._atexit_callback = _atexit_safety_stop
+            atexit.register(_atexit_safety_stop)
+
     def send_control(
         self,
         wheel_pct: float,
@@ -191,6 +216,7 @@ class RCCarDriver(CarInterface):
             wheel_pct,
             settings.WHEEL_PERCENT_MIN,
             settings.WHEEL_PERCENT_MAX,
+            nan_default=settings.WHEEL_PERCENT_CENTER,
         )
         lower_speed = (
             settings.SPEED_PERCENT_MIN_REVERSE
@@ -201,6 +227,7 @@ class RCCarDriver(CarInterface):
             speed_pct,
             lower_speed,
             settings.SPEED_PERCENT_MAX,
+            nan_default=settings.SPEED_PERCENT_MIN,
         )
         packet = UDPProtocol.build_packet(
             clamped_wheel,
@@ -276,6 +303,8 @@ class RCCarDriver(CarInterface):
             self.emergency_stop()
 
         with self._lock:
+            atexit_cb = self._atexit_callback
+            self._atexit_callback = None
             if self._socket is not None and self._external_socket is None:
                 try:
                     self._socket.close()
@@ -283,6 +312,9 @@ class RCCarDriver(CarInterface):
                     pass
             self._socket = None
             self._connected = False
+
+        if atexit_cb is not None:
+            atexit.unregister(atexit_cb)
 
     def get_last_command(self) -> Tuple[float, float]:
         """Return the latest commanded (wheel_pct, speed_pct) pair.

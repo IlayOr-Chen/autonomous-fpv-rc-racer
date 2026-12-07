@@ -24,12 +24,12 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 | Layer | Test Module(s) | Scope & Key Assertions | Status |
 | :--- | :--- | :--- | :--- |
 | **Config & Hygiene** | `tests/test_config.py` | Named constants sanity, UDP base packet & bounds, `TunableProfile` validation (odd block size, speed bounds, unknown keys), `ProfileManager` JSON save/load round-trip. | **Implemented & Passing** |
-| **Hardware Comms** | `tests/test_udp_protocol.py`, `tests/test_frame_grabber.py` | 16-byte packet layout, steering/throttle byte clamping, exact XOR checksum (`byte[9]^byte[10]^byte[11]`), 20 Hz heartbeat cadence, 10x stop+center safety burst, thread-safe latest-frame dropping without lag buildup, `VideoFilePlayer` controls. | **Implemented & Passing** |
+| **Hardware Comms** | `tests/test_udp_protocol.py`, `tests/test_frame_grabber.py` | 16-byte packet layout, steering/throttle byte clamping, `NaN`/`Inf` fail-safe neutral mapping, exact XOR checksum (`byte[9]^byte[10]^byte[11]`), 20 Hz heartbeat cadence, 10x stop+center safety burst, non-blocking async RTSP open, automatic reconnect on stream drop, zero-lag latest-frame dropping, `VideoFilePlayer` controls. | **Implemented & Passing** |
 | **Vision Pipeline** | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py` | Horizon ROI cropping, auto polarity detection on light vs. dark road mats, classroom clutter & adjacent-lane rejection, bottom-up strip tracking, segment-by-segment `dx/dy` slope & curvature accuracy, hairpin single-border turn memory, Tesla AR overlay yellow centerline rendering. | **Implemented & Passing** |
-| **Control Loop** | `tests/test_control_loop.py` | PID proportional/integral/derivative math, anti-windup integral clamp, curvature feedforward, strict `[0, 100]%` wheel & speed clamping, adaptive straight acceleration vs. corner deceleration, manual/auto arbitration & emergency stop override. | **Implemented & Passing** |
+| **Control Loop** | `tests/test_control_loop.py` | PID proportional/integral/derivative math, anti-windup integral clamp, curvature feedforward, `NaN` fail-safe centering & conservative deceleration, strict `[0, 100]%` wheel & speed clamping, adaptive straight acceleration vs. corner deceleration, manual/auto arbitration & emergency stop override. | **Implemented & Passing** |
 | **FPV Simulation** | `tests/test_simulation.py` | Bicycle/Ackermann kinematics integration, off-track detection, lap counter & 60s timer, autonomous lap completion (`>= 1` lap `< 60 s`, `0` off-track) across `White Mat`, `Dark Asphalt`, and `High-Contrast Gray`. | **Implemented & Passing** |
-| **Race Recorder** | `tests/test_recorder.py` | Synchronized creation of `original_<ts>.mp4`, `overlay_<ts>.mp4`, and `telemetry_<ts>.csv`; verifies readable video frames, exact `time,frame,wheel,speed` header, matching frame count, resize resilience, and PNG screenshots. | **Implemented & Passing** |
-| **Mission Control GUI** | `tests/test_gui.py` | Offscreen PyQt6 verification across Simulation (3 themes), Video File playback (Play/Pause/Step/Replay), global `WASD` + `M` + `SPACE` Emergency Stop hotkeys, synchronized Race Recording, and PNG screenshots. | **Implemented & Passing** |
+| **Race Recorder** | `tests/test_recorder.py` | Synchronized creation of `original_<ts>.mp4`, `overlay_<ts>.mp4`, and `telemetry_<ts>.csv`; verifies readable video frames, exact `time,frame,wheel,speed` header, matching frame count, resize resilience, rapid same-second collision avoidance, and PNG screenshots. | **Implemented & Passing** |
+| **Mission Control GUI** | `tests/test_gui.py` | Offscreen PyQt6 verification across Simulation (3 themes), Video File playback (Play/Pause/Step/Replay), non-blocking offline Live RC Car switch, autonomous RTSP stale-frame watchdog stop, paused-simulation duplicate-frame suppression, `TuningPanel` block-size preservation, global `WASD` + `M` + `SPACE` hotkeys, synchronized Race Recording, and PNG screenshots. | **Implemented & Passing** |
 | **System Integration** | `tests/test_integration.py` | Full end-to-end closed-loop tick from simulated FPV frame through `ColorAgnosticVisionPipeline`, `AutopilotController`, `SimCarInterface`, `TeslaOverlayRenderer`, and `RaceRecorder`; live stack `LatestFrameGrabber` → Vision → Autopilot → `RCCarDriver` 16-byte XOR UDP + 10x Emergency Stop; JSON profile persistence propagation. | **Implemented & Passing** |
 
 ---
@@ -39,7 +39,7 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 Activate the project's virtual environment first (see root [README.md](../README.md) for Windows Git Bash, PowerShell, CMD, and macOS/Linux activation commands):
 
 ```bash
-# 1. Run the complete unit, GUI & integration test suite (90 tests)
+# 1. Run the complete unit, GUI & integration test suite (97 tests across 10 test modules)
 pytest -v
 
 # 2. Verify 60-second autonomous lap completion across all 3 simulator track color themes
@@ -84,7 +84,7 @@ Before any live demonstration or final submission, verify every item manually:
 | **REQ 5** (Autonomous Sim Lap <60s, 0 Off-Track) | Closed-Loop Automated Proof | `tests/test_simulation.py`, `scripts/verify_sim_laps.py` | **PASS** |
 | **REQ 6** (Real FPV Videos + Yellow Centerline) | Unit + Real-Video Headless | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py`, `scripts/evaluate_video.py` | **PASS** |
 | **REQ 7** (Tuning & Benchmark) | Multi-Stage Calibration + CLI | `docs/BENCHMARK.md`, `tests/test_config.py`, `scripts/` | **PASS** |
-| **REQ 8** (Separate Test Doc + Pytest) | Dedicated Document + 90 Tests | `docs/TESTING.md`, `pytest` (`90 passed`) | **PASS** |
+| **REQ 8** (Separate Test Doc + Pytest) | Dedicated Document + 97 Tests | `docs/TESTING.md`, `pytest` (`97 passed`) | **PASS** |
 | **REQ 9** (Synchronized Recorder + CSV) | Unit + Integration + GUI | `tests/test_recorder.py`, `tests/test_integration.py`, `tests/test_gui.py` | **PASS** |
 | **REQ 10** (Demo GUI, Manual/Auto, E-Stop) | Hardware + Control + GUI | `tests/test_udp_protocol.py`, `tests/test_control_loop.py`, `tests/test_gui.py` | **PASS** |
 | **REQ 11** (Results & Conclusion) | Final Synthesis Report | `docs/RESULTS.md`, `README.md` | **PASS** |
@@ -102,4 +102,5 @@ Before any live demonstration or final submission, verify every item manually:
 | Milestone 5 (`feature/simulator`) | `pytest` + `scripts/verify_sim_laps.py` | **83 passed** | 0 | Added 6 simulator & multi-theme autonomous lap tests proving >= 1 lap < 60s with 0 off-track violations across all 3 track color themes |
 | Milestone 6 (`feature/recording-and-csv`) | `pytest` | **86 passed** | 0 | Added 3 synchronized recorder tests verifying raw MP4, overlay MP4, exact `time,frame,wheel,speed` CSV schema, exception finalization, and PNG screenshots |
 | Milestone 7 (`feature/gui-dashboard`) | `pytest` | **87 passed** | 0 | Added offscreen PyQt6 Mission Control GUI test verifying Simulation themes, Video File controls, WASD/Mode/Emergency-Stop hotkeys, Recording & Screenshots |
-| Milestone 8 (`test/full-suite`) | `pytest` + `scripts/evaluate_video.py` + `scripts/verify_sim_laps.py` | **90 passed** | 0 | Added 3 full-stack end-to-end integration tests (Sim+Recorder, Live Grabber+UDP+E-Stop, Profile Persistence); re-verified all 5 real videos & all 3 sim themes with final calibrated profile; 0 docstring errors & 0 unused imports across 52 Python files |
+| Milestone 8 (`test/full-suite`) | `pytest` + `scripts/evaluate_video.py` + `scripts/verify_sim_laps.py` | **90 passed** | 0 | Added 3 full-stack end-to-end integration tests (Sim+Recorder, Live Grabber+UDP+E-Stop, Profile Persistence); re-verified all 5 real videos & all 3 sim themes with final calibrated profile |
+| Final Audit (`audit/tough-grader-fixes`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` | **97 passed** | 0 | Added 7 hardening/regression tests (`NaN` safety, non-blocking RTSP open & auto-reconnect, live watchdog stop, paused recording dedup, collision-free filenames, `TuningPanel` block-size preservation); verified **0 syntax errors, 0 unused imports, 0 docstring issues, 0 missing type hints, and 0 magic numbers** across all 52 Python files (10 test modules) |

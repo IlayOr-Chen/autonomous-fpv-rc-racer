@@ -120,8 +120,8 @@ class TeslaOverlayRenderer:
         Returns:
             None.
         """
-        dash_len = 14
-        gap_len = 10
+        dash_len = settings.HORIZON_DASH_LENGTH_PX
+        gap_len = settings.HORIZON_GAP_LENGTH_PX
         x = 0
         while x < width:
             x_end = min(width - 1, x + dash_len)
@@ -137,9 +137,12 @@ class TeslaOverlayRenderer:
         cv2.putText(
             canvas,
             "ROI HORIZON",
-            (10, max(16, roi_y - 6)),
+            (
+                settings.HORIZON_LABEL_X_PX,
+                max(settings.HORIZON_LABEL_MIN_Y_PX, roi_y - settings.HORIZON_LABEL_Y_OFFSET_PX),
+            ),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
+            settings.HORIZON_FONT_SCALE,
             settings.COLOR_HORIZON_LINE_BGR,
             1,
             cv2.LINE_AA,
@@ -228,8 +231,22 @@ class TeslaOverlayRenderer:
                 )
 
         for pt in dashed_points:
-            cv2.circle(canvas, pt, 5, settings.OVERLAY_OUTLINE_BGR, -1, cv2.LINE_AA)
-            cv2.circle(canvas, pt, 3, settings.COLOR_DASHED_MARKING_BGR, -1, cv2.LINE_AA)
+            cv2.circle(
+                canvas,
+                pt,
+                settings.DASH_MARKER_OUTER_RADIUS_PX,
+                settings.OVERLAY_OUTLINE_BGR,
+                -1,
+                cv2.LINE_AA,
+            )
+            cv2.circle(
+                canvas,
+                pt,
+                settings.DASH_MARKER_INNER_RADIUS_PX,
+                settings.COLOR_DASHED_MARKING_BGR,
+                -1,
+                cv2.LINE_AA,
+            )
 
     @staticmethod
     def _draw_slope_vectors(canvas: np.ndarray, vision: VisionResult) -> None:
@@ -247,7 +264,7 @@ class TeslaOverlayRenderer:
             None.
         """
         segments = vision.slope.segments
-        step = max(1, len(segments) // 4)
+        step = max(1, len(segments) // settings.SLOPE_ARROW_DIVISOR)
         for seg in segments[::step]:
             cv2.arrowedLine(
                 canvas,
@@ -256,7 +273,7 @@ class TeslaOverlayRenderer:
                 settings.COLOR_SLOPE_VECTOR_BGR,
                 2,
                 cv2.LINE_AA,
-                tipLength=0.35,
+                tipLength=settings.SLOPE_ARROW_TIP_LENGTH,
             )
 
     @staticmethod
@@ -283,7 +300,7 @@ class TeslaOverlayRenderer:
             [pts],
             isClosed=False,
             color=settings.OVERLAY_OUTLINE_BGR,
-            thickness=settings.CENTER_LINE_THICKNESS + 4,
+            thickness=settings.CENTER_LINE_THICKNESS + settings.CENTER_OUTLINE_EXTRA_PX,
             lineType=cv2.LINE_AA,
         )
         cv2.polylines(
@@ -312,14 +329,41 @@ class TeslaOverlayRenderer:
         Returns:
             None.
         """
-        pulse = int(round(3.0 * math.sin(self._tick * 0.25)))
-        outer_r = 12 + pulse
+        pulse = int(
+            round(
+                settings.RETICLE_PULSE_AMPLITUDE_PX
+                * math.sin(self._tick * settings.RETICLE_PULSE_SPEED_RAD)
+            )
+        )
+        outer_r = settings.RETICLE_BASE_RADIUS_PX + pulse
         cx, cy = target_point
+        cross = settings.RETICLE_CROSSHAIR_LEN_PX
         cv2.circle(canvas, (cx, cy), outer_r + 1, settings.OVERLAY_OUTLINE_BGR, 2, cv2.LINE_AA)
         cv2.circle(canvas, (cx, cy), outer_r, settings.COLOR_TARGET_RETICLE_BGR, 2, cv2.LINE_AA)
-        cv2.circle(canvas, (cx, cy), 4, settings.COLOR_YELLOW_CENTER_BGR, -1, cv2.LINE_AA)
-        cv2.line(canvas, (cx - outer_r - 5, cy), (cx - 5, cy), settings.COLOR_TARGET_RETICLE_BGR, 1, cv2.LINE_AA)
-        cv2.line(canvas, (cx + 5, cy), (cx + outer_r + 5, cy), settings.COLOR_TARGET_RETICLE_BGR, 1, cv2.LINE_AA)
+        cv2.circle(
+            canvas,
+            (cx, cy),
+            settings.RETICLE_INNER_RADIUS_PX,
+            settings.COLOR_YELLOW_CENTER_BGR,
+            -1,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            canvas,
+            (cx - outer_r - cross, cy),
+            (cx - cross, cy),
+            settings.COLOR_TARGET_RETICLE_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            canvas,
+            (cx + cross, cy),
+            (cx + outer_r + cross, cy),
+            settings.COLOR_TARGET_RETICLE_BGR,
+            1,
+            cv2.LINE_AA,
+        )
 
     @staticmethod
     def _draw_debug_pip(
@@ -343,9 +387,12 @@ class TeslaOverlayRenderer:
         Returns:
             None.
         """
-        pip_w = max(120, int(round(width * settings.HUD_PIP_WIDTH_RATIO)))
+        pip_w = max(
+            settings.HUD_PIP_MIN_WIDTH_PX,
+            int(round(width * settings.HUD_PIP_WIDTH_RATIO)),
+        )
         aspect = float(debug_mask.shape[0]) / float(max(1, debug_mask.shape[1]))
-        pip_h = max(48, int(round(pip_w * aspect)))
+        pip_h = max(settings.HUD_PIP_MIN_HEIGHT_PX, int(round(pip_w * aspect)))
         margin = settings.HUD_PIP_MARGIN_PX
         if pip_h + margin * 2 >= height or pip_w + margin * 2 >= width:
             return
@@ -357,9 +404,12 @@ class TeslaOverlayRenderer:
         cv2.putText(
             canvas,
             "CV DEBUG MASK",
-            (x0 + 6, y0 + 15),
+            (
+                x0 + settings.HUD_PIP_LABEL_OFFSET_X_PX,
+                y0 + settings.HUD_PIP_LABEL_OFFSET_Y_PX,
+            ),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
+            settings.HUD_PIP_FONT_SCALE,
             settings.COLOR_HUD_TEXT_BGR,
             1,
             cv2.LINE_AA,
@@ -403,15 +453,18 @@ class TeslaOverlayRenderer:
             else ("MEMORY" if vision.tracking.using_turn_memory else "SEARCH")
         )
 
+        conf_pct = vision.tracking.confidence * settings.PERCENT_SCALE
         lines = [
             f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
             f"FPS: {fps:4.1f}   Latency: {vision.processing_ms:4.1f} ms",
             f"Polarity: {pol_prefix} ({pol_short})",
-            f"Mode: {mode}   Lane: {lock_status} ({vision.tracking.confidence * 100.0:3.0f}%)",
+            f"Mode: {mode}   Lane: {lock_status} ({conf_pct:3.0f}%)",
         ]
 
-        panel_x, panel_y = 12, 12
-        panel_w, panel_h = 335, 96
+        panel_x = settings.HUD_PANEL_X_PX
+        panel_y = settings.HUD_PANEL_Y_PX
+        panel_w = settings.HUD_PANEL_WIDTH_PX
+        panel_h = settings.HUD_PANEL_HEIGHT_PX
         if panel_x + panel_w < canvas.shape[1] and panel_y + panel_h < canvas.shape[0]:
             overlay = canvas.copy()
             cv2.rectangle(
@@ -421,7 +474,14 @@ class TeslaOverlayRenderer:
                 settings.COLOR_HUD_BG_BGR,
                 -1,
             )
-            cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0.0, dst=canvas)
+            cv2.addWeighted(
+                overlay,
+                settings.HUD_PANEL_ALPHA,
+                canvas,
+                1.0 - settings.HUD_PANEL_ALPHA,
+                0.0,
+                dst=canvas,
+            )
             cv2.rectangle(
                 canvas,
                 (panel_x, panel_y),
@@ -432,7 +492,11 @@ class TeslaOverlayRenderer:
             )
 
         for idx, text in enumerate(lines):
-            y_pos = panel_y + 22 + idx * 21
+            y_pos = (
+                panel_y
+                + settings.HUD_TEXT_START_Y_PX
+                + idx * settings.HUD_TEXT_LINE_STEP_PX
+            )
             color = (
                 settings.COLOR_YELLOW_CENTER_BGR
                 if idx == 0
@@ -441,9 +505,13 @@ class TeslaOverlayRenderer:
             cv2.putText(
                 canvas,
                 text,
-                (panel_x + 10, y_pos),
+                (panel_x + settings.HUD_TEXT_OFFSET_X_PX, y_pos),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.48 if idx == 0 else 0.43,
+                (
+                    settings.HUD_PRIMARY_FONT_SCALE
+                    if idx == 0
+                    else settings.HUD_SECONDARY_FONT_SCALE
+                ),
                 color,
                 1,
                 cv2.LINE_AA,

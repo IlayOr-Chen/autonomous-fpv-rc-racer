@@ -10,6 +10,7 @@ Description:
 import csv
 import os
 from pathlib import Path
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,7 +21,7 @@ from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QApplication
 import pytest
 
-from src.config import settings
+from src.config import TunableProfile, settings
 from src.gui import MissionControlWindow
 
 
@@ -172,6 +173,101 @@ class TestMissionControlGUI:
             win.step_single_frame()
             win.replay_or_reset()
             win.tick()
+        finally:
+            win.close()
+            qapp.processEvents()
+
+    def test_paused_sim_no_duplicate_recording_and_tuning_preserves_block_size(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify paused simulation skips recording duplicates and TuningPanel preserves block size.
+
+        Description:
+            Confirms pausing simulation during an active recording freezes the
+            recorded frame count, and moving sliders in ``TuningPanel`` does
+            not overwrite a custom ``adaptive_block_size``.
+
+        Args:
+            qapp (QApplication): Offscreen Qt application fixture.
+            tmp_path (Path): Pytest temporary directory.
+
+        Returns:
+            None.
+        """
+        win = MissionControlWindow(
+            data_dir=tmp_path / "empty_data",
+            recordings_dir=tmp_path / "rec",
+            auto_start_timer=False,
+        )
+        try:
+            win.toggle_recording()
+            win.tick()
+            win.tick()
+            assert win.recorder.frames_recorded == 2
+
+            # Pausing simulation must NOT record frozen duplicate frames
+            win.toggle_play_pause()
+            win.tick()
+            win.tick()
+            assert win.recorder.frames_recorded == 2
+            win.toggle_recording()
+
+            # Custom adaptive_block_size must survive slider updates
+            custom = TunableProfile(adaptive_block_size=41)
+            win._tuning_panel.apply_profile(custom)
+            win._tuning_panel._kp_slider.setValue(62)
+            built = win._tuning_panel.build_profile()
+            assert built.adaptive_block_size == 41
+            assert built.pid_kp == pytest.approx(62.0)
+        finally:
+            win.close()
+            qapp.processEvents()
+
+    def test_live_rc_switch_is_non_blocking_and_watchdog_holds_stop(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify switching to offline Live RC Car never freezes UI and enforces watchdog stop.
+
+        Description:
+            Switches to ``SOURCE_LIVE_RC_CAR`` with an unreachable RTSP URL,
+            confirms the UI switch completes non-blockingly (< 0.5 s) in
+            ``MANUAL`` mode, then simulates an AUTONOMOUS stream timeout and
+            asserts neutral ``(50%, 0%)`` safe stop is commanded.
+
+        Args:
+            qapp (QApplication): Offscreen Qt application fixture.
+            tmp_path (Path): Pytest temporary directory.
+
+        Returns:
+            None.
+        """
+        win = MissionControlWindow(
+            data_dir=tmp_path / "empty_data",
+            recordings_dir=tmp_path / "rec",
+            auto_start_timer=False,
+        )
+        try:
+            win._rtsp_input.setText("rtsp://127.0.0.1:1/unreachable")
+            t0 = time.monotonic()
+            win.switch_source(settings.SOURCE_LIVE_RC_CAR)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.5
+            assert win.active_source == settings.SOURCE_LIVE_RC_CAR
+            assert win.autopilot.mode == settings.MODE_MANUAL
+
+            # Simulate AUTONOMOUS mode with stalled RTSP stream past watchdog timeout
+            win.autopilot.set_mode(settings.MODE_AUTONOMOUS)
+            win._last_live_frame_mono = (
+                time.monotonic() - settings.LIVE_STREAM_WATCHDOG_TIMEOUT_SEC - 0.5
+            )
+            win.tick()
+            assert win._last_command.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+            assert win._last_command.speed_pct == pytest.approx(settings.SPEED_PERCENT_MIN)
+            assert win._live_watchdog_tripped is True
         finally:
             win.close()
             qapp.processEvents()

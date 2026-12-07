@@ -96,7 +96,7 @@ def run_theme_race(
     abs_ctes: List[float] = []
     polarities: List[str] = []
     t_start = time.perf_counter()
-    snapshot_step = max(1, total_steps // 6)
+    snapshot_step = max(1, total_steps // settings.SIM_VERIFY_SNAPSHOT_DIVISOR)
     out_dir = settings.TMP_DEBUG_DIR / "sim"
     if save_snapshot:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -116,7 +116,10 @@ def run_theme_race(
                 vision=vision,
                 wheel_pct=cmd.wheel_pct,
                 speed_pct=cmd.speed_pct,
-                fps=1000.0 / max(0.1, vision.processing_ms),
+                fps=settings.MS_PER_SECOND / max(
+                    settings.EPSILON_MIN_LATENCY_MS,
+                    vision.processing_ms,
+                ),
                 mode=cmd.mode,
                 show_horizon=True,
                 show_debug_mask=True,
@@ -124,11 +127,15 @@ def run_theme_race(
             # Paste mini-map into bottom-right corner of diagnostic snapshot
             mm = snap.minimap_frame
             mh, mw = mm.shape[:2]
-            overlay[overlay.shape[0] - mh - 10 : overlay.shape[0] - 10, overlay.shape[1] - mw - 10 : overlay.shape[1] - 10] = mm
+            pad = settings.SIM_VERIFY_MINIMAP_PAD_PX
+            overlay[
+                overlay.shape[0] - mh - pad : overlay.shape[0] - pad,
+                overlay.shape[1] - mw - pad : overlay.shape[1] - pad,
+            ] = mm
             safe_slug = theme_name.lower().replace(" ", "_").replace("/", "_")
             cv2.imwrite(str(out_dir / f"sim_{safe_slug}.jpg"), overlay)
 
-    elapsed_wall = max(1e-6, time.perf_counter() - t_start)
+    elapsed_wall = max(settings.EPSILON_SAFE_DIV, time.perf_counter() - t_start)
     sim.disconnect()
 
     dominant_pol = max(set(polarities), key=polarities.count) if polarities else "UNKNOWN"
@@ -166,7 +173,7 @@ def main() -> int:
         f"{'Track Theme':<28} {'Polarity':<26} {'Laps':>5} "
         f"{'BestLap':>8} {'MeanCTE':>8} {'OffTrk':>7} {'FPS':>7}"
     )
-    print("-" * 96)
+    print("-" * settings.SIM_VERIFY_TABLE_RULE_WIDTH)
 
     all_passed = True
     for theme_name in settings.SIM_AVAILABLE_THEMES:

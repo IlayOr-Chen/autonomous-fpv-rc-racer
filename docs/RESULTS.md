@@ -11,7 +11,7 @@
 
 We designed, implemented, calibrated, and verified an end-to-end real-time autonomous driving framework for a mini WiFi FPV RC car with **zero human in the loop**. The unified architecture drives identically across **three sources** — the physical WiFi RC car (RTSP + 16-byte UDP @ 20 Hz with XOR checksum & 10x stop safety), **recorded classroom FPV videos (`data/4.mp4`–`8.mp4`)**, and our **interactive multi-theme FPV racing simulator** — all controlled from a futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard**.
 
-Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **90/90 automated `pytest` tests passing**, **0 docstring violations**, and **0 unused imports** across all 52 Python source/test files.
+Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **97/97 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all 52 Python source/test files.
 
 ---
 
@@ -24,9 +24,9 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 | **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | 5 platforms compared (DonkeyCar, Gazebo, Webots, CARLA, Custom FPV) with decision matrix | **100% Complete** |
 | **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | 3 color themes, low-angle FPV + 2D mini-map, Ackermann physics, 60s timer, manual + auto | **100% Complete** |
 | **REQ 5** | Autonomous Control Loop & Multi-Theme Lap Verification | `scripts/verify_sim_laps.py`: **3 laps/60s, 0 off-track** on ALL 3 track color themes | **100% Complete** |
-| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | `scripts/evaluate_video.py`: **99.1%–100% direct lock, 100% tracking, 46–49 FPS** on `4.mp4`–`8.mp4` | **100% Complete** |
+| **REQ 6** | Real FPV Video Analysis (`data/`) + Color-Agnostic Vision + Live Overlay | `scripts/evaluate_video.py`: **99.1%–100% direct lock, 100% tracking, 47.7–52.8 FPS** on `4.mp4`–`8.mp4` | **100% Complete** |
 | **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | 3-stage calibration methodology + complete real-video & simulation benchmark tables | **100% Complete** |
-| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**90 passed, 0 failed**) | **100% Complete** |
+| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**97 passed, 0 failed**) | **100% Complete** |
 | **REQ 9** | Synchronized Race Recorder (`src/recorder/`) | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and exact `time,frame,wheel,speed` CSV | **100% Complete** |
 | **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | `main.py` + `src/gui/` + global `WASD`/`M`/`SPACE`/`ESC` hotkeys + 10x UDP stop | **100% Complete** |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Final quantitative metrics, lessons learned & roadmap | **100% Complete** |
@@ -36,20 +36,20 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 ## 3. Quantitative Performance Summary
 
 ### 3.1 Multi-Theme Autonomous Simulation (60-Second Races, Identical Code)
-- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **43.9 FPS**
-- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`16.63 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **45.4 FPS**
-- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.090 m** mean CTE | **0 off-track violations** | **48.5 FPS**
+- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **43.2 FPS**
+- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`16.63 s` best lap) | **0.089 m** mean CTE | **0 off-track violations** | **43.4 FPS**
+- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`16.53 s` best lap) | **0.090 m** mean CTE | **0 off-track violations** | **44.1 FPS**
 
 ### 3.2 Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames Total)
 - **Direct Lane Lock Rate**: **99.1% – 100.0%** across all 5 real videos
 - **Effective Tracking Rate (incl. Turn Memory)**: **100.0%** across all 5 real videos
-- **Mean Per-Frame Latency**: **20.6 ms – 21.6 ms** (well below the 33 ms real-time budget)
-- **Processing Throughput**: **46.3 – 48.5 FPS** on laptop CPU (`848x478` frames)
+- **Mean Per-Frame Latency**: **18.94 ms – 20.97 ms** (well below the 33 ms real-time budget)
+- **Processing Throughput**: **47.7 – 52.8 FPS** on laptop CPU (`848x478` frames)
 - **Real-World Robustness**: Visually audited on straightaways, tight 90° turns, hairpins, spectators' sandals centimeters from the mat edge, glossy classroom floor glare, adjacent track loops, and an adjacent inverted black mat.
 
 ### 3.3 Software Engineering & Quality Metrics
-- **Automated Test Suite**: **90 passed, 0 failed, 0 errors** across 9 test modules (`tests/`).
-- **Code Quality**: **52 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, and **zero magic numbers** (centralized in `src/config/settings.py`).
+- **Automated Test Suite**: **97 passed, 0 failed, 0 errors** across **10 test modules** (`tests/`).
+- **Code Quality**: **52 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
 
 ---
 

@@ -7,7 +7,8 @@ Description:
     forward, <0x80 reverse), and Byte 14 XOR checksum of bytes 9, 10, and 11.
 """
 
-from typing import Tuple
+import math
+from typing import Optional, Tuple
 
 from src.config import settings
 
@@ -22,21 +23,33 @@ class UDPProtocol:
     """
 
     @staticmethod
-    def clamp_float(value: float, lower: float, upper: float) -> float:
+    def clamp_float(
+        value: float,
+        lower: float,
+        upper: float,
+        nan_default: Optional[float] = None,
+    ) -> float:
         """Clamp a floating-point value to the inclusive range [lower, upper].
 
         Description:
-            Prevents out-of-range control inputs from overflowing byte encoding.
+            Prevents out-of-range or non-finite (NaN/Inf) control inputs from
+            overflowing byte encoding or commanding unsafe actuator extremes.
 
         Args:
             value (float): Input numeric value.
             lower (float): Minimum allowed value.
             upper (float): Maximum allowed value.
+            nan_default (Optional[float]): Safe fallback returned when ``value``
+                is NaN (defaults to ``lower``).
 
         Returns:
-            float: Clamped value within [lower, upper].
+            float: Clamped finite value within [lower, upper].
         """
-        return max(lower, min(upper, float(value)))
+        fval = float(value)
+        if math.isnan(fval):
+            fallback = lower if nan_default is None else float(nan_default)
+            return max(lower, min(upper, fallback))
+        return max(lower, min(upper, fval))
 
     @staticmethod
     def clamp_int(value: int, lower: int, upper: int) -> int:
@@ -94,6 +107,7 @@ class UDPProtocol:
             wheel_pct,
             settings.WHEEL_PERCENT_MIN,
             settings.WHEEL_PERCENT_MAX,
+            nan_default=settings.WHEEL_PERCENT_CENTER,
         )
         normalized = (clamped - settings.WHEEL_PERCENT_MIN) / (
             settings.WHEEL_PERCENT_MAX - settings.WHEEL_PERCENT_MIN
@@ -133,7 +147,12 @@ class UDPProtocol:
             if allow_reverse
             else settings.SPEED_PERCENT_MIN
         )
-        clamped = cls.clamp_float(speed_pct, lower_pct, settings.SPEED_PERCENT_MAX)
+        clamped = cls.clamp_float(
+            speed_pct,
+            lower_pct,
+            settings.SPEED_PERCENT_MAX,
+            nan_default=settings.SPEED_PERCENT_MIN,
+        )
 
         if clamped == settings.SPEED_PERCENT_MIN:
             return settings.THROTTLE_BYTE_STOP
