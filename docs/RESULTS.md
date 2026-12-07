@@ -25,7 +25,7 @@ This document summarizes the engineering outcomes, quantitative performance, and
 | **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Foundation Ready / Finalized Milestone 8 |
 | **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | Foundation Ready / Expanded Every Milestone |
 | **REQ 9** | Synchronized Race Recorder (Raw MP4 + Overlay MP4 + CSV) | **Completed (Milestone 6 — Verified MP4 + Exact CSV Schema)** |
-| **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | Scheduled (Milestone 7) |
+| **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | **Completed (Milestone 7 — PyQt6 Mission Control + `main.py`)** |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Foundation Ready / Finalized Milestone 8 |
 
 ---

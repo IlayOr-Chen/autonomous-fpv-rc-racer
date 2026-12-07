@@ -83,7 +83,6 @@ pip install -r requirements.txt
 ```
 
 ### 3. Launch the Mission Control Dashboard
-*(Available once Milestone 7 is merged)*
 ```bash
 python main.py
 ```
@@ -171,4 +170,5 @@ autonomous-fpv-rc-racer/
 - **Milestone 4 (`feature/controller-pid`)**: `PIDSteeringController` (0–100% with anti-windup + curvature feedforward), `AdaptiveSpeedController` (fast on straights, smooth corner braking), and unified `AutopilotController` (Autonomous / Manual WASD / Emergency Stop latch) implemented & verified (**77/77 tests passing**).
 - **Milestone 5 (`feature/simulator`)**: Interactive Multi-Theme FPV Racing Track Simulator (`White Mat`, `Dark Asphalt`, `High-Contrast Gray`), low-angle perspective projector + 2D mini-map, Ackermann kinematics, 60s timer & lap counter verified headlessly: **3 full laps in 60s (`16.53–16.63 s` best lap), `0.089–0.090 m` mean CTE, ZERO off-track violations, and 43.9–48.5 FPS across ALL 3 color themes** (**83/83 tests passing**).
 - **Milestone 6 (`feature/recording-and-csv`)**: Thread-safe `RaceRecorder` producing synchronized `original_<ts>.mp4`, `overlay_<ts>.mp4`, exact `telemetry_<ts>.csv` (`time,frame,wheel,speed`), and PNG screenshots implemented & verified (**86/86 tests passing**).
-- **Upcoming Milestones**: Tesla Autopilot GUI → Full Integration & Final Benchmarks.
+- **Milestone 7 (`feature/gui-dashboard`)**: Futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard** (`main.py` + `src/gui/`) with live AR HUD, animated rotating steering wheel, radial speedometer, 2D mini-map, 60s countdown + lap counter, instant source/theme switching, Play/Pause/Step/Replay, global `WASD` + `M` + `SPACE`/`ESC` Emergency Stop hotkeys, live tuning sliders with Save/Load, and synchronized Race Recording (**87/87 tests passing**).
+- **Upcoming Final Milestone**: Full Integration Test Suite, Final Benchmark/Results Polish & Release (`dev` → `main`).

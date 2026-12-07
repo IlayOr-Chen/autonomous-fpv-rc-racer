@@ -1,0 +1,177 @@
+"""Headless PyQt6 verification tests for the Tesla Mission Control Dashboard.
+
+Description:
+    Exercises ``MissionControlWindow`` offscreen across Simulation (all 3
+    themes), Video File playback (Play/Pause/Step/Replay), Manual WASD driving,
+    Autonomous toggle, Emergency Stop (`SPACE`), synchronized Race Recording
+    (Raw MP4 + Overlay MP4 + CSV), and Screenshot capture with zero crashes.
+"""
+
+import csv
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import cv2
+import numpy as np
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtWidgets import QApplication
+import pytest
+
+from src.config import settings
+from src.gui import MissionControlWindow
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    """Provide a singleton offscreen PyQt6 QApplication for GUI tests.
+
+    Description:
+        Reuses any existing QApplication instance to avoid Qt lifecycle conflicts.
+
+    Args:
+        None.
+
+    Returns:
+        QApplication: Active Qt application singleton.
+    """
+    existing = QApplication.instance()
+    if existing is not None:
+        return existing
+    return QApplication([])
+
+
+def _write_sample_video(directory: Path, filename: str = "clip.mp4") -> Path:
+    """Create a small synthetic MP4 video inside ``directory`` for GUI video tests.
+
+    Description:
+        Writes 6 frames of a white-mat track image so ``VideoFilePlayer`` can
+        be exercised end-to-end inside ``MissionControlWindow``.
+
+    Args:
+        directory (Path): Target directory acting as ``data/``.
+        filename (str): Output filename.
+
+    Returns:
+        Path: Path to the created MP4 video.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+    fourcc = cv2.VideoWriter_fourcc(*settings.RECORDER_VIDEO_FOURCC)
+    writer = cv2.VideoWriter(str(path), fourcc, 25.0, (320, 240))
+    assert writer.isOpened()
+    for _ in range(6):
+        frame = np.full((240, 320, 3), 215, dtype=np.uint8)
+        cv2.line(frame, (80, 239), (120, 120), (20, 20, 20), 6)
+        cv2.line(frame, (240, 239), (200, 120), (20, 20, 20), 6)
+        cv2.line(frame, (160, 239), (160, 140), (20, 20, 20), 6)
+        writer.write(frame)
+    writer.release()
+    return path
+
+
+class TestMissionControlGUI:
+    """End-to-end headless GUI verification across all dashboard workflows.
+
+    Description:
+        Validates non-blocking tick execution, theme switching, video controls,
+        global keyboard hotkeys, synchronized race recording, and clean exit.
+    """
+
+    def test_simulation_themes_manual_keys_estop_and_recording(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify full interactive GUI workflow in Simulation and Video File modes.
+
+        Description:
+            Instantiates ``MissionControlWindow``, steps across simulator
+            themes, tests manual WASD + Emergency Stop (`SPACE`) hotkeys,
+            records 5 synchronized frames (verifying Raw MP4, Overlay MP4, and
+            CSV header), captures a PNG screenshot, switches to Video File mode
+            for Pause/Step/Replay, and closes cleanly.
+
+        Args:
+            qapp (QApplication): Offscreen Qt application fixture.
+            tmp_path (Path): Pytest temporary directory for isolated media/recordings.
+
+        Returns:
+            None.
+        """
+        data_dir = tmp_path / "data"
+        rec_dir = tmp_path / "recordings"
+        _write_sample_video(data_dir, "test_run.mp4")
+
+        win = MissionControlWindow(
+            data_dir=data_dir,
+            recordings_dir=rec_dir,
+            auto_start_timer=False,
+        )
+        try:
+            assert win.active_source == settings.SOURCE_SIMULATION
+            assert win.autopilot.mode == settings.MODE_AUTONOMOUS
+
+            # Tick simulation across all 3 track themes
+            for theme_name in settings.SIM_AVAILABLE_THEMES:
+                win.switch_sim_theme(theme_name)
+                win.tick()
+                win.tick()
+
+            # Start synchronized recording, tick 5 frames, then stop
+            win.toggle_recording()
+            assert win.recorder.is_recording is True
+            for _ in range(5):
+                win.tick()
+            win.toggle_recording()
+            assert win.recorder.is_recording is False
+            paths = win.recorder.session_paths
+            assert paths is not None
+            assert paths.raw_video_path.exists()
+            assert paths.overlay_video_path.exists()
+            assert paths.telemetry_csv_path.exists()
+
+            with paths.telemetry_csv_path.open("r", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            assert tuple(rows[0]) == ("time", "frame", "wheel", "speed")
+            assert len(rows) == 6  # header + 5 recorded frames
+
+            # Screenshot capture
+            shot = win.capture_screenshot()
+            assert shot is not None and shot.exists()
+
+            # Toggle to MANUAL mode via 'M' key and drive forward-right via W + D
+            m_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_M, Qt.KeyboardModifier.NoModifier)
+            assert win.eventFilter(win, m_ev) is True
+            assert win.autopilot.mode == settings.MODE_MANUAL
+
+            w_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier)
+            d_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier)
+            win.eventFilter(win, w_ev)
+            win.eventFilter(win, d_ev)
+            win.tick()
+            assert win._last_command.wheel_pct > 50.0
+            assert win._last_command.speed_pct > 0.0
+
+            # SPACE triggers immediate Emergency Stop
+            space_ev = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Space,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            assert win.eventFilter(win, space_ev) is True
+            assert win.autopilot.is_emergency_stopped is True
+            assert win.autopilot.mode == settings.MODE_STOPPED
+
+            # Switch to Video File mode and exercise Pause / Step / Replay
+            win.switch_source(settings.SOURCE_VIDEO_FILE)
+            assert win.active_source == settings.SOURCE_VIDEO_FILE
+            win.toggle_play_pause()
+            win.step_single_frame()
+            win.replay_or_reset()
+            win.tick()
+        finally:
+            win.close()
+            qapp.processEvents()

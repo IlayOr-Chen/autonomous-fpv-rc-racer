@@ -1,0 +1,193 @@
+"""Race timer, lap counter, and color-coded status badge telemetry panel.
+
+Description:
+    Displays the 60-second race countdown timer, completed laps, best lap,
+    cross-track error, FPS/latency, active polarity, and live status badges
+    (`AUTONOMOUS`, `MANUAL`, `STOPPED`, `RECORDING`).
+"""
+
+from typing import Optional
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
+
+from src.config import settings
+from src.gui import theme
+
+
+class TelemetryPanel(QFrame):
+    """Mission Control race clock, lap counter, and mode/recording badge card.
+
+    Description:
+        Provides clear at-a-glance status feedback during live demos, video
+        replays, and 60-second autonomous racing runs.
+    """
+
+    def __init__(self) -> None:
+        """Construct the status badge strip and telemetry metric grid.
+
+        Description:
+            Builds styled pills for driving mode and recording state plus a
+            2x3 metric grid for timer, laps, FPS, latency, polarity, and CTE.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self.setObjectName("Card")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        title = QLabel("RACE STATUS & TELEMETRY")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+
+        # Status badges row
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(8)
+        self._mode_badge = QLabel(settings.MODE_AUTONOMOUS)
+        self._mode_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._rec_badge = QLabel("STANDBY")
+        self._rec_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge_row.addWidget(self._mode_badge, stretch=1)
+        badge_row.addWidget(self._rec_badge, stretch=1)
+        layout.addLayout(badge_row)
+
+        # Metric grid
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+
+        self._timer_val = self._add_metric(grid, 0, 0, "RACE TIMER", "60.0 s")
+        self._laps_val = self._add_metric(grid, 0, 1, "LAPS", "0")
+        self._fps_val = self._add_metric(grid, 1, 0, "FPS / LATENCY", "0.0 / 0.0ms")
+        self._offtrack_val = self._add_metric(grid, 1, 1, "OFF-TRACK", "0")
+        self._polarity_val = self._add_metric(grid, 2, 0, "POLARITY", "AUTO")
+        self._best_lap_val = self._add_metric(grid, 2, 1, "BEST LAP", "--")
+
+        layout.addLayout(grid)
+        self.update_badges(mode=settings.MODE_AUTONOMOUS, is_recording=False)
+
+    @staticmethod
+    def _add_metric(
+        grid: QGridLayout,
+        row: int,
+        col: int,
+        label_text: str,
+        initial_val: str,
+    ) -> QLabel:
+        """Create one labeled telemetry cell inside the grid.
+
+        Description:
+            Packs a muted uppercase caption above a bold value readout.
+
+        Args:
+            grid (QGridLayout): Parent grid layout.
+            row (int): Target grid row.
+            col (int): Target grid column.
+            label_text (str): Metric caption text.
+            initial_val (str): Default formatted metric value.
+
+        Returns:
+            QLabel: Value label reference for dynamic updates.
+        """
+        cell = QFrame()
+        cell.setStyleSheet(
+            f"background-color: {theme.BG_CARD}; border-radius: 6px; padding: 4px;"
+        )
+        vbox = QVBoxLayout(cell)
+        vbox.setContentsMargins(6, 4, 6, 4)
+        vbox.setSpacing(1)
+
+        lbl = QLabel(label_text)
+        lbl.setObjectName("MetricLabel")
+        val = QLabel(initial_val)
+        val.setStyleSheet(
+            f"color: {theme.TEXT_PRIMARY}; font-size: 13px; font-weight: 700; background: transparent;"
+        )
+        vbox.addWidget(lbl)
+        vbox.addWidget(val)
+        grid.addWidget(cell, row, col)
+        return val
+
+    def update_badges(self, mode: str, is_recording: bool) -> None:
+        """Update the color-coded driving mode and recording status pills.
+
+        Description:
+            Colors ``AUTONOMOUS`` green, ``MANUAL`` amber, ``STOPPED`` red, and
+            highlights ``RECORDING`` in bold crimson when active.
+
+        Args:
+            mode (str): Active control mode string.
+            is_recording (bool): True while ``RaceRecorder`` is writing files.
+
+        Returns:
+            None.
+        """
+        if mode == settings.MODE_AUTONOMOUS:
+            bg, border = "#064E3B", theme.ACCENT_GREEN
+        elif mode == settings.MODE_MANUAL:
+            bg, border = "#78350F", theme.ACCENT_AMBER
+        else:
+            bg, border = "#7F1D1D", theme.ACCENT_RED
+
+        self._mode_badge.setText(mode)
+        self._mode_badge.setStyleSheet(
+            f"background-color: {bg}; border: 1px solid {border}; "
+            f"border-radius: 6px; padding: 5px; font-weight: 800; color: #FFFFFF;"
+        )
+
+        if is_recording:
+            self._rec_badge.setText("RECORDING")
+            self._rec_badge.setStyleSheet(
+                f"background-color: #7F1D1D; border: 1px solid {theme.ACCENT_RED}; "
+                "border-radius: 6px; padding: 5px; font-weight: 800; color: #FEF2F2;"
+            )
+        else:
+            self._rec_badge.setText("REC: IDLE")
+            self._rec_badge.setStyleSheet(
+                f"background-color: {theme.BG_CARD}; border: 1px solid {theme.BORDER_SUBTLE}; "
+                f"border-radius: 6px; padding: 5px; font-weight: 700; color: {theme.TEXT_MUTED};"
+            )
+
+    def update_metrics(
+        self,
+        remaining_sec: float,
+        laps: int,
+        fps: float,
+        latency_ms: float,
+        polarity_text: str,
+        off_track_count: int = 0,
+        best_lap_sec: Optional[float] = None,
+    ) -> None:
+        """Refresh all live telemetry numbers in the dashboard card.
+
+        Description:
+            Formats race countdown, lap counter, throughput, polarity, and
+            safety counters cleanly.
+
+        Args:
+            remaining_sec (float): Seconds remaining in 60s race window.
+            laps (int): Completed lap count.
+            fps (float): Instantaneous/smoothed frame rate.
+            latency_ms (float): Vision processing time in milliseconds.
+            polarity_text (str): Compact polarity string (e.g. ``AUTO (D/L)``).
+            off_track_count (int): Total off-track violation events.
+            best_lap_sec (Optional[float]): Fastest lap duration, if available.
+
+        Returns:
+            None.
+        """
+        self._timer_val.setText(f"{remaining_sec:4.1f} s")
+        self._laps_val.setText(str(laps))
+        self._fps_val.setText(f"{fps:4.1f} / {latency_ms:4.1f}ms")
+        self._polarity_val.setText(polarity_text)
+        self._offtrack_val.setText(str(off_track_count))
+        self._best_lap_val.setText(
+            f"{best_lap_sec:4.2f} s" if best_lap_sec and best_lap_sec > 0.0 else "--"
+        )
