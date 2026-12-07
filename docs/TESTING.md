@@ -30,7 +30,7 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 | **FPV Simulation** | `tests/test_simulation.py` | Bicycle/Ackermann kinematics integration, off-track detection, lap counter & 60s timer, autonomous lap completion (`>= 1` lap `< 60 s`, `0` off-track) across `White Mat`, `Dark Asphalt`, and `High-Contrast Gray`. | **Implemented & Passing** |
 | **Race Recorder** | `tests/test_recorder.py` | Synchronized creation of `original_<ts>.mp4`, `overlay_<ts>.mp4`, and `telemetry_<ts>.csv`; verifies readable video frames, exact `time,frame,wheel,speed` header, matching frame count, resize resilience, and PNG screenshots. | **Implemented & Passing** |
 | **Mission Control GUI** | `tests/test_gui.py` | Offscreen PyQt6 verification across Simulation (3 themes), Video File playback (Play/Pause/Step/Replay), global `WASD` + `M` + `SPACE` Emergency Stop hotkeys, synchronized Race Recording, and PNG screenshots. | **Implemented & Passing** |
-| **System Integration** | `tests/test_integration.py` | Full end-to-end closed-loop tick from simulated FPV frame through `ColorAgnosticVisionPipeline`, `AutopilotController`, `SimCarInterface`, and `RaceRecorder`. | Planned (Milestone 8) |
+| **System Integration** | `tests/test_integration.py` | Full end-to-end closed-loop tick from simulated FPV frame through `ColorAgnosticVisionPipeline`, `AutopilotController`, `SimCarInterface`, `TeslaOverlayRenderer`, and `RaceRecorder`; live stack `LatestFrameGrabber` → Vision → Autopilot → `RCCarDriver` 16-byte XOR UDP + 10x Emergency Stop; JSON profile persistence propagation. | **Implemented & Passing** |
 
 ---
 
@@ -65,7 +65,25 @@ Before any live demonstration or final submission, verify every item manually:
 
 ---
 
-## 5. Automated Test Execution Log
+## 5. Requirement-to-Test Traceability Matrix
+
+| Requirement | Verification Method | Automated Test / Script | Status |
+| :--- | :--- | :--- | :---: |
+| **REQ 1** (Repo, README, `.gitignore`) | Automated + Hygiene Audit | `git status --untracked-files=all`, `tests/test_config.py` | **PASS** |
+| **REQ 2** (`docs/SRS.md`) | Formal Review & Cross-Check | `docs/SRS.md` (`FR-01`–`FR-12`, `NFR-01`–`NFR-07`) | **PASS** |
+| **REQ 3** (`docs/SIMULATION_REVIEW.md`) | Comparative Technical Review | `docs/SIMULATION_REVIEW.md` (5 simulators, weighted matrix) | **PASS** |
+| **REQ 4** (Interactive Multi-Theme Sim) | Unit + Offscreen GUI | `tests/test_simulation.py`, `tests/test_gui.py` | **PASS** |
+| **REQ 5** (Autonomous Sim Lap <60s, 0 Off-Track) | Closed-Loop Automated Proof | `tests/test_simulation.py`, `scripts/verify_sim_laps.py` | **PASS** |
+| **REQ 6** (Real FPV Videos + Yellow Centerline) | Unit + Real-Video Headless | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py`, `scripts/evaluate_video.py` | **PASS** |
+| **REQ 7** (Tuning & Benchmark) | Multi-Stage Calibration + CLI | `docs/BENCHMARK.md`, `tests/test_config.py`, `scripts/` | **PASS** |
+| **REQ 8** (Separate Test Doc + Pytest) | Dedicated Document + 90 Tests | `docs/TESTING.md`, `pytest` (`90 passed`) | **PASS** |
+| **REQ 9** (Synchronized Recorder + CSV) | Unit + Integration + GUI | `tests/test_recorder.py`, `tests/test_integration.py`, `tests/test_gui.py` | **PASS** |
+| **REQ 10** (Demo GUI, Manual/Auto, E-Stop) | Hardware + Control + GUI | `tests/test_udp_protocol.py`, `tests/test_control_loop.py`, `tests/test_gui.py` | **PASS** |
+| **REQ 11** (Results & Conclusion) | Final Synthesis Report | `docs/RESULTS.md`, `README.md` | **PASS** |
+
+---
+
+## 6. Automated Test Execution Log
 
 | Milestone | Command | Tests Passed | Failures | Notes |
 | :--- | :--- | :---: | :---: | :--- |
@@ -76,3 +94,4 @@ Before any live demonstration or final submission, verify every item manually:
 | Milestone 5 (`feature/simulator`) | `pytest` + `scripts/verify_sim_laps.py` | **83 passed** | 0 | Added 6 simulator & multi-theme autonomous lap tests proving >= 1 lap < 60s with 0 off-track violations across all 3 track color themes |
 | Milestone 6 (`feature/recording-and-csv`) | `pytest` | **86 passed** | 0 | Added 3 synchronized recorder tests verifying raw MP4, overlay MP4, exact `time,frame,wheel,speed` CSV schema, exception finalization, and PNG screenshots |
 | Milestone 7 (`feature/gui-dashboard`) | `pytest` | **87 passed** | 0 | Added offscreen PyQt6 Mission Control GUI test verifying Simulation themes, Video File controls, WASD/Mode/Emergency-Stop hotkeys, Recording & Screenshots |
+| Milestone 8 (`test/full-suite`) | `pytest` + `scripts/evaluate_video.py` + `scripts/verify_sim_laps.py` | **90 passed** | 0 | Added 3 full-stack end-to-end integration tests (Sim+Recorder, Live Grabber+UDP+E-Stop, Profile Persistence); re-verified all 5 real videos & all 3 sim themes with final calibrated profile; 0 docstring errors & 0 unused imports across 52 Python files |
