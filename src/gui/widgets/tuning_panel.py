@@ -1,13 +1,18 @@
-"""Live parameter tuning sidebar widget with Save/Load JSON profile persistence.
+"""Master Drive Speed card (Tab 1) and Advanced Engineering Tuning panel (Tab 2).
 
 Description:
-    Exposes real-time sliders for ROI Horizon %, PID gains (Kp, Ki, Kd, FF),
-    Max Straight Speed %, Min Curve Speed %, Adaptive Contrast Offset, and
-    Polarity Mode Override, emitting a validated ``TunableProfile`` whenever
-    any control changes.
+    Provides two clean, complementary GUI panels enforcing KISS usability:
+      1. ``MasterSpeedPanel``: One prominent ``DRIVE SPEED`` slider (20%–100%)
+         plus 4 one-click presets (Slow 40%, Normal 65%, Fast 85%, Turbo 100%)
+         that proportionally scale ``target_cruise_speed_pct``,
+         ``max_straight_speed_pct``, and ``min_curve_speed_pct`` under the hood.
+      2. ``TuningPanel``: Full engineering calibration controls (Polarity, ROI
+         Horizon, PID Kp/Ki/Kd, Curve FF, Max Straight Spd, Min Curve Spd,
+         Contrast Offset, and Save/Load/Defaults) with plain-English hover
+         tooltips on every single control.
 """
 
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -24,24 +29,216 @@ from src.config import ProfileManager, TunableProfile, settings
 from src.gui import theme
 
 
-class TuningPanel(QFrame):
-    """Interactive parameter tuning card with live profile emission and persistence.
+def compute_master_scaled_speeds(master_speed_pct: float) -> Tuple[float, float, float]:
+    """Proportionally scale cruise, straightaway, and curve speeds from one master setting.
 
     Description:
-        Allows operators to calibrate vision and PID parameters live while
-        driving in Simulation, replaying Video Files, or running Live RC Car,
-        and persist tuned settings to ``config/default_profile.json``.
+        Translates a single intuitive ``DRIVE SPEED`` percentage in [20, 100]%
+        into a validated ``(target_cruise_speed_pct, max_straight_speed_pct,
+        min_curve_speed_pct)`` triple so regular users can speed up or slow
+        down the car in one click without manually juggling three sliders.
+
+    Args:
+        master_speed_pct (float): Desired master drive speed in [20.0, 100.0]%.
+
+    Returns:
+        Tuple[float, float, float]:
+            ``(target_cruise_speed_pct, max_straight_speed_pct, min_curve_speed_pct)``.
+    """
+    cruise = max(
+        settings.MIN_TARGET_CRUISE_SPEED_PCT,
+        min(settings.MAX_TARGET_CRUISE_SPEED_PCT, float(master_speed_pct)),
+    )
+    max_straight = min(
+        settings.SPEED_PERCENT_MAX,
+        max(cruise, round(cruise * settings.MASTER_SPEED_STRAIGHT_RATIO)),
+    )
+    raw_min_curve = round(cruise * settings.MASTER_SPEED_CURVE_RATIO)
+    min_curve = max(
+        settings.MASTER_SPEED_MIN_CURVE_FLOOR_PCT,
+        min(
+            min(cruise, settings.MASTER_SPEED_MIN_CURVE_CAP_PCT),
+            float(raw_min_curve),
+        ),
+    )
+    return (float(cruise), float(max_straight), float(min_curve))
+
+
+class MasterSpeedPanel(QFrame):
+    """Single prominent Master Drive Speed slider with 4 one-click speed presets.
+
+    Description:
+        Placed on Tab 1 (``Control``) so non-CS students and demo operators can
+        adjust overall vehicle speed effortlessly with one slider or one click
+        (``Slow 40%``, ``Normal 65%``, ``Fast 85%``, ``Turbo 100%``).
+    """
+
+    master_speed_changed = pyqtSignal(int)
+
+    def __init__(self, initial_speed_pct: float = settings.DEFAULT_TARGET_CRUISE_SPEED_PCT) -> None:
+        """Build the Master Drive Speed slider and 4 preset buttons.
+
+        Description:
+            Initializes the slider within ``[SLIDER_CRUISE_SPD_MIN,
+            SLIDER_CRUISE_SPD_MAX]`` and connects all preset buttons cleanly.
+
+        Args:
+            initial_speed_pct (float): Initial drive speed percentage.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self.setObjectName("Card")
+        self._suppress_emit: bool = False
+        self._preset_buttons: Dict[int, QPushButton] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+            theme.CARD_MARGIN_H_PX,
+            theme.CARD_MARGIN_V_PX,
+        )
+        layout.setSpacing(theme.CARD_SPACING_NORMAL_PX)
+
+        header = QHBoxLayout()
+        title = QLabel("DRIVE SPEED")
+        title.setObjectName("SectionTitle")
+        self._value_lbl = QLabel(f"{int(round(initial_speed_pct))}%")
+        self._value_lbl.setStyleSheet(
+            f"color: {theme.ACCENT_YELLOW}; font-size: 15px; font-weight: 800; background: transparent;"
+        )
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self._value_lbl)
+        layout.addLayout(header)
+
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setMinimum(settings.SLIDER_CRUISE_SPD_MIN)
+        self._slider.setMaximum(settings.SLIDER_CRUISE_SPD_MAX)
+        self._slider.setValue(int(round(initial_speed_pct)))
+        self._slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._slider.setToolTip(
+            "Controls overall driving speed by automatically scaling cruise, straightaway, and curve speeds."
+        )
+        self._slider.valueChanged.connect(self._on_slider_changed)
+        layout.addWidget(self._slider)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(theme.CARD_SPACING_TIGHT_PX)
+        for label, pct in settings.MASTER_SPEED_PRESETS:
+            btn = QPushButton(f"{label}\n{pct}%")
+            btn.setObjectName("PresetButton")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setToolTip(f"Set Master Drive Speed immediately to {pct}% ({label} pace).")
+            btn.clicked.connect(lambda _checked=False, target=pct: self.set_master_speed(target, emit=True))
+            presets_row.addWidget(btn)
+            self._preset_buttons[pct] = btn
+        layout.addLayout(presets_row)
+
+        self._refresh_preset_highlights(int(round(initial_speed_pct)))
+
+    @property
+    def speed_value(self) -> int:
+        """Return the current integer Master Drive Speed percentage.
+
+        Description:
+            Exposed for telemetry inspection and automated GUI tests.
+
+        Args:
+            None.
+
+        Returns:
+            int: Current Master Drive Speed in [20, 100]%.
+        """
+        return int(self._slider.value())
+
+    def set_master_speed(self, speed_pct: int, emit: bool = False) -> None:
+        """Update the Master Drive Speed slider and preset highlight programmatically.
+
+        Description:
+            Allows preset buttons or Tab 2 profile loads to synchronize the
+            Master Drive Speed display cleanly without feedback loops.
+
+        Args:
+            speed_pct (int): Target speed percentage in [20, 100]%.
+            emit (bool): When True, emits ``master_speed_changed`` to update control.
+
+        Returns:
+            None.
+        """
+        clamped = max(
+            settings.SLIDER_CRUISE_SPD_MIN,
+            min(settings.SLIDER_CRUISE_SPD_MAX, int(round(speed_pct))),
+        )
+        self._suppress_emit = not emit
+        try:
+            self._slider.setValue(clamped)
+            self._value_lbl.setText(f"{clamped}%")
+            self._refresh_preset_highlights(clamped)
+        finally:
+            self._suppress_emit = False
+        if emit:
+            self.master_speed_changed.emit(clamped)
+
+    def _on_slider_changed(self, value: int) -> None:
+        """Handle live slider drags by updating label, presets, and emitting signal.
+
+        Description:
+            Suppresses re-entrant signal emissions during programmatic syncs.
+
+        Args:
+            value (int): New integer slider value.
+
+        Returns:
+            None.
+        """
+        self._value_lbl.setText(f"{value}%")
+        self._refresh_preset_highlights(value)
+        if not self._suppress_emit:
+            self.master_speed_changed.emit(value)
+
+    def _refresh_preset_highlights(self, active_pct: int) -> None:
+        """Highlight whichever preset button matches ``active_pct`` exactly.
+
+        Description:
+            Applies ``PresetActiveButton`` styling to the active preset and
+            standard ``PresetButton`` styling to the rest.
+
+        Args:
+            active_pct (int): Currently selected Master Drive Speed percentage.
+
+        Returns:
+            None.
+        """
+        for pct, btn in self._preset_buttons.items():
+            btn.setObjectName("PresetActiveButton" if pct == active_pct else "PresetButton")
+            style = btn.style()
+            if style is not None:
+                style.unpolish(btn)
+                style.polish(btn)
+
+
+class TuningPanel(QFrame):
+    """Engineering calibration card (Tab 2) with tooltips and JSON persistence.
+
+    Description:
+        Hosts fine-grained vision and PID calibration controls (`Polarity`,
+        `ROI Horizon`, `PID Kp/Ki/Kd`, `Curve FF`, `Max Straight Spd`,
+        `Min Curve Spd`, `Contrast Offset`) with plain-English tooltips and
+        Save/Load/Defaults profile buttons.
     """
 
     profile_changed = pyqtSignal(object)
     status_message = pyqtSignal(str)
 
     def __init__(self, initial_profile: Optional[TunableProfile] = None) -> None:
-        """Construct live sliders, polarity dropdown, and Save/Load/Reset buttons.
+        """Construct advanced tuning sliders with tooltips and persistence buttons.
 
         Description:
             Initializes every slider strictly from ``settings`` bounds and
-            syncs visual handles to ``initial_profile``.
+            synchronizes visual handles to ``initial_profile``.
 
         Args:
             initial_profile (Optional[TunableProfile]): Starting parameter profile.
@@ -53,6 +250,7 @@ class TuningPanel(QFrame):
         self.setObjectName("Card")
         self._suppress_emit: bool = False
         self._adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
+        self._target_cruise_speed_pct: float = settings.DEFAULT_TARGET_CRUISE_SPEED_PCT
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
@@ -63,7 +261,7 @@ class TuningPanel(QFrame):
         )
         layout.setSpacing(theme.CARD_SPACING_TIGHT_PX)
 
-        title = QLabel("LIVE TUNING & CALIBRATION")
+        title = QLabel("ADVANCED VISION & PID TUNING")
         title.setObjectName("SectionTitle")
         layout.addWidget(title)
 
@@ -76,6 +274,9 @@ class TuningPanel(QFrame):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self._polarity_combo.setMinimumContentsLength(theme.POLARITY_COMBO_MIN_CHARS)
+        self._polarity_combo.setToolTip(
+            "Choose AUTO to detect dark or bright lines automatically, or lock a track mat color polarity."
+        )
         for mode in settings.VALID_POLARITY_MODES:
             self._polarity_combo.addItem(mode)
         self._polarity_combo.currentTextChanged.connect(self._on_any_control_changed)
@@ -83,19 +284,8 @@ class TuningPanel(QFrame):
         pol_row.addWidget(self._polarity_combo, stretch=1)
         layout.addLayout(pol_row)
 
-        # Scaled integer sliders (mapped deterministically to float parameters)
+        # Engineering sliders with plain-English hover tooltips
         dec_scale = settings.SLIDER_DECIMAL_SCALE
-        self._cruise_spd_slider, self._cruise_spd_lbl = self._add_slider(
-            layout,
-            "Target Cruise Speed",
-            settings.SLIDER_CRUISE_SPD_MIN,
-            settings.SLIDER_CRUISE_SPD_MAX,
-            settings.SLIDER_CRUISE_SPD_DEFAULT,
-            lambda v: f"{v}%",
-        )
-        self._cruise_spd_lbl.setStyleSheet(
-            f"color: {theme.ACCENT_YELLOW}; font-size: 12px; font-weight: 800; background: transparent;"
-        )
         self._roi_slider, self._roi_lbl = self._add_slider(
             layout,
             "ROI Horizon",
@@ -103,6 +293,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_ROI_MAX_PCT,
             settings.SLIDER_ROI_DEFAULT_PCT,
             lambda v: f"{v}%",
+            "Crops the top portion of the camera view to ignore classroom clutter, walls, and distant curves.",
         )
         self._kp_slider, self._kp_lbl = self._add_slider(
             layout,
@@ -111,6 +302,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_KP_MAX,
             settings.SLIDER_KP_DEFAULT,
             lambda v: f"{v:.1f}",
+            "Controls how strongly the steering wheel corrects when the car drifts away from the yellow center line.",
         )
         self._ki_slider, self._ki_lbl = self._add_slider(
             layout,
@@ -119,6 +311,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_KI_MAX_TENTHS,
             settings.SLIDER_KI_DEFAULT_TENTHS,
             lambda v: f"{v / dec_scale:.1f}",
+            "Slowly removes persistent side-to-side steering drift on long sweeping corners.",
         )
         self._kd_slider, self._kd_lbl = self._add_slider(
             layout,
@@ -127,6 +320,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_KD_MAX_TENTHS,
             settings.SLIDER_KD_DEFAULT_TENTHS,
             lambda v: f"{v / dec_scale:.1f}",
+            "Damps quick steering swings to stop zigzagging and smooth out corner exits.",
         )
         self._ff_slider, self._ff_lbl = self._add_slider(
             layout,
@@ -135,6 +329,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_FF_MAX,
             settings.SLIDER_FF_DEFAULT,
             lambda v: f"{v:.1f}",
+            "Adds proactive early steering as a sharp turn or hairpin enters the near-to-mid camera view.",
         )
         self._max_spd_slider, self._max_spd_lbl = self._add_slider(
             layout,
@@ -143,6 +338,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_MAX_SPD_MAX,
             settings.SLIDER_MAX_SPD_DEFAULT,
             lambda v: f"{v}%",
+            "Sets the highest forward speed allowed on clear straightaways.",
         )
         self._min_spd_slider, self._min_spd_lbl = self._add_slider(
             layout,
@@ -151,6 +347,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_MIN_SPD_MAX,
             settings.SLIDER_MIN_SPD_DEFAULT,
             lambda v: f"{v}%",
+            "Sets the minimum cornering speed used inside sharp 90-degree turns and U-turn hairpins.",
         )
         self._contrast_slider, self._contrast_lbl = self._add_slider(
             layout,
@@ -159,6 +356,7 @@ class TuningPanel(QFrame):
             settings.SLIDER_CONTRAST_MAX,
             settings.SLIDER_CONTRAST_DEFAULT,
             lambda v: f"{v:.1f}",
+            "Adjusts how strongly lane lines must stand out from the road surface to filter floor glare.",
         )
 
         # Save / Load / Reset buttons
@@ -167,6 +365,9 @@ class TuningPanel(QFrame):
         self._save_btn = QPushButton("Save Config")
         self._load_btn = QPushButton("Load Config")
         self._reset_btn = QPushButton("Defaults")
+        self._save_btn.setToolTip("Save current vision and control parameters to config/default_profile.json.")
+        self._load_btn.setToolTip("Reload previously saved parameters from config/default_profile.json.")
+        self._reset_btn.setToolTip("Restore factory calibrated defaults for all vision and control parameters.")
         self._save_btn.clicked.connect(self._on_save_clicked)
         self._load_btn.clicked.connect(self._on_load_clicked)
         self._reset_btn.clicked.connect(self._on_reset_clicked)
@@ -185,11 +386,13 @@ class TuningPanel(QFrame):
         max_val: int,
         init_val: int,
         formatter: Callable[[int], str],
+        tooltip_text: str,
     ) -> tuple[QSlider, QLabel]:
-        """Create one labeled horizontal slider row and connect change signals.
+        """Create one labeled horizontal slider row with a plain-English tooltip.
 
         Description:
-            Builds a compact caption + live readout header over a styled slider.
+            Builds a compact caption + live readout header over a styled slider
+            and attaches ``tooltip_text`` to both label and slider.
 
         Args:
             parent (QVBoxLayout): Target vertical layout.
@@ -198,16 +401,18 @@ class TuningPanel(QFrame):
             max_val (int): Maximum integer tick.
             init_val (int): Initial integer tick.
             formatter (Callable[[int], str]): Function formatting tick to display text.
+            tooltip_text (str): Plain-English 1-sentence hover explanation.
 
         Returns:
             tuple[QSlider, QLabel]: Created slider and numeric value label.
         """
         header = QHBoxLayout()
         lbl = QLabel(label_text)
-        lbl.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px; background: transparent;")
+        lbl.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 10px; background: transparent;")
+        lbl.setToolTip(tooltip_text)
         val_lbl = QLabel(formatter(init_val))
         val_lbl.setStyleSheet(
-            f"color: {theme.ACCENT_CYAN}; font-size: 11px; font-weight: 700; background: transparent;"
+            f"color: {theme.ACCENT_CYAN}; font-size: 10px; font-weight: 700; background: transparent;"
         )
         header.addWidget(lbl)
         header.addStretch(1)
@@ -219,6 +424,7 @@ class TuningPanel(QFrame):
         slider.setMaximum(max_val)
         slider.setValue(init_val)
         slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        slider.setToolTip(tooltip_text)
 
         def _on_val(val: int) -> None:
             """Update slider value readout and propagate profile change.
@@ -239,6 +445,32 @@ class TuningPanel(QFrame):
         parent.addWidget(slider)
         return (slider, val_lbl)
 
+    def apply_master_speed(self, master_speed_pct: float) -> TunableProfile:
+        """Proportionally scale cruise, straight, and curve speeds from Tab 1's Master Speed.
+
+        Description:
+            Computes scaled speed targets via ``compute_master_scaled_speeds``,
+            syncs ``Max Straight Spd`` and ``Min Curve Spd`` sliders cleanly,
+            and emits one updated ``TunableProfile``.
+
+        Args:
+            master_speed_pct (float): Master Drive Speed percentage in [20, 100]%.
+
+        Returns:
+            TunableProfile: Updated validated parameter profile.
+        """
+        cruise, max_straight, min_curve = compute_master_scaled_speeds(master_speed_pct)
+        self._suppress_emit = True
+        try:
+            self._target_cruise_speed_pct = cruise
+            self._max_spd_slider.setValue(int(round(max_straight)))
+            self._min_spd_slider.setValue(int(round(min_curve)))
+        finally:
+            self._suppress_emit = False
+        profile = self.build_profile()
+        self.profile_changed.emit(profile)
+        return profile
+
     def apply_profile(self, profile: TunableProfile) -> None:
         """Synchronize all slider handles and dropdowns to a ``TunableProfile``.
 
@@ -255,10 +487,10 @@ class TuningPanel(QFrame):
         self._suppress_emit = True
         try:
             self._adaptive_block_size = profile.adaptive_block_size
+            self._target_cruise_speed_pct = profile.target_cruise_speed_pct
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
-            self._cruise_spd_slider.setValue(int(round(profile.target_cruise_speed_pct)))
             self._roi_slider.setValue(
                 int(round(profile.roi_top_ratio * settings.PERCENT_SCALE))
             )
@@ -281,9 +513,8 @@ class TuningPanel(QFrame):
         """Construct a validated ``TunableProfile`` from current slider states.
 
         Description:
-            Automatically keeps ``min_curve_speed_pct <= max_straight_speed_pct``
-            and preserves the active ``adaptive_block_size`` so slider drags
-            never raise a validation error or drop loaded config fields.
+            Keeps ``min_curve_speed_pct <= max_straight_speed_pct`` and
+            preserves active ``adaptive_block_size`` and ``target_cruise_speed_pct``.
 
         Args:
             None.
@@ -291,9 +522,12 @@ class TuningPanel(QFrame):
         Returns:
             TunableProfile: Validated parameter profile matching current sliders.
         """
-        cruise_spd = float(self._cruise_spd_slider.value())
-        max_spd = max(cruise_spd, float(self._max_spd_slider.value()))
+        max_spd = float(self._max_spd_slider.value())
         min_spd = min(max_spd, float(self._min_spd_slider.value()))
+        cruise_spd = max(
+            settings.MIN_TARGET_CRUISE_SPEED_PCT,
+            min(settings.MAX_TARGET_CRUISE_SPEED_PCT, self._target_cruise_speed_pct),
+        )
         return TunableProfile(
             roi_top_ratio=float(self._roi_slider.value()) / settings.PERCENT_SCALE,
             adaptive_block_size=self._adaptive_block_size,
@@ -309,11 +543,11 @@ class TuningPanel(QFrame):
         )
 
     def _on_any_control_changed(self) -> None:
-        """Emit validated ``profile_changed`` whenever any slider/combo moves.
+        """Emit validated ``profile_changed`` whenever any advanced slider/combo moves.
 
         Description:
-            Respects ``_suppress_emit`` during batch loads and keeps min curve,
-            target cruise, and max straight speed sliders consistent.
+            Respects ``_suppress_emit`` during batch loads and keeps min/max
+            speed sliders consistent.
 
         Args:
             None.
@@ -323,10 +557,6 @@ class TuningPanel(QFrame):
         """
         if self._suppress_emit:
             return
-        if self._cruise_spd_slider.value() > self._max_spd_slider.value():
-            self._suppress_emit = True
-            self._max_spd_slider.setValue(self._cruise_spd_slider.value())
-            self._suppress_emit = False
         if self._min_spd_slider.value() > self._max_spd_slider.value():
             self._suppress_emit = True
             self._min_spd_slider.setValue(self._max_spd_slider.value())

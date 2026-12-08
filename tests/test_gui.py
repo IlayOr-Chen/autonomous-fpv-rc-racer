@@ -23,6 +23,7 @@ import pytest
 
 from src.config import TunableProfile, settings
 from src.gui import MissionControlWindow
+from src.gui.widgets import compute_master_scaled_speeds
 
 
 @pytest.fixture(scope="module")
@@ -214,16 +215,44 @@ class TestMissionControlGUI:
             assert win.recorder.frames_recorded == 2
             win.toggle_recording()
 
-            # Custom adaptive_block_size must survive slider updates & Cruise Speed scales cleanly
+            # Custom adaptive_block_size must survive slider updates
             custom = TunableProfile(adaptive_block_size=41, target_cruise_speed_pct=78.0)
             win._tuning_panel.apply_profile(custom)
             win._tuning_panel._kp_slider.setValue(62)
-            win._tuning_panel._cruise_spd_slider.setValue(92)
             built = win._tuning_panel.build_profile()
             assert built.adaptive_block_size == 41
             assert built.pid_kp == pytest.approx(62.0)
-            assert built.target_cruise_speed_pct == pytest.approx(92.0)
-            assert built.max_straight_speed_pct >= 92.0
+
+            # Verify 2-tab sidebar ("Control" + "Advanced Tuning") & tooltips on every advanced slider
+            assert win._sidebar_tabs.count() == 2
+            assert win._sidebar_tabs.tabText(0) == "Control"
+            assert win._sidebar_tabs.tabText(1) == "Advanced Tuning"
+            for slider in (
+                win._tuning_panel._roi_slider,
+                win._tuning_panel._kp_slider,
+                win._tuning_panel._ki_slider,
+                win._tuning_panel._kd_slider,
+                win._tuning_panel._ff_slider,
+                win._tuning_panel._max_spd_slider,
+                win._tuning_panel._min_spd_slider,
+                win._tuning_panel._contrast_slider,
+            ):
+                assert len(slider.toolTip().strip()) > 10
+
+            # Verify Master Drive Speed presets proportionally scale cruise, straight & curve speeds
+            for _label, preset_pct in settings.MASTER_SPEED_PRESETS:
+                win._master_speed_panel.set_master_speed(preset_pct, emit=True)
+                exp_cruise, exp_straight, exp_curve = compute_master_scaled_speeds(preset_pct)
+                assert win._profile.target_cruise_speed_pct == pytest.approx(exp_cruise)
+                assert win._profile.max_straight_speed_pct == pytest.approx(exp_straight)
+                assert win._profile.min_curve_speed_pct == pytest.approx(exp_curve)
+
+            # Verify responsive 1280x680 (150% DPI) layout keeps Emergency Stop 100% unclipped
+            win.resize(1280, 680)
+            win.show()
+            qapp.processEvents()
+            estop_bottom = win._estop_btn.mapTo(win, win._estop_btn.rect().bottomLeft()).y()
+            assert estop_bottom < win.height()
 
             # Auto-Recovery Reverse toggle defaults True in Simulation and toggles cleanly
             assert win.autopilot.auto_recovery_enabled is True

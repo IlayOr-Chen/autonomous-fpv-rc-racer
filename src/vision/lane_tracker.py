@@ -11,10 +11,14 @@ Description:
 
 from typing import List, Optional, Tuple
 
+import cv2
 import numpy as np
 
 from src.config import settings
 from src.vision.models import LaneTrackingResult, PreprocessOutput, StripObservation
+
+
+ClassifiedRun = Tuple[float, float, str]
 
 
 class BottomUpLaneTracker:
@@ -90,6 +94,7 @@ class BottomUpLaneTracker:
             LaneTrackingResult: Smoothed lane center, boundaries, and confidence.
         """
         marking_mask = pre.marking_mask
+        road_mask = pre.road_mask
         roi_h, roi_w = marking_mask.shape[:2]
         scale_x = pre.scale_x
         scale_y = pre.scale_y
@@ -99,6 +104,14 @@ class BottomUpLaneTracker:
         active_top_y = int(round(float(roi_h) * settings.FAR_FIELD_IGNORE_TOP_RATIO))
         active_h = max(num_strips, roi_h - active_top_y)
         strip_h = max(1.0, float(active_h) / float(num_strips))
+
+        # Connected-component analysis on active marking mask to distinguish
+        # short broken center dashes from long unbroken solid outer borders
+        active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
+        _, comp_labels, comp_stats, _ = cv2.connectedComponentsWithStats(
+            active_markings,
+            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
+        )
 
         # Anchor bottom strip near previous lane center (scaled to working width)
         default_center = float(roi_w) * 0.5
@@ -132,7 +145,16 @@ class BottomUpLaneTracker:
             y_center_full = pre.roi_y_start + int(round(y_center_work * scale_y))
 
             strip_slice = marking_mask[y0_roi:y1_roi, 0:roi_w]
-            runs = self._extract_horizontal_runs(strip_slice, roi_w)
+            road_slice = road_mask[y0_roi:y1_roi, 0:roi_w]
+            label_slice = comp_labels[y0_roi - active_top_y : y1_roi - active_top_y, 0:roi_w]
+            runs = self._extract_classified_runs(
+                strip_mask=strip_slice,
+                road_strip=road_slice,
+                label_strip=label_slice,
+                comp_stats=comp_stats,
+                active_roi_h=active_h,
+                frame_width=roi_w,
+            )
             if not runs:
                 pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
                 continue
@@ -266,25 +288,37 @@ class BottomUpLaneTracker:
         )
 
     @staticmethod
-    def _extract_horizontal_runs(
+    def _extract_classified_runs(
         strip_mask: np.ndarray,
+        road_strip: np.ndarray,
+        label_strip: np.ndarray,
+        comp_stats: np.ndarray,
+        active_roi_h: int,
         frame_width: int,
-    ) -> List[Tuple[float, float]]:
-        """Extract contiguous horizontal marking runs ``(center_x, run_width)`` in a strip.
+    ) -> List[ClassifiedRun]:
+        """Extract horizontal marking runs classified as dashed center vs. solid outer borders.
 
         Description:
-            Projects the binary strip vertically by counting active marking rows
-            per column, thresholds columns active across at least
-            ``STRIP_ACTIVE_ROW_FRACTION`` of the strip height, and returns
-            filtered ``(cx, width)`` tuples excluding dust speckles and giant
-            non-line blobs.
+            Projects the binary strip vertically to find valid horizontal runs,
+            then classifies each run color-agnostically using TWO physical cues:
+              1. Connected-component vertical continuity: broken short segments
+                 (``span_ratio <= DASH_COMPONENT_MAX_HEIGHT_RATIO``) vs. long
+                 unbroken solid borders (``span_ratio >= SOLID_COMPONENT_MIN_HEIGHT_RATIO``).
+              2. Left/right ``road_mask`` flank symmetry: center dashes sit
+                 between drivable road surface on BOTH sides, whereas solid
+                 outer borders have road surface on one flank and off-track
+                 background on the opposite flank.
 
         Args:
             strip_mask (np.ndarray): Binary uint8 slice of one horizontal strip.
-            frame_width (int): Full image width in pixels.
+            road_strip (np.ndarray): Binary uint8 isolated road-mat slice for this strip.
+            label_strip (np.ndarray): Connected-component label slice matching ``strip_mask``.
+            comp_stats (np.ndarray): Component statistics from ``connectedComponentsWithStats``.
+            active_roi_h (int): Height of the active near-to-mid ROI in pixels.
+            frame_width (int): Working width of the ROI in pixels.
 
         Returns:
-            List[Tuple[float, float]]: Filtered ``(center_x, width)`` runs.
+            List[ClassifiedRun]: Filtered ``(center_x, width, role)`` tuples.
         """
         strip_h, strip_w = strip_mask.shape[:2]
         min_active_rows = max(1, int(round(strip_h * settings.STRIP_ACTIVE_ROW_FRACTION)))
@@ -300,35 +334,91 @@ class BottomUpLaneTracker:
         ends = np.flatnonzero(transitions == -1)
 
         max_run_w = float(frame_width) * settings.MAX_RUN_WIDTH_RATIO
-        runs: List[Tuple[float, float]] = []
+        probe_in = max(1, int(round(float(frame_width) * settings.ROAD_FLANK_PROBE_INNER_RATIO)))
+        probe_out = max(
+            probe_in + 2,
+            int(round(float(frame_width) * settings.ROAD_FLANK_PROBE_OUTER_RATIO)),
+        )
+        road_col_frac = np.mean(road_strip > 0, axis=0)
+        denom_h = float(max(1, active_roi_h))
+
+        runs: List[ClassifiedRun] = []
         for s_idx, e_idx in zip(starts, ends):
             width = float(e_idx - s_idx)
-            if settings.MIN_RUN_WIDTH_PX <= width <= max_run_w:
-                center_x = (float(s_idx) + float(e_idx - 1)) * 0.5
-                runs.append((center_x, width))
+            if not (settings.MIN_RUN_WIDTH_PX <= width <= max_run_w):
+                continue
+
+            center_x = (float(s_idx) + float(e_idx - 1)) * 0.5
+
+            # 1. Connected-component longitudinal vertical span ratio
+            run_labels = label_strip[:, int(s_idx) : int(e_idx)]
+            pos_labels = run_labels[run_labels > 0]
+            if pos_labels.size > 0:
+                unique_lbls = np.unique(pos_labels)
+                max_comp_h = max(int(comp_stats[int(lbl), cv2.CC_STAT_HEIGHT]) for lbl in unique_lbls)
+                span_ratio = float(max_comp_h) / denom_h
+            else:
+                span_ratio = 0.0
+
+            # 2. Left vs. right road-surface flank coverage
+            left_x0 = max(0, int(s_idx) - probe_out)
+            left_x1 = max(0, int(s_idx) - probe_in)
+            right_x0 = min(strip_w, int(e_idx) + probe_in)
+            right_x1 = min(strip_w, int(e_idx) + probe_out)
+
+            left_road = (
+                float(np.mean(road_col_frac[left_x0:left_x1]))
+                if left_x1 > left_x0
+                else 0.0
+            )
+            right_road = (
+                float(np.mean(road_col_frac[right_x0:right_x1]))
+                if right_x1 > right_x0
+                else 0.0
+            )
+            flank_diff = right_road - left_road
+
+            # Classify role strictly: solid borders can NEVER be mistaken for center dashes
+            if flank_diff >= settings.ROAD_FLANK_ASYMMETRY_THRESHOLD:
+                role = settings.RUN_ROLE_SOLID_LEFT
+            elif flank_diff <= -settings.ROAD_FLANK_ASYMMETRY_THRESHOLD:
+                role = settings.RUN_ROLE_SOLID_RIGHT
+            elif span_ratio >= settings.SOLID_COMPONENT_MIN_HEIGHT_RATIO:
+                role = settings.RUN_ROLE_SOLID_UNKNOWN
+            elif (
+                span_ratio <= settings.DASH_COMPONENT_MAX_HEIGHT_RATIO
+                and min(left_road, right_road) >= settings.ROAD_FLANK_BOTH_MIN_RATIO
+            ):
+                role = settings.RUN_ROLE_DASH
+            else:
+                role = settings.RUN_ROLE_SOLID_UNKNOWN
+
+            runs.append((center_x, width, role))
         return runs
 
     @staticmethod
     def _match_strip_features(
-        runs: List[Tuple[float, float]],
+        runs: List[ClassifiedRun],
         pred_center: float,
         expected_half_w: float,
         frame_width: int,
         is_bottom_zone: bool,
     ) -> Optional[Tuple[Optional[float], Optional[float], Optional[float], float, float, float]]:
-        """Match horizontal runs to left border, center dash, and right border.
+        """Match classified horizontal runs strictly to dashed center and solid borders.
 
         Description:
-            Restricts candidate matches strictly to corridors around the
-            predicted center and borders so neighboring loops outside the lane
-            are ignored. Fuses whichever subset of features is visible into a
-            single reliable strip center estimate.
+            Enforces the strict edge-rejection rule: solid outer borders
+            (``SOLID_LEFT_BORDER``, ``SOLID_RIGHT_BORDER``, ``SOLID_BORDER``)
+            are NEVER assigned as the center dashed line. If the car sits right
+            on top of an outer border, that border is matched to its true side
+            (left or right) and the target center is shifted inward by half a
+            lane width so the car immediately steers back onto the dashed center.
 
         Args:
-            runs (List[Tuple[float, float]]): Candidate ``(cx, width)`` runs.
+            runs (List[ClassifiedRun]): Candidate ``(cx, width, role)`` runs.
             pred_center (float): Predicted lane center x for this strip.
             expected_half_w (float): Expected perspective lane half-width.
-            frame_width (int): Full frame width in pixels.
+            frame_width (int): Working frame width in pixels.
             is_bottom_zone (bool): Slightly wider initial lock tolerance near car.
 
         Returns:
@@ -339,24 +429,25 @@ class BottomUpLaneTracker:
         zone_boost = settings.BOTTOM_ZONE_TOLERANCE_BOOST if is_bottom_zone else 1.0
         center_tol = float(frame_width) * settings.CENTER_SEARCH_TOLERANCE_RATIO * zone_boost
         border_tol = float(frame_width) * settings.BORDER_SEARCH_TOLERANCE_RATIO * zone_boost
+        dash_priority_tol = center_tol * settings.DASH_PRIORITY_SEARCH_MULTIPLIER
         min_lane_w = float(frame_width) * settings.MIN_LANE_WIDTH_RATIO
         max_lane_w = float(frame_width) * settings.MAX_LANE_WIDTH_RATIO
 
-        # 0. Priority Check: symmetric (left_border, center_dash, right_border) triplet!
-        # Prevents an outer solid border from ever being misclassified as a center dash
-        # when all three lane features are visible in the strip.
+        # 0. Priority Check: symmetric (left_border, DASH, right_border) triplet!
         if len(runs) >= settings.TRIPLET_MIN_RUNS:
             best_triplet: Optional[Tuple[float, float, float, float]] = None
             best_score = float("inf")
-            centers_only = [cx for cx, _ in runs]
-            for i_l in range(len(centers_only) - 2):
-                lx_cand = centers_only[i_l]
-                for i_r in range(i_l + 2, len(centers_only)):
-                    rx_cand = centers_only[i_r]
+            for i_l in range(len(runs) - 2):
+                lx_cand, _, l_role = runs[i_l]
+                if l_role == settings.RUN_ROLE_SOLID_RIGHT:
+                    continue
+                for i_r in range(i_l + 2, len(runs)):
+                    rx_cand, _, r_role = runs[i_r]
+                    if r_role == settings.RUN_ROLE_SOLID_LEFT:
+                        continue
                     span = rx_cand - lx_cand
                     if not (min_lane_w <= span <= max_lane_w):
                         continue
-                    # Width must stay reasonably consistent with perspective expectation
                     expected_full_w = 2.0 * expected_half_w
                     if not (
                         settings.TRIPLET_MIN_WIDTH_FACTOR * expected_full_w
@@ -368,8 +459,11 @@ class BottomUpLaneTracker:
                     if abs(mid - pred_center) > center_tol * settings.TRIPLET_MID_TOLERANCE_MULTIPLIER:
                         continue
                     for i_c in range(i_l + 1, i_r):
-                        cx_cand = centers_only[i_c]
-                        if abs(cx_cand - pred_center) > center_tol:
+                        cx_cand, _, c_role = runs[i_c]
+                        # Center member of triplet MUST be a genuine broken center dash
+                        if c_role != settings.RUN_ROLE_DASH:
+                            continue
+                        if abs(cx_cand - pred_center) > dash_priority_tol:
                             continue
                         sym_err = abs(cx_cand - mid) / span
                         if sym_err > settings.TRIPLET_SYMMETRY_TOLERANCE:
@@ -393,19 +487,23 @@ class BottomUpLaneTracker:
 
         pred_left = pred_center - expected_half_w
         pred_right = pred_center + expected_half_w
-
         used_indices: set[int] = set()
 
-        def _pick_nearest(target_x: float, tol: float) -> Optional[Tuple[int, float]]:
-            """Select the closest unused horizontal run within a search tolerance.
+        def _pick_nearest_with_roles(
+            target_x: float,
+            tol: float,
+            allowed_roles: Tuple[str, ...],
+        ) -> Optional[Tuple[int, float]]:
+            """Select the closest unused run whose role is in ``allowed_roles``.
 
             Description:
-                Prevents double-assignment of the same marking run across left,
-                center, and right lane features within one strip.
+                Enforces strict role gating so solid outer borders can never be
+                selected as the dashed center line and vice versa.
 
             Args:
                 target_x (float): Predicted x-coordinate for the target feature.
                 tol (float): Maximum allowed horizontal distance in pixels.
+                allowed_roles (Tuple[str, ...]): Permitted run classification tags.
 
             Returns:
                 Optional[Tuple[int, float]]: ``(run_index, center_x)`` or None.
@@ -413,8 +511,8 @@ class BottomUpLaneTracker:
             best_idx: Optional[int] = None
             best_dist = tol
             best_x = 0.0
-            for idx, (cx, _) in enumerate(runs):
-                if idx in used_indices:
+            for idx, (cx, _, role) in enumerate(runs):
+                if idx in used_indices or role not in allowed_roles:
                     continue
                 dist = abs(cx - target_x)
                 if dist <= best_dist:
@@ -425,19 +523,36 @@ class BottomUpLaneTracker:
                 return None
             return (best_idx, best_x)
 
-        # 1. Match center dash first (strongest direct anchor when present)
-        dash_match = _pick_nearest(pred_center, center_tol)
+        # 1. STRICT DASH PRIORITY: only true DASH runs may match the center dashed line!
+        dash_match = _pick_nearest_with_roles(
+            pred_center,
+            dash_priority_tol,
+            (settings.RUN_ROLE_DASH,),
+        )
         dash_x: Optional[float] = None
         if dash_match is not None:
             used_indices.add(dash_match[0])
             dash_x = dash_match[1]
-            # Refine border predictions relative to locked dash
             pred_left = dash_x - expected_half_w
             pred_right = dash_x + expected_half_w
 
-        # 2. Match left and right solid borders strictly on their respective sides
+        # 2. Match solid left & right borders strictly on their respective sides.
+        #    When no dash is visible and the car drifted onto a solid outer border,
+        #    explicitly detect SOLID_LEFT_BORDER or SOLID_RIGHT_BORDER even near center
+        #    and shift the target trajectory INWARD into the road!
         min_dash_offset = expected_half_w * settings.BORDER_MIN_OFFSET_FROM_DASH_RATIO
-        left_match = _pick_nearest(pred_left, border_tol)
+        left_roles = (settings.RUN_ROLE_SOLID_LEFT, settings.RUN_ROLE_SOLID_UNKNOWN)
+        right_roles = (settings.RUN_ROLE_SOLID_RIGHT, settings.RUN_ROLE_SOLID_UNKNOWN)
+
+        left_match = _pick_nearest_with_roles(pred_left, border_tol, left_roles)
+        if left_match is None and dash_x is None:
+            # Edge-rejection: car sitting near/on the LEFT solid border
+            left_match = _pick_nearest_with_roles(
+                pred_center,
+                dash_priority_tol,
+                (settings.RUN_ROLE_SOLID_LEFT,),
+            )
+
         left_x: Optional[float] = None
         if left_match is not None:
             candidate_left = left_match[1]
@@ -445,7 +560,15 @@ class BottomUpLaneTracker:
                 used_indices.add(left_match[0])
                 left_x = candidate_left
 
-        right_match = _pick_nearest(pred_right, border_tol)
+        right_match = _pick_nearest_with_roles(pred_right, border_tol, right_roles)
+        if right_match is None and dash_x is None:
+            # Edge-rejection: car sitting near/on the RIGHT solid border
+            right_match = _pick_nearest_with_roles(
+                pred_center,
+                dash_priority_tol,
+                (settings.RUN_ROLE_SOLID_RIGHT,),
+            )
+
         right_x: Optional[float] = None
         if right_match is not None:
             candidate_right = right_match[1]

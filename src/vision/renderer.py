@@ -234,22 +234,27 @@ class TeslaOverlayRenderer:
                     lineType=cv2.LINE_AA,
                 )
 
-        for pt in dashed_points:
-            cv2.circle(
-                canvas,
-                pt,
-                settings.DASH_MARKER_OUTER_RADIUS_PX,
-                settings.OVERLAY_OUTLINE_BGR,
-                -1,
-                cv2.LINE_AA,
+        # Crisp neon green-yellow diamond beacons marking verified dashed center segments
+        # visually distinct from the solid blue outer lane borders
+        d_rad = settings.DASH_MARKER_DIAMOND_HALF_PX
+        for dx_pt, dy_pt in dashed_points:
+            diamond = np.array(
+                [
+                    (dx_pt, dy_pt - d_rad),
+                    (dx_pt + d_rad, dy_pt),
+                    (dx_pt, dy_pt + d_rad),
+                    (dx_pt - d_rad, dy_pt),
+                ],
+                dtype=np.int32,
             )
-            cv2.circle(
+            cv2.fillPoly(canvas, [diamond], settings.COLOR_DASHED_MARKING_BGR)
+            cv2.polylines(
                 canvas,
-                pt,
-                settings.DASH_MARKER_INNER_RADIUS_PX,
-                settings.COLOR_DASHED_MARKING_BGR,
-                -1,
-                cv2.LINE_AA,
+                [diamond],
+                isClosed=True,
+                color=settings.OVERLAY_OUTLINE_BGR,
+                thickness=2,
+                lineType=cv2.LINE_AA,
             )
 
     @staticmethod
