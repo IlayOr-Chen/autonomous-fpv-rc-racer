@@ -52,14 +52,17 @@ class TelemetryPanel(QFrame):
         title.setObjectName("SectionTitle")
         layout.addWidget(title)
 
-        # Status badges row
+        # Status badges row (Mode, Driving State, Recording)
         badge_row = QHBoxLayout()
-        badge_row.setSpacing(theme.CARD_SPACING_NORMAL_PX)
+        badge_row.setSpacing(theme.CARD_SPACING_TIGHT_PX)
         self._mode_badge = QLabel(settings.MODE_AUTONOMOUS)
         self._mode_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._state_badge = QLabel(settings.DRIVE_STATE_NORMAL)
+        self._state_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._rec_badge = QLabel("STANDBY")
         self._rec_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge_row.addWidget(self._mode_badge, stretch=1)
+        badge_row.addWidget(self._state_badge, stretch=1)
         badge_row.addWidget(self._rec_badge, stretch=1)
         layout.addLayout(badge_row)
 
@@ -125,16 +128,24 @@ class TelemetryPanel(QFrame):
         grid.addWidget(cell, row, col)
         return val
 
-    def update_badges(self, mode: str, is_recording: bool) -> None:
-        """Update the color-coded driving mode and recording status pills.
+    def update_badges(
+        self,
+        mode: str,
+        is_recording: bool,
+        drive_state: str = settings.DRIVE_STATE_NORMAL,
+    ) -> None:
+        """Update the color-coded driving mode, FSM state, and recording pills.
 
         Description:
-            Colors ``AUTONOMOUS`` green, ``MANUAL`` amber, ``STOPPED`` red, and
-            highlights ``RECORDING`` in bold crimson when active.
+            Colors ``AUTONOMOUS`` green, ``MANUAL`` amber, ``STOPPED`` red,
+            renders the active state machine label (``NORMAL_DRIVE``,
+            ``STABILIZE``, ``RECOVERY_REVERSE``, ``REACQUIRE``), and highlights
+            ``RECORDING`` in bold crimson when active.
 
         Args:
             mode (str): Active control mode string.
             is_recording (bool): True while ``RaceRecorder`` is writing files.
+            drive_state (str): Active autonomous driving state machine label.
 
         Returns:
             None.
@@ -149,20 +160,36 @@ class TelemetryPanel(QFrame):
         self._mode_badge.setText(mode)
         self._mode_badge.setStyleSheet(
             f"background-color: {bg}; border: 1px solid {border}; "
-            f"border-radius: 6px; padding: 5px; font-weight: 800; color: {theme.TEXT_WHITE};"
+            f"border-radius: 6px; padding: 4px; font-size: 10px; font-weight: 800; color: {theme.TEXT_WHITE};"
+        )
+
+        state_short_map = {
+            settings.DRIVE_STATE_NORMAL: ("DRIVE", theme.BG_CARD, theme.ACCENT_CYAN),
+            settings.DRIVE_STATE_STABILIZE: ("STABILIZE", theme.BG_MODE_MANUAL, theme.ACCENT_AMBER),
+            settings.DRIVE_STATE_RECOVERY_REVERSE: ("RECOVERY", theme.BG_MODE_STOP, theme.ACCENT_RED),
+            settings.DRIVE_STATE_REACQUIRE: ("REACQUIRE", theme.BG_MODE_MANUAL, theme.ACCENT_YELLOW),
+        }
+        st_lbl, st_bg, st_border = state_short_map.get(
+            drive_state,
+            (drive_state, theme.BG_CARD, theme.BORDER_SUBTLE),
+        )
+        self._state_badge.setText(st_lbl)
+        self._state_badge.setStyleSheet(
+            f"background-color: {st_bg}; border: 1px solid {st_border}; "
+            f"border-radius: 6px; padding: 4px; font-size: 10px; font-weight: 800; color: {theme.TEXT_WHITE};"
         )
 
         if is_recording:
-            self._rec_badge.setText("RECORDING")
+            self._rec_badge.setText("REC ON")
             self._rec_badge.setStyleSheet(
                 f"background-color: {theme.BG_MODE_STOP}; border: 1px solid {theme.ACCENT_RED}; "
-                f"border-radius: 6px; padding: 5px; font-weight: 800; color: {theme.TEXT_MODE_STOP};"
+                f"border-radius: 6px; padding: 4px; font-size: 10px; font-weight: 800; color: {theme.TEXT_MODE_STOP};"
             )
         else:
-            self._rec_badge.setText("REC: IDLE")
+            self._rec_badge.setText("REC IDLE")
             self._rec_badge.setStyleSheet(
                 f"background-color: {theme.BG_CARD}; border: 1px solid {theme.BORDER_SUBTLE}; "
-                f"border-radius: 6px; padding: 5px; font-weight: 700; color: {theme.TEXT_MUTED};"
+                f"border-radius: 6px; padding: 4px; font-size: 10px; font-weight: 700; color: {theme.TEXT_MUTED};"
             )
 
     def update_metrics(

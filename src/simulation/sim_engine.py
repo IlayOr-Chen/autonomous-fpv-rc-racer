@@ -227,6 +227,29 @@ class SimCarInterface(CarInterface):
         """
         self._theme = get_theme(theme_name)
 
+    def set_pose(self, x_m: float, y_m: float, yaw_rad: float) -> SimulationSnapshot:
+        """Teleport the simulated vehicle to an explicit world pose and render.
+
+        Description:
+            Resets velocity to zero, clears breadcrumb trail, and returns the
+            rendered FPV + mini-map snapshot at the requested pose (used for
+            deterministic off-track recovery testing).
+
+        Args:
+            x_m (float): Target world x-coordinate in meters.
+            y_m (float): Target world y-coordinate in meters.
+            yaw_rad (float): Target heading angle in radians.
+
+        Returns:
+            SimulationSnapshot: Rendered FPV frame, mini-map, and telemetry.
+        """
+        self._wheel_pct = settings.WHEEL_PERCENT_CENTER
+        self._speed_pct = settings.SPEED_PERCENT_MIN
+        self._kinematics.set_pose(x_m=x_m, y_m=y_m, yaw_rad=yaw_rad)
+        self._trail.clear()
+        self._record_trail_point()
+        return self.render_snapshot()
+
     def reset(self) -> SimulationSnapshot:
         """Reset vehicle to start/finish line, clear timer/laps/trail, and render frame 0.
 

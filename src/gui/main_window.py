@@ -316,12 +316,16 @@ class MissionControlWindow(QMainWindow):
         self._loop_chk.toggled.connect(self._on_loop_toggled)
         self._replay_btn = QPushButton("Replay / Reset")
         self._replay_btn.clicked.connect(self.replay_or_reset)
+        self._recovery_chk = QCheckBox("Auto-Recovery Reverse")
+        self._recovery_chk.setChecked(True)
+        self._recovery_chk.toggled.connect(self._on_recovery_toggled)
 
         row1.addWidget(self._mode_btn)
         row1.addWidget(self._play_pause_btn)
         row1.addWidget(self._step_btn)
         row1.addWidget(self._replay_btn)
         row1.addWidget(self._loop_chk)
+        row1.addWidget(self._recovery_chk)
         row1.addStretch(1)
         action_vbox.addLayout(row1)
 
@@ -413,18 +417,24 @@ class MissionControlWindow(QMainWindow):
         if source_name == settings.SOURCE_SIMULATION:
             self._last_sim_snapshot = self._sim.reset()
             self._last_source_fps = settings.DEFAULT_VIDEO_FPS
+            self._recovery_chk.setChecked(True)
+            self._autopilot.set_auto_recovery_enabled(True)
             self._autopilot.set_mode(settings.MODE_AUTONOMOUS)
             self._render_current_sim_frame(step_sim=False)
             self._set_status(f"Switched to Simulation ({self._sim.theme.name})")
 
         elif source_name == settings.SOURCE_VIDEO_FILE:
             self._minimap_widget.set_standby("Mini-Map active in Simulation Mode")
+            self._recovery_chk.setChecked(False)
+            self._autopilot.set_auto_recovery_enabled(False)
             self._refresh_video_list()
             self._open_selected_video()
 
         elif source_name == settings.SOURCE_LIVE_RC_CAR:
             self._minimap_widget.set_standby("Live FPV Telemetry Active (RTSP + UDP)")
-            # Safety-first: start live hardware in MANUAL until operator toggles AUTO
+            # Safety-first: start live hardware in MANUAL with reverse recovery opt-in
+            self._recovery_chk.setChecked(False)
+            self._autopilot.set_auto_recovery_enabled(False)
             self._autopilot.set_mode(settings.MODE_MANUAL)
             self._reconnect_live_rc()
 
@@ -778,6 +788,8 @@ class MissionControlWindow(QMainWindow):
             vision=vision,
             dt=settings.SIM_DT_SEC,
             manual_input=self._manual_keys,
+            is_off_track=state.is_off_track,
+            off_track_side=state.cross_track_error_m,
         )
         self._last_command = cmd
 
@@ -790,6 +802,7 @@ class MissionControlWindow(QMainWindow):
             mode=cmd.mode,
             show_horizon=self._horizon_chk.isChecked(),
             show_debug_mask=self._debug_chk.isChecked(),
+            drive_state=cmd.drive_state,
         )
         self._display_and_record(
             raw_frame=raw_fpv,
@@ -850,6 +863,7 @@ class MissionControlWindow(QMainWindow):
             mode=cmd.mode,
             show_horizon=self._horizon_chk.isChecked(),
             show_debug_mask=self._debug_chk.isChecked(),
+            drive_state=cmd.drive_state,
         )
         self._display_and_record(
             raw_frame=raw_frame,
@@ -935,7 +949,11 @@ class MissionControlWindow(QMainWindow):
             off_track_count=off_track_count,
             best_lap_sec=best_lap_sec,
         )
-        self._telemetry_panel.update_badges(cmd.mode, is_recording=self._recorder.is_recording)
+        self._telemetry_panel.update_badges(
+            cmd.mode,
+            is_recording=self._recorder.is_recording,
+            drive_state=cmd.drive_state,
+        )
 
     # ==========================================================================
     # HELPER SLOTS & GLOBAL KEYBOARD EVENT FILTER
@@ -1092,6 +1110,23 @@ class MissionControlWindow(QMainWindow):
         if self._video_player is not None:
             self._video_player.loop = enabled
 
+    def _on_recovery_toggled(self, enabled: bool) -> None:
+        """Sync Auto-Recovery Reverse toggle with ``AutopilotController``.
+
+        Description:
+            Allows operators to opt into or out of controlled reverse recovery
+            safely on both Simulation and Live RC Car hardware.
+
+        Args:
+            enabled (bool): True to allow controlled reverse recovery.
+
+        Returns:
+            None.
+        """
+        self._autopilot.set_auto_recovery_enabled(enabled)
+        state_str = "ENABLED" if enabled else "DISABLED"
+        self._set_status(f"Auto-Recovery Reverse {state_str}")
+
     def _on_profile_changed(self, profile: TunableProfile) -> None:
         """Propagate live tuning slider changes immediately to vision & control.
 
@@ -1167,7 +1202,11 @@ class MissionControlWindow(QMainWindow):
                 f"background-color: {theme.BG_MODE_STOP}; "
                 f"border: 1px solid {theme.ACCENT_RED}; color: {theme.TEXT_MODE_STOP};"
             )
-        self._telemetry_panel.update_badges(mode, is_recording=self._recorder.is_recording)
+        self._telemetry_panel.update_badges(
+            mode,
+            is_recording=self._recorder.is_recording,
+            drive_state=self._autopilot.drive_state,
+        )
 
     def _set_status(self, message: str) -> None:
         """Update the bottom Mission Control status banner text.

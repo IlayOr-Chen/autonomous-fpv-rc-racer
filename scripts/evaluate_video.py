@@ -156,6 +156,7 @@ def evaluate_single_video(
                     mode=settings.MODE_AUTONOMOUS,
                     show_horizon=True,
                     show_debug_mask=True,
+                    drive_state=cmd.drive_state,
                 )
                 if need_save:
                     out_path = output_dir / f"{video_path.stem}_f{frame_count:04d}.jpg"

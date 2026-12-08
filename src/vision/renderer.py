@@ -51,13 +51,15 @@ class TeslaOverlayRenderer:
         mode: str = settings.MODE_AUTONOMOUS,
         show_horizon: bool = True,
         show_debug_mask: bool = True,
+        drive_state: str = settings.DRIVE_STATE_NORMAL,
     ) -> np.ndarray:
         """Draw full Tesla-style AR overlay and telemetry HUD onto a copy of the frame.
 
         Description:
             Composites the glowing cyan lane carpet, lane edges, slope vectors,
             bright YELLOW centerline, lookahead reticle, optional horizon line,
-            optional CV debug mask PiP, and live telemetry HUD panel.
+            optional CV debug mask PiP, and live telemetry HUD panel including
+            the active autonomous driving state.
 
         Args:
             frame_bgr (np.ndarray): Original raw BGR camera frame.
@@ -68,6 +70,7 @@ class TeslaOverlayRenderer:
             mode (str): Active mode badge (``AUTONOMOUS``, ``MANUAL``, ``STOPPED``).
             show_horizon (bool): Draw the configurable ROI horizon crop line.
             show_debug_mask (bool): Overlay Picture-in-Picture CV debug mask.
+            drive_state (str): Active autonomous state machine label.
 
         Returns:
             np.ndarray: Annotated BGR image with full AR HUD overlay.
@@ -102,6 +105,7 @@ class TeslaOverlayRenderer:
             speed_pct=speed_pct,
             fps=fps,
             mode=mode,
+            drive_state=drive_state,
         )
         return canvas
 
@@ -423,12 +427,14 @@ class TeslaOverlayRenderer:
         speed_pct: float,
         fps: float,
         mode: str,
+        drive_state: str = settings.DRIVE_STATE_NORMAL,
     ) -> None:
         """Draw sleek translucent dark telemetry HUD in the top-left corner.
 
         Description:
             Displays exact required control percentages (`Wheel: XX%`,
-            `Speed: XX%`), FPS, latency in ms, active polarity label, and mode.
+            `Speed: XX%`), FPS, latency in ms, active polarity label, mode,
+            and autonomous state machine label (`STATE: ...`).
 
         Args:
             canvas (np.ndarray): Mutable BGR image buffer.
@@ -437,6 +443,7 @@ class TeslaOverlayRenderer:
             speed_pct (float): Current speed command in [0, 100]%.
             fps (float): Current FPS measurement.
             mode (str): Active mode string.
+            drive_state (str): Active driving state machine label.
 
         Returns:
             None.
@@ -459,6 +466,7 @@ class TeslaOverlayRenderer:
             f"FPS: {fps:4.1f}   Latency: {vision.processing_ms:4.1f} ms",
             f"Polarity: {pol_prefix} ({pol_short})",
             f"Mode: {mode}   Lane: {lock_status} ({conf_pct:3.0f}%)",
+            f"STATE: {drive_state}",
         ]
 
         panel_x = settings.HUD_PANEL_X_PX

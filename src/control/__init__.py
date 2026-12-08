@@ -10,11 +10,14 @@ from src.control.autopilot import AutopilotController
 from src.control.models import ControlCommand, ManualInputState
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
+from src.control.state_machine import DrivingStateMachine, StateMachineOutput
 
 __all__ = [
     "AdaptiveSpeedController",
     "AutopilotController",
     "ControlCommand",
+    "DrivingStateMachine",
     "ManualInputState",
     "PIDSteeringController",
+    "StateMachineOutput",
 ]

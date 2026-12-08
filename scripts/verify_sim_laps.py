@@ -105,7 +105,12 @@ def run_theme_race(
         vision = pipeline.process(snap.fpv_frame)
         polarities.append(vision.detected_polarity)
 
-        cmd = autopilot.compute_command(vision=vision, dt=dt)
+        cmd = autopilot.compute_command(
+            vision=vision,
+            dt=dt,
+            is_off_track=snap.state.is_off_track,
+            off_track_side=snap.state.cross_track_error_m,
+        )
         autopilot.apply_to_car(sim, cmd)
         snap = sim.step(dt=dt)
         abs_ctes.append(abs(snap.state.cross_track_error_m))
@@ -123,6 +128,7 @@ def run_theme_race(
                 mode=cmd.mode,
                 show_horizon=True,
                 show_debug_mask=True,
+                drive_state=cmd.drive_state,
             )
             # Paste mini-map into bottom-right corner of diagnostic snapshot
             mm = snap.minimap_frame
@@ -153,20 +159,75 @@ def run_theme_race(
     )
 
 
+def verify_off_track_recovery(profile: TunableProfile) -> bool:
+    """Verify autonomous off-track recovery (RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE).
+
+    Description:
+        Places the simulated car outside the right lane border tilted away from
+        the track, steps the closed-loop Vision + Autopilot controller, and
+        confirms the car triggers ``RECOVERY_REVERSE``, reverses back onto the
+        lane, re-acquires lock, and resumes ``NORMAL_DRIVE`` cleanly on-track.
+
+    Args:
+        profile (TunableProfile): Active vision & PID tuning profile.
+
+    Returns:
+        bool: True if controlled reverse recovery succeeded cleanly.
+    """
+    sim = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+    sim.connect()
+    pipeline = ColorAgnosticVisionPipeline(profile=profile)
+    autopilot = AutopilotController(
+        profile=profile,
+        initial_mode=settings.MODE_AUTONOMOUS,
+        auto_recovery_enabled=True,
+    )
+
+    sx, sy, syaw = sim.track.get_start_pose()
+    off_y = sy + settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_RECOVERY_TEST_OFFSET_RATIO
+    snap = sim.set_pose(sx + settings.SIM_RECOVERY_TEST_START_X_M, off_y, syaw + settings.SIM_RECOVERY_TEST_YAW_RAD)
+
+    saw_reverse = False
+    reentered_on_track = False
+    resumed_normal = False
+    dt = settings.SIM_DT_SEC
+
+    for _ in range(settings.SIM_RECOVERY_TEST_MAX_STEPS):
+        vision = pipeline.process(snap.fpv_frame)
+        cmd = autopilot.compute_command(
+            vision=vision,
+            dt=dt,
+            is_off_track=snap.state.is_off_track,
+            off_track_side=snap.state.cross_track_error_m,
+        )
+        if cmd.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE and cmd.speed_pct < 0.0:
+            saw_reverse = True
+        autopilot.apply_to_car(sim, cmd)
+        snap = sim.step(dt=dt)
+        if saw_reverse and not snap.state.is_off_track:
+            reentered_on_track = True
+        if reentered_on_track and cmd.drive_state == settings.DRIVE_STATE_NORMAL:
+            resumed_normal = True
+            break
+
+    sim.disconnect()
+    return saw_reverse and reentered_on_track and resumed_normal
+
+
 def main() -> int:
-    """Verify autonomous 60-second lap completion across all 3 track themes.
+    """Verify autonomous 60-second lap completion across all 3 track themes + recovery.
 
     Description:
         Executes ``run_theme_race`` for every theme in
-        ``settings.SIM_AVAILABLE_THEMES``, prints a formatted summary table,
-        and returns exit code 0 only if every theme achieves >= 1 lap in <60s
-        with 0 off-track violations and exact auto polarity detection.
+        ``settings.SIM_AVAILABLE_THEMES``, verifies off-track reverse recovery
+        via ``verify_off_track_recovery``, prints a formatted summary table,
+        and returns exit code 0 only if every check passes strictly.
 
     Args:
         None.
 
     Returns:
-        int: 0 when all themes pass strictly, 1 otherwise.
+        int: 0 when all themes and recovery pass strictly, 1 otherwise.
     """
     profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
     print(
@@ -195,12 +256,14 @@ def main() -> int:
         ):
             all_passed = False
 
-    print()
-    if all_passed:
-        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes!")
+    recovery_ok = verify_off_track_recovery(profile=profile)
+    print(f"\nOff-Track Recovery (RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE): {'PASS' if recovery_ok else 'FAIL'}")
+
+    if all_passed and recovery_ok:
+        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes + verified off-track recovery!")
         return 0
 
-    print("FAIL: One or more simulator themes failed lap, polarity, or zero off-track criteria.")
+    print("FAIL: One or more simulator themes or off-track recovery checks failed.")
     return 1
 
 
