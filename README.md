@@ -17,11 +17,11 @@ And if you don't have the physical car on your desk right now? No problem! You c
 
 ## Key Highlights
 
-- **Color-Agnostic Vision Engine**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* without changing a single line of code. Automatically detects line polarity and filters out classroom clutter (desks, floor glare, shoes, and neighboring lanes).
-- **Zero-Lag Live Video Pipeline**: Dedicated background `LatestFrameGrabber` thread discards stale RTSP buffers so the car reacts to *right now*, not 1 second ago.
-- **Smart Speed & Smooth Steering**: PID + curvature feedforward controller outputs `Wheel: 0–100%` (50% = straight) and `Speed: 0–100%` — accelerating on straights and braking smoothly before tight 90° corners and U-turn hairpins.
-- **Dual Control Modes + Emergency Stop**: Instant toggle between **AUTONOMOUS** (hands-free AI) and **MANUAL** (`WASD` / Arrow keys) for both the Simulator and the Real RC Car, plus instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) that sends 10x stop-and-center UDP safety packets.
-- **Tesla-Style Mission Control GUI**: Live AR drivable lane carpet, bright **YELLOW** center trajectory line, slope vectors, toggleable CV debug mask, rotating steering wheel graphic, 2D mini-map, 60-second race timer, lap counter, and live tuning sliders.
+- **Color-Agnostic Near-Field Vision Engine**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* without changing a single line of code. Runs at an optimized `320px` working width (**< 8.1 ms latency, 125–132 FPS** on CPU), focuses strictly on the near-to-mid road directly ahead of the car (masking distant curves/loops), and uses 70/30 proximity-weighted segment slope fusion to stay locked onto the active lane.
+- **Zero-Lag Live Video Pipeline**: Dedicated background `LatestFrameGrabber` thread with non-blocking async RTSP open, auto-reconnect, and continuous buffer draining so the car reacts to *right now*, not 1 second ago.
+- **Target Cruise Speed, Anti-Oscillation & Off-Track Recovery**: Dedicated **Target Cruise Speed** control + PID/feedforward steering with slew-rate limiting, an automatic oscillation detector (`STABILIZE` crawl & smooth re-centering), and a deterministic 4-state **Driving State Machine** (`NORMAL_DRIVE` → `STABILIZE` → `RECOVERY_REVERSE` → `REACQUIRE`) with bounded counter-steering reverse recovery.
+- **Dual Control Modes + Emergency Stop**: Instant toggle between **AUTONOMOUS** (hands-free AI) and **MANUAL** (`WASD` / Arrow keys) for both the Simulator and the Real RC Car, an explicit **Auto-Recovery Reverse** safety toggle, plus instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) that sends 10x stop-and-center UDP safety packets.
+- **Tesla-Style Mission Control GUI**: Live AR drivable lane carpet, bright **YELLOW** center trajectory line, slope vectors, toggleable CV debug mask, rotating steering wheel graphic, speedometer, 2D mini-map, 60-second race timer, lap counter, live `STATE:` badge, **Target Cruise Speed** slider, and live tuning sliders.
 - **Full Race Recorder**: Captures raw video (`original_<ts>.mp4`), annotated AI overlay video (`overlay_<ts>.mp4`), and frame-accurate CSV telemetry (`telemetry_<ts>.csv` with `time,frame,wheel,speed`).
 
 ---
@@ -155,14 +155,14 @@ python scripts/evaluate_video.py --path data/4.mp4
 python scripts/evaluate_video.py --samples 4
 ```
 
-### 5. Autonomous Simulation Benchmark (All 3 Track Color Themes)
-Runs a full 60-second headless autonomous race on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray`, verifying `>= 1` full lap `< 60s` with `0` off-track violations and saving snapshots to `tmp_debug/sim/`:
+### 5. Autonomous Simulation Benchmark (All 3 Track Color Themes + Off-Track Recovery)
+Runs a full 60-second headless autonomous race on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray` (verifying `>= 1` full lap `< 60s` with `0` off-track violations), plus an automated off-track reverse recovery check (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`), saving snapshots to `tmp_debug/sim/`:
 ```bash
 python scripts/verify_sim_laps.py
 ```
 
 ### 6. Automated Test Suite (`pytest`)
-Runs all 97 unit, vision, hardware protocol, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all 105 unit, vision, hardware protocol, control state-machine, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -222,21 +222,24 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**97/97 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 52 Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**105/105 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 53 Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Identical Code)
 | Track Theme | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.2** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **43.4** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **44.1** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.23 s** | **0.065 m** | **0** | **69.2** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **13.27 s** | **0.065 m** | **0** | **70.2** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.27 s** | **0.064 m** | **0** | **72.0** |
+
+- **Off-Track Autonomous Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified in `scripts/verify_sim_laps.py` and `tests/test_simulation.py`).
 
 ### Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames)
 | Metric | Measured Range Across All 5 Real Videos |
 | :--- | :--- |
-| **Direct Lane Lock Rate** | **99.1% – 100.0%** |
+| **Direct Lane Lock Rate** | **99.6% – 100.0%** |
 | **Effective Tracking Rate** | **100.0%** (every video) |
-| **Mean Per-Frame Latency** | **18.94 ms – 20.97 ms** |
-| **Throughput** | **47.7 – 52.8 FPS** (`848x478` on laptop CPU) |
+| **Mean Per-Frame Latency** | **7.53 ms – 7.78 ms** |
+| **Throughput** | **128.5 – 132.8 FPS** (`848x478` on laptop CPU via `320px` working width) |
+| **Steering Stability (Mean Delta %)** | **1.48% – 2.85%** |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

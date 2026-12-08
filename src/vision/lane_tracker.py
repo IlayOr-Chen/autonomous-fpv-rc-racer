@@ -45,6 +45,7 @@ class BottomUpLaneTracker:
         self._last_right_boundary: List[Tuple[int, int]] = []
         self._blind_frames: int = 0
         self._learned_bottom_half_w: Optional[float] = None
+        self._last_known_lane_side: float = 0.0
 
     def reset(self) -> None:
         """Reset all temporal smoothing and turn-memory history.
@@ -65,6 +66,7 @@ class BottomUpLaneTracker:
         self._last_right_boundary = []
         self._blind_frames = 0
         self._learned_bottom_half_w = None
+        self._last_known_lane_side = 0.0
 
     def track(
         self,
@@ -89,20 +91,28 @@ class BottomUpLaneTracker:
         """
         marking_mask = pre.marking_mask
         roi_h, roi_w = marking_mask.shape[:2]
+        scale_x = pre.scale_x
+        scale_y = pre.scale_y
         num_strips = settings.NUM_TRACKING_STRIPS
-        strip_h = max(1.0, float(roi_h) / float(num_strips))
 
-        # Anchor bottom strip near previous lane center (or frame center on startup)
-        default_center = float(frame_width) * 0.5
+        # Strictly focus on near-to-mid field by ignoring the distant top band of the ROI
+        active_top_y = int(round(float(roi_h) * settings.FAR_FIELD_IGNORE_TOP_RATIO))
+        active_h = max(num_strips, roi_h - active_top_y)
+        strip_h = max(1.0, float(active_h) / float(num_strips))
+
+        # Anchor bottom strip near previous lane center (scaled to working width)
+        default_center = float(roi_w) * 0.5
         pred_center = (
-            self._last_anchor_x if self._last_anchor_x is not None else default_center
+            (self._last_anchor_x / scale_x)
+            if self._last_anchor_x is not None
+            else default_center
         )
         base_bottom_half_w = (
-            self._learned_bottom_half_w
+            (self._learned_bottom_half_w / scale_x)
             if self._learned_bottom_half_w is not None
-            else float(frame_width) * settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO
+            else float(roi_w) * settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO
         )
-        top_half_w = float(frame_width) * settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO
+        top_half_w = float(roi_w) * settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO
 
         observations: List[StripObservation] = []
         dashed_points: List[Tuple[int, int]] = []
@@ -112,40 +122,41 @@ class BottomUpLaneTracker:
         for strip_idx in range(num_strips):
             # Bottom-to-top strip indexing: strip_idx=0 is closest to the car
             y1_roi = int(round(roi_h - strip_idx * strip_h))
-            y0_roi = max(0, int(round(roi_h - (strip_idx + 1) * strip_h)))
+            y0_roi = max(active_top_y, int(round(roi_h - (strip_idx + 1) * strip_h)))
             if y1_roi <= y0_roi:
                 continue
 
             progress = float(strip_idx) / float(max(1, num_strips - 1))
             expected_half_w = base_bottom_half_w * (1.0 - progress) + top_half_w * progress
-            y_center_full = pre.roi_y_start + (y0_roi + y1_roi) // 2
+            y_center_work = (float(y0_roi) + float(y1_roi)) * 0.5
+            y_center_full = pre.roi_y_start + int(round(y_center_work * scale_y))
 
             strip_slice = marking_mask[y0_roi:y1_roi, 0:roi_w]
-            runs = self._extract_horizontal_runs(strip_slice, frame_width)
+            runs = self._extract_horizontal_runs(strip_slice, roi_w)
             if not runs:
-                pred_center = self._advance_prediction(pred_center, running_dx, frame_width)
+                pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
                 continue
 
             matched = self._match_strip_features(
                 runs=runs,
                 pred_center=pred_center,
                 expected_half_w=expected_half_w,
-                frame_width=frame_width,
+                frame_width=roi_w,
                 is_bottom_zone=(strip_idx < settings.BOTTOM_ZONE_STRIP_COUNT),
             )
             if matched is None:
-                pred_center = self._advance_prediction(pred_center, running_dx, frame_width)
+                pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
                 continue
 
             left_x, dash_x, right_x, fused_center, used_half_w, conf = matched
 
-            # Enforce maximum horizontal step jump between consecutive strips
+            # Enforce tight maximum horizontal step jump between consecutive strips
             if observations:
-                prev_obs = observations[-1]
-                max_shift = float(frame_width) * settings.MAX_STRIP_STEP_SHIFT_RATIO
-                step_delta = fused_center - prev_obs.center_x
+                prev_center_work = observations[-1].center_x / scale_x
+                max_shift = float(roi_w) * settings.MAX_STRIP_STEP_SHIFT_RATIO
+                step_delta = fused_center - prev_center_work
                 if abs(step_delta) > max_shift * settings.MAX_STEP_JUMP_MULTIPLIER:
-                    pred_center = self._advance_prediction(pred_center, running_dx, frame_width)
+                    pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
                     continue
                 dx_alpha = settings.RUNNING_DX_SMOOTHING_ALPHA
                 running_dx = (1.0 - dx_alpha) * running_dx + dx_alpha * float(
@@ -161,26 +172,27 @@ class BottomUpLaneTracker:
                     settings.PERSPECTIVE_WIDTH_DECAY_MIN,
                     1.0 - progress * settings.PERSPECTIVE_WIDTH_DECAY_SLOPE,
                 )
-                min_hw = float(frame_width) * settings.MIN_LANE_WIDTH_RATIO * 0.5
-                max_hw = float(frame_width) * settings.MAX_LANE_WIDTH_RATIO * 0.5
+                min_hw = float(roi_w) * settings.MIN_LANE_WIDTH_RATIO * 0.5
+                max_hw = float(roi_w) * settings.MAX_LANE_WIDTH_RATIO * 0.5
                 measured_bottom_half_widths.append(
-                    float(np.clip(inferred_bottom_hw, min_hw, max_hw))
+                    float(np.clip(inferred_bottom_hw, min_hw, max_hw)) * scale_x
                 )
 
+            # Scale matched working-resolution coordinates cleanly back to display frame space
             obs = StripObservation(
                 y_full=y_center_full,
-                left_x=left_x,
-                dash_x=dash_x,
-                right_x=right_x,
-                center_x=fused_center,
-                estimated_half_width=used_half_w,
+                left_x=(left_x * scale_x) if left_x is not None else None,
+                dash_x=(dash_x * scale_x) if dash_x is not None else None,
+                right_x=(right_x * scale_x) if right_x is not None else None,
+                center_x=fused_center * scale_x,
+                estimated_half_width=used_half_w * scale_x,
                 confidence=conf,
             )
             observations.append(obs)
             if dash_x is not None:
-                dashed_points.append((int(round(dash_x)), y_center_full))
+                dashed_points.append((int(round(dash_x * scale_x)), y_center_full))
 
-            pred_center = self._advance_prediction(fused_center, running_dx, frame_width)
+            pred_center = self._advance_prediction(fused_center, running_dx, roi_w)
 
         if measured_bottom_half_widths:
             median_hw = float(np.median(measured_bottom_half_widths))
@@ -204,7 +216,7 @@ class BottomUpLaneTracker:
         smoothed_left = self._blend_points(self._last_left_boundary, raw_left_pts)
         smoothed_right = self._blend_points(self._last_right_boundary, raw_right_pts)
 
-        # Update temporal anchor from bottom-most smoothed center point
+        # Update temporal anchor and lane-side memory from bottom-most smoothed center point
         bottom_x = float(smoothed_center[0][0])
         if self._last_anchor_x is None:
             self._last_anchor_x = bottom_x
@@ -213,6 +225,17 @@ class BottomUpLaneTracker:
                 (1.0 - settings.LANE_SMOOTHING_ALPHA) * self._last_anchor_x
                 + settings.LANE_SMOOTHING_ALPHA * bottom_x
             )
+
+        frame_mid = float(frame_width) * 0.5
+        bottom_half_w = max(
+            settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX,
+            float(observations[0].estimated_half_width),
+        )
+        near_border_proximity = float(
+            min(settings.MAX_BORDER_PROXIMITY_METRIC, abs(bottom_x - frame_mid) / bottom_half_w)
+        )
+        if abs(bottom_x - frame_mid) > settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX:
+            self._last_known_lane_side = 1.0 if bottom_x > frame_mid else -1.0
 
         self._last_center_points = smoothed_center
         self._last_left_boundary = smoothed_left
@@ -238,6 +261,8 @@ class BottomUpLaneTracker:
             right_boundary=smoothed_right,
             dashed_points=dashed_points,
             observations=observations,
+            near_border_proximity=near_border_proximity,
+            last_known_lane_side=self._last_known_lane_side,
         )
 
     @staticmethod
@@ -539,7 +564,11 @@ class BottomUpLaneTracker:
         """
         ys = np.array([float(o.y_full) for o in observations], dtype=np.float64)
         xs = np.array([float(o.center_x) for o in observations], dtype=np.float64)
-        ws = np.array([float(o.confidence) for o in observations], dtype=np.float64)
+        base_ws = np.array([float(o.confidence) for o in observations], dtype=np.float64)
+        # Proximity weighting: give bottom/near-field observations stronger fit authority
+        n_obs = len(observations)
+        prog = np.linspace(0.0, 1.0, num=n_obs, dtype=np.float64)
+        ws = base_ws * (1.0 + settings.NEAR_STRIP_FIT_WEIGHT_BOOST * (1.0 - prog))
         half_ws = np.array([float(o.estimated_half_width) for o in observations], dtype=np.float64)
 
         degree = (
@@ -648,6 +677,8 @@ class BottomUpLaneTracker:
                 right_boundary=self._last_right_boundary,
                 dashed_points=[],
                 observations=[],
+                near_border_proximity=0.0,
+                last_known_lane_side=self._last_known_lane_side,
             )
 
         return LaneTrackingResult(
@@ -659,4 +690,6 @@ class BottomUpLaneTracker:
             right_boundary=[],
             dashed_points=[],
             observations=[],
+            near_border_proximity=1.0,
+            last_known_lane_side=self._last_known_lane_side,
         )

@@ -35,40 +35,42 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Metric | Definition | Target |
 | :--- | :--- | :--- |
-| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 30 FPS` |
-| **Latency (ms)** | Mean end-to-end per-frame processing duration. | `<= 33 ms` |
+| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 60 FPS` (achieved `128.5–132.8 FPS`) |
+| **Latency (ms)** | Mean end-to-end per-frame vision processing duration. | `<= 15 ms` (achieved `7.53–7.78 ms`) |
 | **Detection Rate (%)** | Percentage of frames with confident lane lock. | `>= 95%` |
-| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth, jitter-free (`<= 8.0%` on real hairpins; `<= 4.5%` on straights) |
-| **Mean Cross-Track Error (m)** | Average lateral offset from simulated track centerline. | `<= 0.15 m` |
+| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth, jitter-free (`<= 3.5%` with slew limiter) |
+| **Mean Cross-Track Error (m)** | Average lateral offset from simulated track centerline. | `<= 0.10 m` |
 | **Lap Time (s)** | Seconds per full closed-circuit autonomous lap. | `< 60 s` (maximize laps/min) |
-| **Laps Per Minute** | Completed valid laps within the 60-second race window. | `>= 1` (target `>= 2`) |
+| **Laps Per Minute** | Completed valid laps within the 60-second race window. | `>= 1` (target `>= 3–4`) |
 | **Off-Track Violations** | Count of frames where car leaves drivable lane width. | `0` |
 
 ---
 
 ## 3. Simulation Benchmark Results (Multi-Theme Color-Agnostic Proof)
 
-*(Measured via `python scripts/verify_sim_laps.py` — 60-second autonomous race per theme, identical code — Final Audit Run)*
+*(Measured via `python scripts/verify_sim_laps.py` — 60-second autonomous race per theme + off-track recovery check, identical code — Final Upgraded Run)*
 
 | Track Theme | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.089 m** | **0** | **43.2** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.63 s** | **0.089 m** | **0** | **43.4** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.53 s** | **0.090 m** | **0** | **44.1** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.23 s** | **0.065 m** | **0** | **69.2** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **13.27 s** | **0.065 m** | **0** | **70.2** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.27 s** | **0.064 m** | **0** | **72.0** |
+
+- **Off-Track Recovery Verification (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS**
 
 ---
 
 ## 4. Real FPV Video Benchmark Results (`data/`)
 
-*(Final verification via `python scripts/evaluate_video.py` using the calibrated `config/default_profile.json` and full `AutopilotController` — Final Audit Run)*
+*(Final verification via `python scripts/evaluate_video.py` using fast `320px` near-field vision, calibrated `config/default_profile.json`, and full `AutopilotController` + `DrivingStateMachine`)*
 
 | Video File | Frames | Resolution | Direct Lock (%) | Effective Track (%) | Mean Latency (ms) | Avg FPS | Steering Stability (d%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `data/4.mp4` | 818 | `848x478` | **99.1%** | **100.0%** | **20.97 ms** | **47.7** | **4.03%** |
-| `data/5.mp4` | 1501 | `848x478` | **99.4%** | **100.0%** | **18.94 ms** | **52.8** | **5.91%** |
-| `data/6.mp4` | 595 | `848x478` | **100.0%** | **100.0%** | **19.20 ms** | **52.1** | **7.25%** |
-| `data/7.mp4` | 899 | `848x478` | **99.4%** | **100.0%** | **19.46 ms** | **51.4** | **4.94%** |
-| `data/8.mp4` | 1455 | `848x478` | **100.0%** | **100.0%** | **19.23 ms** | **52.0** | **4.81%** |
+| `data/4.mp4` | 818 | `848x478` | **99.6%** | **100.0%** | **7.78 ms** | **128.5** | **1.98%** |
+| `data/5.mp4` | 1501 | `848x478` | **99.9%** | **100.0%** | **7.54 ms** | **132.6** | **2.78%** |
+| `data/6.mp4` | 595 | `848x478` | **100.0%** | **100.0%** | **7.53 ms** | **132.8** | **2.85%** |
+| `data/7.mp4` | 899 | `848x478` | **99.8%** | **100.0%** | **7.64 ms** | **131.0** | **1.48%** |
+| `data/8.mp4` | 1455 | `848x478` | **100.0%** | **100.0%** | **7.55 ms** | **132.5** | **2.02%** |
 
 ---
 
@@ -76,10 +78,11 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Parameter | Calibrated Value | Engineering Rationale |
 | :--- | :---: | :--- |
-| `roi_top_ratio` | `0.55` | Excludes top 55% classroom clutter (desks, projector, spectators' shoes) while preserving full hairpin lookahead. |
-| `adaptive_block_size` | `31` | Wide enough to span thick center dashes without hollowing out markings. |
+| `roi_top_ratio` | `0.55` | Excludes top 55% classroom clutter (desks, projector, spectators' shoes); top 14% of ROI is further masked to keep strict near-to-mid road focus. |
+| `adaptive_block_size` | `31` | Scaled proportionally to `320px` working width to span center dashes cleanly without hollowing out markings. |
 | `adaptive_c_offset` | `12.0` | Rejects mild floor shadows/glare while preserving crisp high-contrast lines on all mat polarities. |
 | `polarity_mode` | `AUTO` | Automatically switches between `DARK_LINES_ON_LIGHT_ROAD` and `LIGHT_LINES_ON_DARK_ROAD` with hysteresis. |
-| `pid_kp` / `pid_ki` / `pid_kd` | `58.0` / `0.2` / `3.5` | Crisp lookahead lane centering (`0.089 m` mean CTE) without oscillation or derivative jitter. |
-| `curvature_ff_gain` | `8.0` | Subtle curve pre-steering assist that avoids early inside-apex corner-cutting. |
-| `max_straight_speed_pct` / `min_curve_speed_pct` | `68.0%` / `28.0%` | Delivers 3 clean laps/minute in simulation with **0 off-track violations** across all 3 track themes. |
+| `pid_kp` / `pid_ki` / `pid_kd` | `58.0` / `0.2` / `3.5` | Tight near-field 70/30 centering (`0.064–0.065 m` mean CTE) stabilized by steering slew-rate limiting. |
+| `curvature_ff_gain` | `8.0` | Smooth curve pre-steering assist paired with slope-rate curve deceleration. |
+| `target_cruise_speed_pct` | `82.0%` | User-adjustable Target / Average Cruise Speed driving **4 clean laps/minute** in simulation with `0` off-track violations. |
+| `max_straight_speed_pct` / `min_curve_speed_pct` | `88.0%` / `32.0%` | Fast straightaway ceiling with automatic hairpin slowdown across all 3 track themes. |

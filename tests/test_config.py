@@ -166,6 +166,8 @@ class TestTunableProfileAndManager:
             {"pid_ki": -0.1},
             {"pid_kd": -2.0},
             {"curvature_ff_gain": -5.0},
+            {"target_cruise_speed_pct": 5.0},
+            {"target_cruise_speed_pct": 120.0},
             {"max_straight_speed_pct": 120.0},
             {"min_curve_speed_pct": 90.0, "max_straight_speed_pct": 60.0},
         ],

@@ -202,3 +202,69 @@ class TestSimCarInterfaceAndAutonomousLaps:
         assert snap.state.laps_completed >= 1
         assert snap.state.elapsed_time_sec < settings.RACE_DURATION_SEC
         assert snap.state.off_track_violations == 0
+
+    def test_off_track_car_recovers_via_reverse_and_resumes_normal_drive(self) -> None:
+        """Verify placing simulated car off-track triggers RECOVERY_REVERSE and re-enters lane.
+
+        Description:
+            Places the simulated RC car outside the right lane boundary angled
+            away from the track, executes closed-loop Vision + Autopilot ticks,
+            and verifies the state machine transitions ``RECOVERY_REVERSE`` ->
+            ``REACQUIRE`` -> returns back on-track (``is_off_track == False``)
+            and resumes ``NORMAL_DRIVE``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+            auto_recovery_enabled=True,
+        )
+
+        sx, sy, syaw = sim.track.get_start_pose()
+        off_y = sy + settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_RECOVERY_TEST_OFFSET_RATIO
+
+        saw_reverse = False
+        saw_reacquire = False
+        reentered_track = False
+        resumed_normal = False
+
+        with sim:
+            snap = sim.set_pose(
+                sx + settings.SIM_RECOVERY_TEST_START_X_M,
+                off_y,
+                syaw + settings.SIM_RECOVERY_TEST_YAW_RAD,
+            )
+            assert snap.state.is_off_track is True
+
+            for _ in range(settings.SIM_RECOVERY_TEST_MAX_STEPS):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=settings.SIM_DT_SEC,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                )
+                if cmd.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE and cmd.speed_pct < 0.0:
+                    saw_reverse = True
+                if cmd.drive_state == settings.DRIVE_STATE_REACQUIRE:
+                    saw_reacquire = True
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=settings.SIM_DT_SEC)
+                if saw_reverse and not snap.state.is_off_track:
+                    reentered_track = True
+                if reentered_track and cmd.drive_state == settings.DRIVE_STATE_NORMAL:
+                    resumed_normal = True
+                    break
+
+        assert saw_reverse is True
+        assert saw_reacquire is True
+        assert reentered_track is True
+        assert resumed_normal is True

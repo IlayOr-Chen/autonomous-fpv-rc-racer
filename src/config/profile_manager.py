@@ -33,6 +33,7 @@ class TunableProfile:
         pid_ki (float): Integral steering gain.
         pid_kd (float): Derivative steering gain.
         curvature_ff_gain (float): Slope/curvature feedforward steering gain.
+        target_cruise_speed_pct (float): Desired average/target cruise speed percentage.
         max_straight_speed_pct (float): Target speed percentage on straightaways.
         min_curve_speed_pct (float): Minimum speed percentage in sharp hairpins.
     """
@@ -45,6 +46,7 @@ class TunableProfile:
     pid_ki: float = settings.DEFAULT_PID_KI
     pid_kd: float = settings.DEFAULT_PID_KD
     curvature_ff_gain: float = settings.DEFAULT_CURVATURE_FF_GAIN
+    target_cruise_speed_pct: float = settings.DEFAULT_TARGET_CRUISE_SPEED_PCT
     max_straight_speed_pct: float = settings.DEFAULT_MAX_STRAIGHT_SPEED_PCT
     min_curve_speed_pct: float = settings.DEFAULT_MIN_CURVE_SPEED_PCT
 
@@ -114,6 +116,16 @@ class TunableProfile:
         ):
             if value < 0.0:
                 raise ValueError(f"{name} must be non-negative, got {value}.")
+
+        if not (
+            settings.MIN_TARGET_CRUISE_SPEED_PCT
+            <= self.target_cruise_speed_pct
+            <= settings.MAX_TARGET_CRUISE_SPEED_PCT
+        ):
+            raise ValueError(
+                f"target_cruise_speed_pct must be in [{settings.MIN_TARGET_CRUISE_SPEED_PCT}, "
+                f"{settings.MAX_TARGET_CRUISE_SPEED_PCT}], got {self.target_cruise_speed_pct}."
+            )
 
         if not (settings.SPEED_PERCENT_MIN <= self.min_curve_speed_pct <= settings.SPEED_PERCENT_MAX):
             raise ValueError(

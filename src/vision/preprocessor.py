@@ -115,13 +115,34 @@ class ColorAgnosticPreprocessor:
         roi_y_start = int(round(height * self._profile.roi_top_ratio))
         roi_y_end = max(roi_y_start + 1, int(round(height * settings.ROI_BOTTOM_MARGIN_RATIO)))
         roi_bgr = frame_bgr[roi_y_start:roi_y_end, 0:width]
+        roi_h = roi_y_end - roi_y_start
+
+        # Resize ROI once to fast working width (e.g. 320px) for <10 ms CPU vision latency
+        work_w = min(width, settings.VISION_WORKING_WIDTH_PX)
+        if work_w < width:
+            work_h = max(
+                settings.VISION_MIN_WORKING_HEIGHT_PX,
+                int(round(float(roi_h) * float(work_w) / float(max(1, width)))),
+            )
+            work_h = min(roi_h, work_h)
+            roi_work_bgr = cv2.resize(roi_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        else:
+            work_h = roi_h
+            roi_work_bgr = roi_bgr
+
+        scale_x = float(width) / float(max(1, work_w))
+        scale_y = float(roi_h) / float(max(1, work_h))
 
         roi_gray_raw = (
-            cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-            if roi_bgr.ndim == settings.BGR_CHANNEL_COUNT
-            else roi_bgr.copy()
+            cv2.cvtColor(roi_work_bgr, cv2.COLOR_BGR2GRAY)
+            if roi_work_bgr.ndim == settings.BGR_CHANNEL_COUNT
+            else roi_work_bgr.copy()
         )
-        blur_k = settings.GAUSSIAN_BLUR_KERNEL_SIZE
+        blur_k = (
+            settings.WORKING_GAUSSIAN_BLUR_KERNEL_SIZE
+            if work_w <= settings.VISION_WORKING_WIDTH_PX
+            else settings.GAUSSIAN_BLUR_KERNEL_SIZE
+        )
         roi_gray = cv2.GaussianBlur(roi_gray_raw, (blur_k, blur_k), 0)
         roi_clahe = self._clahe.apply(roi_gray)
 
@@ -148,6 +169,8 @@ class ColorAgnosticPreprocessor:
             edge_mask=edge_mask,
             detected_polarity=polarity,
             road_luminance=road_luma,
+            scale_x=scale_x,
+            scale_y=scale_y,
         )
 
     def _sample_road_statistics(self, roi_gray: np.ndarray) -> tuple[float, float]:
@@ -397,12 +420,28 @@ class ColorAgnosticPreprocessor:
             working_clahe = cv2.bitwise_not(roi_clahe)
             relative_contrast = roi_gray.astype(np.float32) - road_luma
 
+        # Scale adaptive threshold block size proportionally to working width (always odd)
+        work_w = roi_clahe.shape[1]
+        scaled_block = int(
+            round(
+                float(self._profile.adaptive_block_size)
+                * float(work_w)
+                / float(settings.DEFAULT_FRAME_WIDTH)
+            )
+        )
+        scaled_block = max(
+            settings.MIN_WORKING_ADAPTIVE_BLOCK_SIZE,
+            min(settings.MAX_ADAPTIVE_BLOCK_SIZE, scaled_block),
+        )
+        if scaled_block % 2 == 0:
+            scaled_block += 1
+
         adaptive_mask = cv2.adaptiveThreshold(
             working_clahe,
             settings.BINARY_MASK_MAX_VAL,
             cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
             cv2.THRESH_BINARY_INV,
-            self._profile.adaptive_block_size,
+            scaled_block,
             self._profile.adaptive_c_offset,
         )
 
