@@ -268,3 +268,61 @@ class TestSimCarInterfaceAndAutonomousLaps:
         assert saw_reacquire is True
         assert reentered_track is True
         assert resumed_normal is True
+
+    @pytest.mark.parametrize(
+        "theme_name",
+        [settings.SIM_THEME_WHITE_MAT, settings.SIM_THEME_DARK_ASPHALT],
+    )
+    @pytest.mark.parametrize("border_sign", [-1.0, 1.0], ids=["left_border", "right_border"])
+    def test_border_positioned_car_returns_to_dashed_center_without_riding_border(
+        self,
+        theme_name: str,
+        border_sign: float,
+    ) -> None:
+        """Verify car placed directly on left or right solid border pulls back to center.
+
+        Description:
+            Positions the simulated RC car directly atop either the left or
+            right solid outer road border on both White Mat and Dark Asphalt,
+            engages Autonomous mode, and asserts the car immediately steers
+            inward back onto the dashed center line without riding the edge or
+            leaving the track.
+
+        Args:
+            theme_name (str): Simulator track theme identifier.
+            border_sign (float): ``-1.0`` for left border, ``+1.0`` for right border.
+
+        Returns:
+            None.
+        """
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(theme_name=theme_name)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+            auto_recovery_enabled=True,
+        )
+
+        sx, sy, syaw = sim.track.get_start_pose()
+        border_y = sy + border_sign * settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_BORDER_RIDE_OFFSET_RATIO
+
+        with sim:
+            snap = sim.set_pose(sx + 1.2, border_y, syaw)
+            assert abs(snap.state.cross_track_error_m) > 0.38
+            ctes = []
+            for _ in range(settings.SIM_BORDER_RECOVERY_STEPS):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=settings.SIM_DT_SEC,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                )
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=settings.SIM_DT_SEC)
+                ctes.append(snap.state.cross_track_error_m)
+
+        final_mean_cte = abs(sum(ctes[-20:]) / 20.0)
+        assert final_mean_cte < 0.16
+        assert snap.state.off_track_violations == 0

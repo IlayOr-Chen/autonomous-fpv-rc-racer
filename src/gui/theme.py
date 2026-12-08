@@ -1,10 +1,10 @@
 """Dark futuristic Tesla Autopilot / FSD Mission Control stylesheet and palette.
 
 Description:
-    Centralizes all GUI color hex tokens, Qt layout spacings, custom QPainter
-    gauge geometry constants, and Qt QSS styling rules so every dashboard
-    widget shares a cohesive, high-contrast dark aerospace aesthetic without
-    magic color strings or layout literals scattered across widgets.
+    Centralizes all GUI color hex tokens, compact responsive Qt layout
+    spacings, custom QPainter gauge geometry constants, and Qt QSS styling
+    rules so every dashboard widget shares a cohesive, high-contrast dark
+    aerospace aesthetic without magic color strings or layout literals.
 """
 
 # ==============================================================================
@@ -36,58 +36,59 @@ TEXT_MODE_STOP: str = "#FEF2F2"
 STEERING_SPOKE_COLOR: str = "#CBD5E1"
 
 # ==============================================================================
-# LAYOUT MARGINS, SPACINGS & CUSTOM GAUGE GEOMETRY CONSTANTS
+# COMPACT RESPONSIVE LAYOUT MARGINS, SPACINGS & GAUGE GEOMETRY CONSTANTS
 # ==============================================================================
-WINDOW_MARGIN_PX: int = 12
-WINDOW_SPACING_PX: int = 12
-LEFT_COL_SPACING_PX: int = 10
-BAR_MARGIN_H_PX: int = 10
-BAR_MARGIN_V_PX: int = 8
-BAR_SPACING_PX: int = 8
-VIDEO_FRAME_MARGIN_PX: int = 6
+WINDOW_MARGIN_PX: int = 8
+WINDOW_SPACING_PX: int = 8
+LEFT_COL_SPACING_PX: int = 6
+BAR_MARGIN_H_PX: int = 8
+BAR_MARGIN_V_PX: int = 5
+BAR_SPACING_PX: int = 6
+VIDEO_FRAME_MARGIN_PX: int = 2
 SIDEBAR_RIGHT_MARGIN_PX: int = 4
-SIDEBAR_SPACING_PX: int = 10
-CARD_MARGIN_H_PX: int = 12
-CARD_MARGIN_V_PX: int = 10
-CARD_SPACING_TIGHT_PX: int = 6
-CARD_SPACING_NORMAL_PX: int = 8
-METRIC_GRID_H_SPACING_PX: int = 10
-METRIC_GRID_V_SPACING_PX: int = 6
+SIDEBAR_SPACING_PX: int = 6
+CARD_MARGIN_H_PX: int = 10
+CARD_MARGIN_V_PX: int = 7
+CARD_SPACING_TIGHT_PX: int = 4
+CARD_SPACING_NORMAL_PX: int = 5
+METRIC_GRID_H_SPACING_PX: int = 6
+METRIC_GRID_V_SPACING_PX: int = 4
 METRIC_CELL_MARGIN_H_PX: int = 6
-METRIC_CELL_MARGIN_V_PX: int = 4
-GAUGE_ROW_SPACING_PX: int = 10
+METRIC_CELL_MARGIN_V_PX: int = 3
+GAUGE_ROW_SPACING_PX: int = 8
 POLARITY_COMBO_MIN_CHARS: int = 14
 
-# Custom QPainter steering wheel & speedometer constants
+# Custom QPainter steering wheel & speedometer constants (compact 92px gauges)
 WHEEL_RADIUS_RATIO: float = 0.40
-WHEEL_HALO_PEN_WIDTH_PX: int = 3
-WHEEL_HALO_EXTRA_RADIUS_PX: float = 7.0
-WHEEL_RIM_PEN_WIDTH_PX: int = 9
-WHEEL_SPOKE_PEN_WIDTH_PX: int = 7
-WHEEL_SPOKE_RIM_INSET_PX: float = 4.0
-WHEEL_SPOKE_HUB_OFFSET_PX: float = 12.0
-WHEEL_MARKER_PEN_WIDTH_PX: int = 9
-WHEEL_MARKER_INNER_LEN_PX: float = 7.0
-WHEEL_HUB_RADIUS_PX: float = 16.0
+WHEEL_HALO_PEN_WIDTH_PX: int = 2
+WHEEL_HALO_EXTRA_RADIUS_PX: float = 5.0
+WHEEL_RIM_PEN_WIDTH_PX: int = 7
+WHEEL_SPOKE_PEN_WIDTH_PX: int = 5
+WHEEL_SPOKE_RIM_INSET_PX: float = 3.0
+WHEEL_SPOKE_HUB_OFFSET_PX: float = 9.0
+WHEEL_MARKER_PEN_WIDTH_PX: int = 7
+WHEEL_MARKER_INNER_LEN_PX: float = 5.0
+WHEEL_HUB_RADIUS_PX: float = 11.0
 
-SPEEDO_MARGIN_PX: float = 16.0
+SPEEDO_MARGIN_PX: float = 10.0
 QT_ANGLE_UNIT_SCALE: int = 16
 SPEEDO_START_ANGLE_DEG: int = 210
 SPEEDO_FULL_SPAN_DEG: int = -240
-SPEEDO_ARC_PEN_WIDTH_PX: int = 10
+SPEEDO_ARC_PEN_WIDTH_PX: int = 7
 SPEEDO_HIGH_SPEED_RATIO: float = 0.70
-SPEEDO_VALUE_FONT_PT: int = 18
-SPEEDO_SUBLABEL_FONT_PT: int = 8
+SPEEDO_VALUE_FONT_PT: int = 13
+SPEEDO_SUBLABEL_FONT_PT: int = 7
 SPEEDO_SUBLABEL_Y_RATIO: float = 0.64
-SPEEDO_SUBLABEL_HEIGHT_PX: float = 22.0
+SPEEDO_SUBLABEL_HEIGHT_PX: float = 16.0
 
 
 def build_mission_control_stylesheet() -> str:
     """Build the global PyQt6 QSS stylesheet for the Tesla Mission Control UI.
 
     Description:
-        Styles windows, cards, buttons, Emergency Stop CTA, recording button,
-        combo boxes, checkboxes, scroll areas, and futuristic cyan sliders.
+        Styles windows, cards, sidebar tabs, compact buttons, speed presets,
+        Emergency Stop CTA, recording button, combo boxes, checkboxes, scroll
+        areas, tooltips, and futuristic cyan sliders.
 
     Args:
         None.
@@ -100,39 +101,62 @@ def build_mission_control_stylesheet() -> str:
         background-color: {BG_PRIMARY};
         color: {TEXT_PRIMARY};
         font-family: "Segoe UI", "Inter", "Arial", sans-serif;
-        font-size: 12px;
+        font-size: 11px;
     }}
     QFrame#Card {{
         background-color: {BG_PANEL};
         border: 1px solid {BORDER_SUBTLE};
-        border-radius: 10px;
+        border-radius: 8px;
     }}
     QLabel#SectionTitle {{
         color: {ACCENT_CYAN};
-        font-size: 11px;
+        font-size: 10px;
         font-weight: 700;
-        letter-spacing: 1.2px;
+        letter-spacing: 1.1px;
         background: transparent;
     }}
     QLabel#MetricValue {{
         color: {TEXT_PRIMARY};
-        font-size: 20px;
+        font-size: 16px;
         font-weight: 700;
         background: transparent;
     }}
     QLabel#MetricLabel {{
         color: {TEXT_MUTED};
-        font-size: 10px;
+        font-size: 9px;
         font-weight: 600;
-        letter-spacing: 0.8px;
+        letter-spacing: 0.7px;
         background: transparent;
+    }}
+    QTabWidget::pane {{
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 8px;
+        background-color: {BG_PRIMARY};
+        top: -1px;
+    }}
+    QTabBar::tab {{
+        background-color: {BG_PANEL};
+        color: {TEXT_MUTED};
+        border: 1px solid {BORDER_SUBTLE};
+        border-bottom: none;
+        border-top-left-radius: 6px;
+        border-top-right-radius: 6px;
+        padding: 6px 14px;
+        font-weight: 700;
+        font-size: 11px;
+        margin-right: 3px;
+    }}
+    QTabBar::tab:selected {{
+        background-color: {BG_CARD};
+        color: {ACCENT_CYAN};
+        border-color: {ACCENT_CYAN};
     }}
     QPushButton {{
         background-color: {BG_CARD};
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_SUBTLE};
         border-radius: 6px;
-        padding: 7px 12px;
+        padding: 5px 10px;
         font-weight: 600;
     }}
     QPushButton:hover {{
@@ -141,6 +165,23 @@ def build_mission_control_stylesheet() -> str:
     }}
     QPushButton:pressed {{
         background-color: {BG_BUTTON_PRESSED};
+    }}
+    QPushButton#PresetButton {{
+        background-color: {BG_CARD};
+        border: 1px solid {BORDER_SUBTLE};
+        border-radius: 5px;
+        padding: 4px 4px;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    QPushButton#PresetActiveButton {{
+        background-color: {BG_MODE_AUTO};
+        border: 1px solid {ACCENT_CYAN};
+        border-radius: 5px;
+        color: {TEXT_WHITE};
+        padding: 4px 4px;
+        font-size: 10px;
+        font-weight: 800;
     }}
     QPushButton#ModeAutoButton {{
         background-color: {BG_MODE_AUTO};
@@ -163,12 +204,12 @@ def build_mission_control_stylesheet() -> str:
     QPushButton#EmergencyStopButton {{
         background-color: {ACCENT_RED};
         border: 2px solid {BORDER_ESTOP};
-        border-radius: 8px;
+        border-radius: 7px;
         color: {TEXT_WHITE};
-        font-size: 13px;
+        font-size: 12px;
         font-weight: 800;
-        letter-spacing: 1.0px;
-        padding: 10px 16px;
+        letter-spacing: 0.9px;
+        padding: 7px 14px;
     }}
     QPushButton#EmergencyStopButton:hover {{
         background-color: {ACCENT_RED_DARK};
@@ -177,15 +218,15 @@ def build_mission_control_stylesheet() -> str:
         background-color: {BG_CARD};
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_SUBTLE};
-        border-radius: 6px;
-        padding: 5px 8px;
+        border-radius: 5px;
+        padding: 4px 7px;
     }}
     QComboBox::drop-down {{
         border: none;
-        width: 20px;
+        width: 18px;
     }}
     QCheckBox {{
-        spacing: 6px;
+        spacing: 5px;
         color: {TEXT_PRIMARY};
         background: transparent;
     }}
@@ -201,13 +242,20 @@ def build_mission_control_stylesheet() -> str:
     QSlider::handle:horizontal {{
         background: {TEXT_PRIMARY};
         border: 2px solid {ACCENT_CYAN};
-        width: 14px;
-        height: 14px;
+        width: 13px;
+        height: 13px;
         margin: -5px 0;
         border-radius: 7px;
     }}
     QScrollArea {{
         border: none;
         background: transparent;
+    }}
+    QToolTip {{
+        background-color: {BG_CARD};
+        color: {TEXT_PRIMARY};
+        border: 1px solid {ACCENT_CYAN};
+        padding: 5px 8px;
+        font-size: 11px;
     }}
     """
