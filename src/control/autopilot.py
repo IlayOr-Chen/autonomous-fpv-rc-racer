@@ -12,6 +12,7 @@ from src.config import TunableProfile, settings
 from src.control.models import ControlCommand, ManualInputState
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
+from src.control.state_machine import DrivingStateMachine
 from src.hardware.car_interface import CarInterface
 from src.vision.models import VisionResult
 
@@ -34,15 +35,19 @@ class AutopilotController:
         self,
         profile: Optional[TunableProfile] = None,
         initial_mode: str = settings.MODE_AUTONOMOUS,
+        auto_recovery_enabled: bool = True,
     ) -> None:
-        """Initialize steering PID, adaptive speed scheduler, and mode state.
+        """Initialize steering PID, adaptive speed scheduler, state machine, and mode.
 
         Description:
-            Instantiates sub-controllers and sets the initial operating mode.
+            Instantiates sub-controllers, the 4-state driving supervisor, and
+            sets the initial operating mode.
 
         Args:
             profile (Optional[TunableProfile]): Optional tuning profile.
             initial_mode (str): Starting control mode.
+            auto_recovery_enabled (bool): Permit controlled reverse recovery
+                when off-track or suffering sustained lane loss.
 
         Returns:
             None.
@@ -50,8 +55,12 @@ class AutopilotController:
         self._profile: TunableProfile = profile if profile is not None else TunableProfile()
         self._pid: PIDSteeringController = PIDSteeringController(self._profile)
         self._speed: AdaptiveSpeedController = AdaptiveSpeedController(self._profile)
+        self._fsm: DrivingStateMachine = DrivingStateMachine(
+            auto_recovery_enabled=auto_recovery_enabled
+        )
         self._mode: str = initial_mode
         self._emergency_stopped: bool = initial_mode == settings.MODE_STOPPED
+        self._prev_curvature: Optional[float] = None
 
     @property
     def mode(self) -> str:
@@ -84,6 +93,52 @@ class AutopilotController:
             bool: Emergency stop latch state.
         """
         return self._emergency_stopped
+
+    @property
+    def drive_state(self) -> str:
+        """Return the current autonomous driving state machine state.
+
+        Description:
+            Reports ``NORMAL_DRIVE``, ``STABILIZE``, ``RECOVERY_REVERSE``, or
+            ``REACQUIRE`` for HUD badges and verification tests.
+
+        Args:
+            None.
+
+        Returns:
+            str: Active driving state identifier.
+        """
+        return self._fsm.state
+
+    @property
+    def auto_recovery_enabled(self) -> bool:
+        """Return True if controlled off-track reverse recovery is enabled.
+
+        Description:
+            Proxies the ``DrivingStateMachine`` recovery safety toggle.
+
+        Args:
+            None.
+
+        Returns:
+            bool: Auto-recovery reverse toggle flag.
+        """
+        return self._fsm.auto_recovery_enabled
+
+    def set_auto_recovery_enabled(self, enabled: bool) -> None:
+        """Enable or disable controlled reverse recovery dynamically.
+
+        Description:
+            Used by the Mission Control GUI toggle to opt in/out of reverse
+            recovery on physical RC hardware.
+
+        Args:
+            enabled (bool): New auto-recovery reverse state.
+
+        Returns:
+            None.
+        """
+        self._fsm.auto_recovery_enabled = enabled
 
     def update_profile(self, profile: TunableProfile) -> None:
         """Propagate live parameter updates to steering PID and speed scheduler.
@@ -129,6 +184,8 @@ class AutopilotController:
         self._emergency_stopped = False
         self._mode = mode
         self._pid.reset()
+        self._fsm.reset()
+        self._prev_curvature = None
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -170,6 +227,8 @@ class AutopilotController:
         """
         self._emergency_stopped = True
         self._pid.reset()
+        self._fsm.reset()
+        self._prev_curvature = None
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -198,28 +257,37 @@ class AutopilotController:
             None.
         """
         self._pid.reset()
+        self._fsm.reset()
+        self._prev_curvature = None
 
     def compute_command(
         self,
         vision: Optional[VisionResult],
         dt: float,
         manual_input: Optional[ManualInputState] = None,
+        is_off_track: bool = False,
+        off_track_side: float = 0.0,
     ) -> ControlCommand:
         """Compute the active ``ControlCommand`` for the current frame tick.
 
         Description:
             Highest priority is Emergency Stop (returns neutral stop+center).
             In MANUAL mode, maps keyboard state (`WASD`/Arrows) to wheel and
-            speed. In AUTONOMOUS mode, runs PID + feedforward steering and
-            adaptive cornering speed strictly from ``vision``.
+            speed. In AUTONOMOUS mode, runs PID + feedforward steering,
+            cruise-scaled adaptive speed with slope-rate braking, steering
+            slew-rate limiting, anti-oscillation stabilization, and bounded
+            off-track reverse recovery via ``DrivingStateMachine``.
 
         Args:
             vision (Optional[VisionResult]): Latest vision pipeline result.
             dt (float): Elapsed step duration in seconds.
             manual_input (Optional[ManualInputState]): Active keyboard input.
+            is_off_track (bool): Optional simulator off-track violation flag.
+            off_track_side (float): Optional signed simulator CTE in meters
+                (>0 right of track center, <0 left of track center).
 
         Returns:
-            ControlCommand: Clamped wheel/speed command with diagnostic terms.
+            ControlCommand: Clamped wheel/speed command with state & diagnostics.
         """
         if self._emergency_stopped:
             return ControlCommand(
@@ -228,6 +296,7 @@ class AutopilotController:
                 mode=settings.MODE_STOPPED,
                 emergency_stop=True,
                 allow_reverse=False,
+                drive_state=settings.MODE_STOPPED,
             )
 
         if self._mode == settings.MODE_MANUAL:
@@ -241,29 +310,52 @@ class AutopilotController:
                 mode=settings.MODE_AUTONOMOUS,
                 emergency_stop=False,
                 allow_reverse=False,
+                drive_state=self._fsm.state,
             )
 
-        wheel_pct, p_term, i_term, d_term, ff_term = self._pid.compute(
+        safe_dt = max(settings.PID_MIN_DT_SEC, min(settings.PID_MAX_DT_SEC, float(dt)))
+        curv = float(vision.slope.curvature)
+        slope_rate = (
+            abs(curv - self._prev_curvature) / safe_dt
+            if self._prev_curvature is not None
+            else 0.0
+        )
+        self._prev_curvature = curv
+
+        raw_wheel_pct, p_term, i_term, d_term, ff_term = self._pid.compute(
             lateral_error=vision.slope.lateral_error,
-            curvature=vision.slope.curvature,
+            curvature=curv,
             dt=dt,
         )
-        speed_pct = self._speed.compute(
+        raw_speed_pct = self._speed.compute(
             lateral_error=vision.slope.lateral_error,
-            curvature=vision.slope.curvature,
+            curvature=curv,
             lane_detected=vision.tracking.detected,
             using_turn_memory=vision.tracking.using_turn_memory,
+            slope_rate=slope_rate,
+        )
+        fsm_out = self._fsm.step(
+            raw_wheel_pct=raw_wheel_pct,
+            raw_speed_pct=raw_speed_pct,
+            lateral_error=vision.slope.lateral_error,
+            lane_detected=vision.tracking.detected,
+            using_turn_memory=vision.tracking.using_turn_memory,
+            near_border_proximity=vision.tracking.near_border_proximity,
+            last_known_lane_side=vision.tracking.last_known_lane_side,
+            is_off_track=is_off_track,
+            off_track_side=off_track_side,
         )
         return ControlCommand(
-            wheel_pct=wheel_pct,
-            speed_pct=speed_pct,
+            wheel_pct=fsm_out.wheel_pct,
+            speed_pct=fsm_out.speed_pct,
             mode=settings.MODE_AUTONOMOUS,
             emergency_stop=False,
-            allow_reverse=False,
+            allow_reverse=fsm_out.allow_reverse,
             p_term=p_term,
             i_term=i_term,
             d_term=d_term,
             ff_term=ff_term,
+            drive_state=fsm_out.drive_state,
         )
 
     @staticmethod

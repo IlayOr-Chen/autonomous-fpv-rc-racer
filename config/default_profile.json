@@ -7,6 +7,7 @@
   "pid_ki": 0.2,
   "pid_kd": 3.5,
   "curvature_ff_gain": 8.0,
-  "max_straight_speed_pct": 68.0,
-  "min_curve_speed_pct": 28.0
+  "target_cruise_speed_pct": 82.0,
+  "max_straight_speed_pct": 88.0,
+  "min_curve_speed_pct": 32.0
 }

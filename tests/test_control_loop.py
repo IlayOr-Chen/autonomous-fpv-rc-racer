@@ -15,6 +15,7 @@ from src.config import TunableProfile, settings
 from src.control import (
     AdaptiveSpeedController,
     AutopilotController,
+    DrivingStateMachine,
     ManualInputState,
     PIDSteeringController,
 )
@@ -323,6 +324,156 @@ class TestAdaptiveSpeedController:
         assert memory == pytest.approx(locked * settings.LOW_CONFIDENCE_SPEED_FACTOR)
         assert lost == pytest.approx(settings.LOST_LANE_SPEED_PCT)
         assert 0.0 <= lost <= 100.0
+
+    def test_target_cruise_speed_and_slope_rate_scale_speed_cleanly(self) -> None:
+        """Verify Target Cruise Speed scales straight/turn pace and slope_rate slows entry.
+
+        Description:
+            Compares low, medium, and high ``target_cruise_speed_pct`` settings
+            and confirms rapid curve-entry ``slope_rate`` proactively reduces speed.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        low = AdaptiveSpeedController(
+            TunableProfile(target_cruise_speed_pct=45.0, max_straight_speed_pct=95.0, min_curve_speed_pct=25.0)
+        )
+        mid = AdaptiveSpeedController(
+            TunableProfile(target_cruise_speed_pct=65.0, max_straight_speed_pct=95.0, min_curve_speed_pct=25.0)
+        )
+        high = AdaptiveSpeedController(
+            TunableProfile(target_cruise_speed_pct=90.0, max_straight_speed_pct=95.0, min_curve_speed_pct=25.0)
+        )
+
+        s_low = low.compute(0.0, 0.0)
+        s_mid = mid.compute(0.0, 0.0)
+        s_high = high.compute(0.0, 0.0)
+        assert s_low < s_mid < s_high
+
+        steady_turn = high.compute(0.15, 0.25, slope_rate=0.0)
+        sudden_entry = high.compute(0.15, 0.25, slope_rate=2.5)
+        assert sudden_entry < steady_turn
+
+
+class TestDrivingStateMachine:
+    """Verifies steering slew limiting, oscillation stabilization, and bounded recovery.
+
+    Description:
+        Tests every safety invariant of ``DrivingStateMachine`` deterministically.
+    """
+
+    def test_steering_slew_rate_limiter_caps_single_step_delta(self) -> None:
+        """Verify instantaneous steering jump is capped by STEERING_MAX_SLEW_PER_STEP_PCT.
+
+        Description:
+            Commands full right (100%) from neutral center (50%) and verifies
+            the emitted wheel angle changes by no more than the slew cap.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        out = fsm.step(
+            raw_wheel_pct=100.0,
+            raw_speed_pct=70.0,
+            lateral_error=0.3,
+            lane_detected=True,
+            using_turn_memory=False,
+        )
+        assert out.drive_state == settings.DRIVE_STATE_NORMAL
+        assert out.wheel_pct == pytest.approx(
+            settings.WHEEL_PERCENT_CENTER + settings.STEERING_MAX_SLEW_PER_STEP_PCT
+        )
+
+    def test_oscillation_triggers_stabilize_and_resumes_after_steady_frames(self) -> None:
+        """Verify rapid left-right wobble enters STABILIZE crawl and exits smoothly.
+
+        Description:
+            Feeds alternating left/right steering commands to trigger the
+            oscillation detector, asserts speed drops to ``<= STABILIZE_SPEED_PCT``,
+            and confirms steady centered frames return cleanly to ``NORMAL_DRIVE``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        osc_seq = [62.0, 38.0, 64.0, 36.0, 62.0, 38.0]
+        last_out = None
+        for target_w in osc_seq:
+            last_out = fsm.step(
+                raw_wheel_pct=target_w,
+                raw_speed_pct=80.0,
+                lateral_error=0.2,
+                lane_detected=True,
+                using_turn_memory=False,
+            )
+        assert last_out is not None
+        assert last_out.drive_state == settings.DRIVE_STATE_STABILIZE
+        assert last_out.speed_pct <= settings.STABILIZE_SPEED_PCT
+
+        # Hold calm centered tracking until STABILIZE exits cleanly
+        for _ in range(settings.STABILIZE_STEADY_FRAMES_REQUIRED + 12):
+            last_out = fsm.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=80.0,
+                lateral_error=0.05,
+                lane_detected=True,
+                using_turn_memory=False,
+            )
+        assert last_out.drive_state == settings.DRIVE_STATE_NORMAL
+
+    def test_recovery_reverse_counter_steers_and_respects_retry_limit(self) -> None:
+        """Verify sustained off-track triggers bounded reverse and halts after max retries.
+
+        Description:
+            Simulates persistent off-track excursion to the right (``off_track_side > 0``),
+            verifies ``RECOVERY_REVERSE`` commands negative throttle and right
+            counter-steer (>50%), and confirms the retry ceiling prevents
+            infinite reversing.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        saw_reverse = False
+        reverse_steps = 0
+        last_out = None
+
+        for _ in range(400):
+            last_out = fsm.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=0.0,
+                lateral_error=0.0,
+                lane_detected=False,
+                using_turn_memory=False,
+                is_off_track=True,
+                off_track_side=0.8,
+            )
+            if last_out.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE:
+                saw_reverse = True
+                reverse_steps += 1
+                assert last_out.allow_reverse is True
+                assert last_out.speed_pct < 0.0
+                assert last_out.wheel_pct > settings.WHEEL_PERCENT_CENTER
+
+        assert saw_reverse is True
+        # Bounded retries must stop reversing eventually and hold neutral stop
+        assert reverse_steps <= settings.RECOVERY_MAX_REVERSE_FRAMES * settings.RECOVERY_MAX_RETRIES + 5
+        assert last_out is not None
+        assert last_out.allow_reverse is False
+        assert last_out.speed_pct == pytest.approx(settings.LOST_LANE_SPEED_PCT)
 
 
 class TestAutopilotController:

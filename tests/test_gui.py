@@ -214,13 +214,21 @@ class TestMissionControlGUI:
             assert win.recorder.frames_recorded == 2
             win.toggle_recording()
 
-            # Custom adaptive_block_size must survive slider updates
-            custom = TunableProfile(adaptive_block_size=41)
+            # Custom adaptive_block_size must survive slider updates & Cruise Speed scales cleanly
+            custom = TunableProfile(adaptive_block_size=41, target_cruise_speed_pct=78.0)
             win._tuning_panel.apply_profile(custom)
             win._tuning_panel._kp_slider.setValue(62)
+            win._tuning_panel._cruise_spd_slider.setValue(92)
             built = win._tuning_panel.build_profile()
             assert built.adaptive_block_size == 41
             assert built.pid_kp == pytest.approx(62.0)
+            assert built.target_cruise_speed_pct == pytest.approx(92.0)
+            assert built.max_straight_speed_pct >= 92.0
+
+            # Auto-Recovery Reverse toggle defaults True in Simulation and toggles cleanly
+            assert win.autopilot.auto_recovery_enabled is True
+            win._recovery_chk.setChecked(False)
+            assert win.autopilot.auto_recovery_enabled is False
         finally:
             win.close()
             qapp.processEvents()
@@ -258,6 +266,7 @@ class TestMissionControlGUI:
             assert elapsed < 0.5
             assert win.active_source == settings.SOURCE_LIVE_RC_CAR
             assert win.autopilot.mode == settings.MODE_MANUAL
+            assert win.autopilot.auto_recovery_enabled is False
 
             # Simulate AUTONOMOUS mode with stalled RTSP stream past watchdog timeout
             win.autopilot.set_mode(settings.MODE_AUTONOMOUS)

@@ -31,6 +31,8 @@ class ControlCommand:
         i_term (float): Integral steering contribution (diagnostics).
         d_term (float): Derivative steering contribution (diagnostics).
         ff_term (float): Curvature/slope feedforward steering contribution.
+        drive_state (str): Active autonomous driving state machine state
+            (``NORMAL_DRIVE``, ``STABILIZE``, ``RECOVERY_REVERSE``, or ``REACQUIRE``).
     """
 
     wheel_pct: float
@@ -42,6 +44,7 @@ class ControlCommand:
     i_term: float = 0.0
     d_term: float = 0.0
     ff_term: float = 0.0
+    drive_state: str = settings.DRIVE_STATE_NORMAL
 
 
 @dataclass

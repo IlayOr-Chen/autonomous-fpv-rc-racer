@@ -85,6 +85,17 @@ class TuningPanel(QFrame):
 
         # Scaled integer sliders (mapped deterministically to float parameters)
         dec_scale = settings.SLIDER_DECIMAL_SCALE
+        self._cruise_spd_slider, self._cruise_spd_lbl = self._add_slider(
+            layout,
+            "Target Cruise Speed",
+            settings.SLIDER_CRUISE_SPD_MIN,
+            settings.SLIDER_CRUISE_SPD_MAX,
+            settings.SLIDER_CRUISE_SPD_DEFAULT,
+            lambda v: f"{v}%",
+        )
+        self._cruise_spd_lbl.setStyleSheet(
+            f"color: {theme.ACCENT_YELLOW}; font-size: 12px; font-weight: 800; background: transparent;"
+        )
         self._roi_slider, self._roi_lbl = self._add_slider(
             layout,
             "ROI Horizon",
@@ -247,6 +258,7 @@ class TuningPanel(QFrame):
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
+            self._cruise_spd_slider.setValue(int(round(profile.target_cruise_speed_pct)))
             self._roi_slider.setValue(
                 int(round(profile.roi_top_ratio * settings.PERCENT_SCALE))
             )
@@ -279,7 +291,8 @@ class TuningPanel(QFrame):
         Returns:
             TunableProfile: Validated parameter profile matching current sliders.
         """
-        max_spd = float(self._max_spd_slider.value())
+        cruise_spd = float(self._cruise_spd_slider.value())
+        max_spd = max(cruise_spd, float(self._max_spd_slider.value()))
         min_spd = min(max_spd, float(self._min_spd_slider.value()))
         return TunableProfile(
             roi_top_ratio=float(self._roi_slider.value()) / settings.PERCENT_SCALE,
@@ -290,6 +303,7 @@ class TuningPanel(QFrame):
             pid_ki=float(self._ki_slider.value()) / settings.SLIDER_DECIMAL_SCALE,
             pid_kd=float(self._kd_slider.value()) / settings.SLIDER_DECIMAL_SCALE,
             curvature_ff_gain=float(self._ff_slider.value()),
+            target_cruise_speed_pct=cruise_spd,
             max_straight_speed_pct=max_spd,
             min_curve_speed_pct=min_spd,
         )
@@ -298,8 +312,8 @@ class TuningPanel(QFrame):
         """Emit validated ``profile_changed`` whenever any slider/combo moves.
 
         Description:
-            Respects ``_suppress_emit`` during batch loads and keeps min/max
-            speed sliders consistent.
+            Respects ``_suppress_emit`` during batch loads and keeps min curve,
+            target cruise, and max straight speed sliders consistent.
 
         Args:
             None.
@@ -309,6 +323,10 @@ class TuningPanel(QFrame):
         """
         if self._suppress_emit:
             return
+        if self._cruise_spd_slider.value() > self._max_spd_slider.value():
+            self._suppress_emit = True
+            self._max_spd_slider.setValue(self._cruise_spd_slider.value())
+            self._suppress_emit = False
         if self._min_spd_slider.value() > self._max_spd_slider.value():
             self._suppress_emit = True
             self._min_spd_slider.setValue(self._max_spd_slider.value())

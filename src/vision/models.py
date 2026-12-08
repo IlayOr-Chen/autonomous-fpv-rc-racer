@@ -32,6 +32,8 @@ class PreprocessOutput:
         detected_polarity (str): Resolved polarity mode
             (``DARK_LINES_ON_LIGHT_ROAD`` or ``LIGHT_LINES_ON_DARK_ROAD``).
         road_luminance (float): Median luminance of the bottom-center road patch.
+        scale_x (float): Horizontal scale factor mapping working-ROI pixels back to full frame.
+        scale_y (float): Vertical scale factor mapping working-ROI pixels back to full frame.
     """
 
     roi_y_start: int
@@ -43,6 +45,8 @@ class PreprocessOutput:
     edge_mask: np.ndarray
     detected_polarity: str
     road_luminance: float
+    scale_x: float = 1.0
+    scale_y: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,8 @@ class LaneTrackingResult:
         right_boundary (List[Tuple[int, int]]): Bottom-to-top right lane boundary.
         dashed_points (List[Tuple[int, int]]): Detected center-dash points.
         observations (List[StripObservation]): Raw per-strip matched observations.
+        near_border_proximity (float): Normalized near-field proximity to lane border in [0.0, 1.5].
+        last_known_lane_side (float): Last known lane center direction (-1.0 left, +1.0 right, 0.0 center).
     """
 
     detected: bool
@@ -101,6 +107,8 @@ class LaneTrackingResult:
     right_boundary: List[Tuple[int, int]] = field(default_factory=list)
     dashed_points: List[Tuple[int, int]] = field(default_factory=list)
     observations: List[StripObservation] = field(default_factory=list)
+    near_border_proximity: float = 0.0
+    last_known_lane_side: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -138,9 +146,10 @@ class SlopeAnalysis:
         far_slope (float): Mean ``dx/dy`` slope in the upper lookahead zone.
         curvature (float): Signed normalized curvature in [-1.0, 1.0]
             (<0 curves left, >0 curves right).
-        lateral_error (float): Normalized horizontal offset of the lookahead
-            target from frame center in [-1.0, 1.0].
-        target_point (Tuple[int, int]): Full-frame ``(x, y)`` lookahead reticle point.
+        lateral_error (float): Proximity-weighted horizontal offset in [-1.0, 1.0].
+        target_point (Tuple[int, int]): Full-frame ``(x, y)`` focus reticle point.
+        near_lateral_error (float): Near-field horizontal offset right ahead of the car.
+        mid_lateral_error (float): Mid-near lookahead horizontal offset for curve preview.
     """
 
     segments: List[LaneSegment]
@@ -149,6 +158,8 @@ class SlopeAnalysis:
     curvature: float
     lateral_error: float
     target_point: Tuple[int, int]
+    near_lateral_error: float = 0.0
+    mid_lateral_error: float = 0.0
 
 
 @dataclass

@@ -104,16 +104,39 @@ class SlopeAnalyzer:
             )
         )
 
-        # Lookahead point sits roughly midway up the tracked lane trajectory
-        lookahead_idx = int(
-            round((len(center_pts) - 1) * settings.LOOKAHEAD_POINT_FRACTION)
+        # Proximity-weighted fusion: ~70% near-field anchor + ~30% mid-near curve lookahead
+        max_idx = len(center_pts) - 1
+        near_idx = max(
+            0,
+            min(max_idx, int(round(max_idx * settings.NEAR_ANCHOR_POINT_FRACTION))),
         )
-        lookahead_idx = max(0, min(len(center_pts) - 1, lookahead_idx))
-        target_point: Tuple[int, int] = center_pts[lookahead_idx]
+        mid_idx = max(
+            0,
+            min(max_idx, int(round(max_idx * settings.MID_LOOKAHEAD_POINT_FRACTION))),
+        )
+        focus_idx = max(
+            0,
+            min(max_idx, int(round(max_idx * settings.LOOKAHEAD_POINT_FRACTION))),
+        )
+
+        near_pt = center_pts[near_idx]
+        mid_pt = center_pts[mid_idx]
+        target_point: Tuple[int, int] = center_pts[focus_idx]
 
         half_width = max(1.0, float(frame_width) * 0.5)
+        near_lateral_error = float(
+            np.clip((float(near_pt[0]) - half_width) / half_width, -1.0, 1.0)
+        )
+        mid_lateral_error = float(
+            np.clip((float(mid_pt[0]) - half_width) / half_width, -1.0, 1.0)
+        )
         lateral_error = float(
-            np.clip((float(target_point[0]) - half_width) / half_width, -1.0, 1.0)
+            np.clip(
+                settings.NEAR_FIELD_ERROR_WEIGHT * near_lateral_error
+                + settings.MID_FIELD_ERROR_WEIGHT * mid_lateral_error,
+                -1.0,
+                1.0,
+            )
         )
 
         return SlopeAnalysis(
@@ -123,4 +146,6 @@ class SlopeAnalyzer:
             curvature=curvature,
             lateral_error=lateral_error,
             target_point=target_point,
+            near_lateral_error=near_lateral_error,
+            mid_lateral_error=mid_lateral_error,
         )

@@ -234,6 +234,48 @@ class TestColorAgnosticVisionPipeline:
         with pytest.raises(ValueError):
             pipeline.process(np.array([], dtype=np.uint8))
 
+    def test_near_field_focus_rejects_far_field_false_curve_and_is_fast(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+    ) -> None:
+        """Verify top far-field false markings are masked out and vision runs fast.
+
+        Description:
+            Paints a strong distracting diagonal curve across the upper far-field
+            band of a straight white-mat frame, verifies near-field tracking stays
+            tightly centered (``|lateral_error| < 0.12``), and confirms fast
+            working-width processing latency (``< 25 ms`` even under CI load).
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+
+        Returns:
+            None.
+        """
+        import cv2
+
+        frame = frame_factory(road_luma=215, line_luma=20, curve_shift_px=0.0)
+        h, w = frame.shape[:2]
+        roi_y0 = int(round(h * settings.DEFAULT_ROI_TOP_RATIO))
+        far_band_h = max(4, int(round((h - roi_y0) * settings.FAR_FIELD_IGNORE_TOP_RATIO)))
+        # Draw bold fake diagonal loop strictly inside the ignored far-field top band
+        cv2.line(
+            frame,
+            (int(w * 0.65), roi_y0 + 2),
+            (int(w * 0.95), roi_y0 + far_band_h - 1),
+            (15, 15, 15),
+            12,
+        )
+
+        pipeline = ColorAgnosticVisionPipeline()
+        # Warm-up pass followed by timed pass
+        _ = pipeline.process(frame)
+        result = pipeline.process(frame)
+        assert result.tracking.detected is True
+        assert abs(result.slope.lateral_error) < 0.12
+        assert abs(result.slope.near_lateral_error) < 0.12
+        assert result.processing_ms < 25.0
+
 
 class TestTeslaOverlayRenderer:
     """Verifies Tesla-style AR overlay rendering and bright yellow centerline.

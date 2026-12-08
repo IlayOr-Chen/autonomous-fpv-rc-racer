@@ -149,6 +149,27 @@ class CarKinematics:
         self._speed_mps = 0.0
         self._steer_rad = 0.0
 
+    def set_pose(self, x_m: float, y_m: float, yaw_rad: float) -> None:
+        """Place the simulated vehicle at an explicit world pose with zero velocity.
+
+        Description:
+            Enables deterministic off-track recovery tests and interactive
+            scenario placement without altering the track geometry.
+
+        Args:
+            x_m (float): Target world x-coordinate in meters.
+            y_m (float): Target world y-coordinate in meters.
+            yaw_rad (float): Target heading angle in radians.
+
+        Returns:
+            None.
+        """
+        self._x_m = float(x_m)
+        self._y_m = float(y_m)
+        self._yaw_rad = float(yaw_rad)
+        self._speed_mps = 0.0
+        self._steer_rad = 0.0
+
     def step(
         self,
         wheel_pct: float,
