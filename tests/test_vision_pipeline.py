@@ -276,6 +276,106 @@ class TestColorAgnosticVisionPipeline:
         assert abs(result.slope.near_lateral_error) < 0.12
         assert result.processing_ms < 25.0
 
+    @pytest.mark.parametrize(
+        ("road_luma", "line_luma", "floor_luma"),
+        [(220, 20, 75), (38, 238, 165)],
+        ids=["white_mat", "dark_asphalt"],
+    )
+    def test_dashed_vs_solid_classification_and_border_rejection(
+        self,
+        road_luma: int,
+        line_luma: int,
+        floor_luma: int,
+    ) -> None:
+        """Verify center dashes are separated from solid borders and edges push target inward.
+
+        Description:
+            Constructs color-agnostic frames with off-track floor outside the
+            mat on both White Mat and Dark Asphalt themes:
+              1. Centered car: ``dashed_points`` lock strictly onto center dashes.
+              2. Car sitting on the LEFT solid border: tracker rejects the solid
+                 border as center and shifts trajectory INWARD to the RIGHT.
+              3. Car sitting on the RIGHT solid border: tracker rejects the solid
+                 border as center and shifts trajectory INWARD to the LEFT.
+
+        Args:
+            road_luma (int): Road mat surface intensity.
+            line_luma (int): Lane marking intensity.
+            floor_luma (int): Surrounding off-track floor intensity.
+
+        Returns:
+            None.
+        """
+        import cv2
+
+        def _make_mat_frame(shift_px: float) -> np.ndarray:
+            """Render a synthetic mat frame with off-track floor outside both borders.
+
+            Description:
+                Shifts the entire lane horizontally by ``shift_px`` so tests can
+                position either solid border directly at image center.
+
+            Args:
+                shift_px (float): Horizontal displacement of lane center in pixels.
+
+            Returns:
+                np.ndarray: 640x480 synthetic BGR frame.
+            """
+            w, h = 640, 480
+            horizon_y = h // 2
+            img = np.full((h, w, 3), 130, dtype=np.uint8)
+            img[horizon_y:, :] = (floor_luma, floor_luma, floor_luma)
+
+            ys = np.linspace(h - 1, horizon_y + 10, 60)
+            cx0 = w * 0.5 + shift_px
+            mat_left = []
+            mat_right = []
+            left_pts = []
+            right_pts = []
+            center_pts = []
+            for idx, yv in enumerate(ys):
+                t = float(idx) / 59.0
+                hw = (w * 0.32) * (1.0 - t) + (w * 0.14) * t
+                margin = 26.0 * (1.0 - 0.5 * t)
+                yi = int(round(yv))
+                mat_left.append((int(round(cx0 - hw - margin)), yi))
+                mat_right.append((int(round(cx0 + hw + margin)), yi))
+                left_pts.append((int(round(cx0 - hw)), yi))
+                right_pts.append((int(round(cx0 + hw)), yi))
+                center_pts.append((int(round(cx0)), yi))
+
+            poly = np.array(mat_left + list(reversed(mat_right)), dtype=np.int32)
+            cv2.fillPoly(img, [poly], (road_luma, road_luma, road_luma))
+
+            col = (line_luma, line_luma, line_luma)
+            cv2.polylines(img, [np.array(left_pts, dtype=np.int32)], False, col, 7, cv2.LINE_AA)
+            cv2.polylines(img, [np.array(right_pts, dtype=np.int32)], False, col, 7, cv2.LINE_AA)
+            for s in range(0, len(center_pts) - 4, 9):
+                seg = np.array(center_pts[s : s + 4], dtype=np.int32)
+                cv2.polylines(img, [seg], False, col, 8, cv2.LINE_AA)
+            return img
+
+        # 1. Centered: dashed_points stay strictly near center (never on outer borders)
+        pipe_center = ColorAgnosticVisionPipeline()
+        res_center = pipe_center.process(_make_mat_frame(0.0))
+        assert res_center.tracking.detected is True
+        assert len(res_center.tracking.dashed_points) >= 1
+        assert all(abs(px - 320) < 55 for px, _ in res_center.tracking.dashed_points)
+
+        # 2. Car sitting right on the LEFT solid border (lane shifted right by +180 px):
+        #    Must NOT ride the border; yellow target shifts RIGHT (+lateral_error)
+        pipe_left = ColorAgnosticVisionPipeline()
+        res_left = pipe_left.process(_make_mat_frame(+180.0))
+        assert res_left.tracking.detected is True
+        assert res_left.slope.lateral_error > 0.12
+
+        # 3. Car sitting right on the RIGHT solid border (lane shifted left by -180 px):
+        #    Must NOT ride the border; yellow target shifts LEFT (-lateral_error)
+        pipe_right = ColorAgnosticVisionPipeline()
+        res_right = pipe_right.process(_make_mat_frame(-180.0))
+        assert res_right.tracking.detected is True
+        assert res_right.slope.lateral_error < -0.12
+
 
 class TestTeslaOverlayRenderer:
     """Verifies Tesla-style AR overlay rendering and bright yellow centerline.

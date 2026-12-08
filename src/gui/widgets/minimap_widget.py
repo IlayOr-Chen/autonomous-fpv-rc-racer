@@ -54,7 +54,7 @@ class MiniMapWidget(QFrame):
 
         self._image_label = QLabel("Active in Simulation Mode")
         self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        size = settings.SIM_MINIMAP_SIZE_PX
+        size = settings.GUI_MINIMAP_DISPLAY_SIZE_PX
         self._image_label.setFixedSize(size, size)
         self._image_label.setStyleSheet(
             f"background-color: {theme.BG_CARD}; border: 1px solid {theme.BORDER_SUBTLE}; "

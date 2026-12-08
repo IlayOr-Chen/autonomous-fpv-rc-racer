@@ -66,17 +66,15 @@ class TelemetryPanel(QFrame):
         badge_row.addWidget(self._rec_badge, stretch=1)
         layout.addLayout(badge_row)
 
-        # Metric grid
+        # Compact 2x2 metric grid so Tab 1 fits cleanly without vertical overflow
         grid = QGridLayout()
         grid.setHorizontalSpacing(theme.METRIC_GRID_H_SPACING_PX)
         grid.setVerticalSpacing(theme.METRIC_GRID_V_SPACING_PX)
 
         self._timer_val = self._add_metric(grid, 0, 0, "RACE TIMER", "60.0 s")
-        self._laps_val = self._add_metric(grid, 0, 1, "LAPS", "0")
+        self._laps_val = self._add_metric(grid, 0, 1, "LAPS / BEST", "0  (--)")
         self._fps_val = self._add_metric(grid, 1, 0, "FPS / LATENCY", "0.0 / 0.0ms")
-        self._offtrack_val = self._add_metric(grid, 1, 1, "OFF-TRACK", "0")
-        self._polarity_val = self._add_metric(grid, 2, 0, "POLARITY", "AUTO")
-        self._best_lap_val = self._add_metric(grid, 2, 1, "BEST LAP", "--")
+        self._offtrack_val = self._add_metric(grid, 1, 1, "OFF-TRACK / POL", "0  |  AUTO")
 
         layout.addLayout(grid)
         self.update_badges(mode=settings.MODE_AUTONOMOUS, is_recording=False)
@@ -221,10 +219,7 @@ class TelemetryPanel(QFrame):
             None.
         """
         self._timer_val.setText(f"{remaining_sec:4.1f} s")
-        self._laps_val.setText(str(laps))
+        best_str = f"{best_lap_sec:4.2f}s" if best_lap_sec and best_lap_sec > 0.0 else "--"
+        self._laps_val.setText(f"{laps}  ({best_str})")
         self._fps_val.setText(f"{fps:4.1f} / {latency_ms:4.1f}ms")
-        self._polarity_val.setText(polarity_text)
-        self._offtrack_val.setText(str(off_track_count))
-        self._best_lap_val.setText(
-            f"{best_lap_sec:4.2f} s" if best_lap_sec and best_lap_sec > 0.0 else "--"
-        )
+        self._offtrack_val.setText(f"{off_track_count}  |  {polarity_text}")

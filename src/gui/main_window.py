@@ -15,7 +15,7 @@ from typing import Optional
 import cv2
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
-from PyQt6.QtGui import QCloseEvent, QImage, QKeyEvent, QPixmap
+from PyQt6.QtGui import QCloseEvent, QImage, QKeyEvent, QPixmap, QResizeEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -27,6 +27,8 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -35,6 +37,7 @@ from src.config import ProfileManager, TunableProfile, settings
 from src.control import AutopilotController, ControlCommand, ManualInputState
 from src.gui import theme
 from src.gui.widgets import (
+    MasterSpeedPanel,
     MiniMapWidget,
     SteeringWheelGaugeWidget,
     TelemetryPanel,
@@ -202,6 +205,10 @@ class MissionControlWindow(QMainWindow):
             settings.GUI_MIN_WINDOW_WIDTH,
             settings.GUI_MIN_WINDOW_HEIGHT,
         )
+        self.resize(
+            settings.GUI_DEFAULT_WINDOW_WIDTH,
+            settings.GUI_DEFAULT_WINDOW_HEIGHT,
+        )
         self.setStyleSheet(theme.build_mission_control_stylesheet())
 
         central = QWidget()
@@ -216,14 +223,15 @@ class MissionControlWindow(QMainWindow):
         main_layout.setSpacing(theme.WINDOW_SPACING_PX)
 
         # ======================================================================
-        # LEFT PRIMARY VIEWPORT & CONTROL DECK
+        # LEFT PRIMARY VIEWPORT & CONTROL DECK (~72% WIDTH)
         # ======================================================================
         left_col = QVBoxLayout()
         left_col.setSpacing(theme.LEFT_COL_SPACING_PX)
 
-        # Top Source & Theme / Video / RTSP Bar
+        # Top Source & Theme / Video / RTSP Bar (compact fixed height)
         source_card = QFrame()
         source_card.setObjectName("Card")
+        source_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         source_layout = QHBoxLayout(source_card)
         source_layout.setContentsMargins(
             theme.BAR_MARGIN_H_PX,
@@ -253,10 +261,12 @@ class MissionControlWindow(QMainWindow):
         self._connect_live_btn = QPushButton("Reconnect")
         self._connect_live_btn.clicked.connect(self._reconnect_live_rc)
 
-        self._horizon_chk = QCheckBox("ROI Horizon")
+        self._horizon_chk = QCheckBox("Horizon")
         self._horizon_chk.setChecked(True)
-        self._debug_chk = QCheckBox("CV Debug Mask")
+        self._horizon_chk.setToolTip("Show or hide the ROI horizon crop line on the FPV feed.")
+        self._debug_chk = QCheckBox("CV Mask")
         self._debug_chk.setChecked(True)
+        self._debug_chk.setToolTip("Show or hide the Picture-in-Picture computer vision mask.")
 
         source_layout.addWidget(src_lbl)
         source_layout.addWidget(self._source_combo)
@@ -267,11 +277,12 @@ class MissionControlWindow(QMainWindow):
         source_layout.addStretch(1)
         source_layout.addWidget(self._horizon_chk)
         source_layout.addWidget(self._debug_chk)
-        left_col.addWidget(source_card)
+        left_col.addWidget(source_card, stretch=0)
 
-        # Live FPV AR Video Display
+        # Live FPV AR Video Display (expands to fill all remaining center space cleanly)
         video_frame = QFrame()
         video_frame.setObjectName("Card")
+        video_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         video_box = QVBoxLayout(video_frame)
         video_box.setContentsMargins(
             theme.VIDEO_FRAME_MARGIN_PX,
@@ -285,15 +296,20 @@ class MissionControlWindow(QMainWindow):
             settings.GUI_VIDEO_MIN_WIDTH,
             settings.GUI_VIDEO_MIN_HEIGHT,
         )
+        self._video_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Ignored,
+        )
         self._video_label.setStyleSheet(
             f"background-color: {theme.BG_VIEWPORT}; border-radius: 6px;"
         )
         video_box.addWidget(self._video_label, stretch=1)
         left_col.addWidget(video_frame, stretch=1)
 
-        # Playback, Driving Mode, Recording & Emergency Stop Deck
+        # Playback, Driving Mode, Recording & Emergency Stop Deck (ALWAYS 100% visible)
         action_card = QFrame()
         action_card.setObjectName("Card")
+        action_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         action_vbox = QVBoxLayout(action_card)
         action_vbox.setContentsMargins(
             theme.BAR_MARGIN_H_PX,
@@ -309,15 +325,18 @@ class MissionControlWindow(QMainWindow):
         self._mode_btn.clicked.connect(self.toggle_driving_mode)
         self._play_pause_btn = QPushButton("Pause")
         self._play_pause_btn.clicked.connect(self.toggle_play_pause)
-        self._step_btn = QPushButton("Step Frame")
+        self._step_btn = QPushButton("Step")
         self._step_btn.clicked.connect(self.step_single_frame)
-        self._loop_chk = QCheckBox("Loop Video")
+        self._loop_chk = QCheckBox("Loop")
         self._loop_chk.setChecked(True)
         self._loop_chk.toggled.connect(self._on_loop_toggled)
-        self._replay_btn = QPushButton("Replay / Reset")
+        self._replay_btn = QPushButton("Reset")
         self._replay_btn.clicked.connect(self.replay_or_reset)
         self._recovery_chk = QCheckBox("Auto-Recovery Reverse")
         self._recovery_chk.setChecked(True)
+        self._recovery_chk.setToolTip(
+            "Automatically reverse and counter-steer back onto the lane if the car drifts off-track."
+        )
         self._recovery_chk.toggled.connect(self._on_recovery_toggled)
 
         row1.addWidget(self._mode_btn)
@@ -348,41 +367,70 @@ class MissionControlWindow(QMainWindow):
             "Keys: W/A/S/D or Arrows (Manual) | M (Auto/Manual) | SPACE / ESC (Emergency Stop)"
         )
         self._status_bar_lbl.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; font-size: 11px; background: transparent;"
+            f"color: {theme.TEXT_MUTED}; font-size: 10px; background: transparent;"
         )
         action_vbox.addWidget(self._status_bar_lbl)
-        left_col.addWidget(action_card)
+        left_col.addWidget(action_card, stretch=0)
 
-        main_layout.addLayout(left_col, stretch=1)
+        main_layout.addLayout(left_col, stretch=settings.GUI_LEFT_DECK_STRETCH)
 
         # ======================================================================
-        # RIGHT TELEMETRY & TUNING SIDEBAR (SCROLLABLE)
+        # RIGHT 2-TAB SIDEBAR (~28% WIDTH — CLEAN KISS CONTROL + ADVANCED TUNING)
         # ======================================================================
-        sidebar_scroll = QScrollArea()
-        sidebar_scroll.setWidgetResizable(True)
-        sidebar_scroll.setFixedWidth(settings.GUI_SIDEBAR_WIDTH)
-        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._sidebar_tabs = QTabWidget()
+        self._sidebar_tabs.setMinimumWidth(settings.GUI_SIDEBAR_MIN_WIDTH)
+        self._sidebar_tabs.setMaximumWidth(settings.GUI_SIDEBAR_MAX_WIDTH)
 
-        sidebar_container = QWidget()
-        sidebar_layout = QVBoxLayout(sidebar_container)
-        sidebar_layout.setContentsMargins(0, 0, theme.SIDEBAR_RIGHT_MARGIN_PX, 0)
-        sidebar_layout.setSpacing(theme.SIDEBAR_SPACING_PX)
+        # --- TAB 1: Control (Default — Zero Scrollbars, Always Fully Visible) ---
+        control_tab = QWidget()
+        control_layout = QVBoxLayout(control_tab)
+        control_layout.setContentsMargins(
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+        )
+        control_layout.setSpacing(theme.SIDEBAR_SPACING_PX)
 
+        self._minimap_widget = MiniMapWidget()
         self._telemetry_panel = TelemetryPanel()
         self._gauge_widget = SteeringWheelGaugeWidget()
-        self._minimap_widget = MiniMapWidget()
+        self._master_speed_panel = MasterSpeedPanel(
+            initial_speed_pct=self._profile.target_cruise_speed_pct
+        )
+        self._master_speed_panel.master_speed_changed.connect(self._on_master_speed_changed)
+
+        control_layout.addWidget(self._minimap_widget)
+        control_layout.addWidget(self._telemetry_panel)
+        control_layout.addWidget(self._gauge_widget)
+        control_layout.addWidget(self._master_speed_panel)
+        control_layout.addStretch(1)
+
+        # --- TAB 2: Advanced Tuning (Engineers / Calibration with Tooltips) ---
+        tuning_scroll = QScrollArea()
+        tuning_scroll.setWidgetResizable(True)
+        tuning_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        tuning_container = QWidget()
+        tuning_layout = QVBoxLayout(tuning_container)
+        tuning_layout.setContentsMargins(
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+            theme.BAR_SPACING_PX,
+        )
+        tuning_layout.setSpacing(theme.SIDEBAR_SPACING_PX)
+
         self._tuning_panel = TuningPanel(initial_profile=self._profile)
         self._tuning_panel.profile_changed.connect(self._on_profile_changed)
         self._tuning_panel.status_message.connect(self._set_status)
+        tuning_layout.addWidget(self._tuning_panel)
+        tuning_layout.addStretch(1)
+        tuning_scroll.setWidget(tuning_container)
 
-        sidebar_layout.addWidget(self._telemetry_panel)
-        sidebar_layout.addWidget(self._gauge_widget)
-        sidebar_layout.addWidget(self._minimap_widget)
-        sidebar_layout.addWidget(self._tuning_panel)
-        sidebar_layout.addStretch(1)
-
-        sidebar_scroll.setWidget(sidebar_container)
-        main_layout.addWidget(sidebar_scroll)
+        self._sidebar_tabs.addTab(control_tab, "Control")
+        self._sidebar_tabs.addTab(tuning_scroll, "Advanced Tuning")
+        main_layout.addWidget(self._sidebar_tabs, stretch=settings.GUI_SIDEBAR_STRETCH)
 
     # ==========================================================================
     # SOURCE & PLAYBACK ORCHESTRATION
@@ -922,16 +970,7 @@ class MissionControlWindow(QMainWindow):
                 elapsed_time_sec=elapsed_for_csv,
             )
 
-        rgb = cv2.cvtColor(overlay_frame, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
-        pix = QPixmap.fromImage(qimg).scaled(
-            self._video_label.width(),
-            self._video_label.height(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.FastTransformation,
-        )
-        self._video_label.setPixmap(pix)
+        self._render_pixmap_to_label(overlay_frame)
 
         self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
         pol_short = (
@@ -1127,11 +1166,58 @@ class MissionControlWindow(QMainWindow):
         state_str = "ENABLED" if enabled else "DISABLED"
         self._set_status(f"Auto-Recovery Reverse {state_str}")
 
+    def _render_pixmap_to_label(self, frame_bgr: np.ndarray) -> None:
+        """Scale and render a BGR NumPy frame cleanly into ``_video_label``.
+
+        Description:
+            Preserves aspect ratio while filling the available viewport without
+            forcing layout expansion or clipping neighboring controls.
+
+        Args:
+            frame_bgr (np.ndarray): BGR uint8 frame to display.
+
+        Returns:
+            None.
+        """
+        target_w = max(1, self._video_label.width())
+        target_h = max(1, self._video_label.height())
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        pix = QPixmap.fromImage(qimg).scaled(
+            target_w,
+            target_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        self._video_label.setPixmap(pix)
+
+    def _on_master_speed_changed(self, speed_pct: int) -> None:
+        """Scale cruise, straight, and curve speeds proportionally from Tab 1's slider.
+
+        Description:
+            Delegates proportional speed scaling to ``TuningPanel.apply_master_speed``
+            so both tabs and the live ``AutopilotController`` stay 100% synchronized.
+
+        Args:
+            speed_pct (int): Selected Master Drive Speed percentage in [20, 100]%.
+
+        Returns:
+            None.
+        """
+        updated = self._tuning_panel.apply_master_speed(float(speed_pct))
+        self._set_status(
+            f"Drive Speed set to {speed_pct}% "
+            f"(Straight max {updated.max_straight_speed_pct:.0f}%, "
+            f"Curve min {updated.min_curve_speed_pct:.0f}%)"
+        )
+
     def _on_profile_changed(self, profile: TunableProfile) -> None:
         """Propagate live tuning slider changes immediately to vision & control.
 
         Description:
-            Updates both ``ColorAgnosticVisionPipeline`` and ``AutopilotController``.
+            Updates ``ColorAgnosticVisionPipeline``, ``AutopilotController``,
+            and keeps Tab 1's ``MasterSpeedPanel`` synced cleanly.
 
         Args:
             profile (TunableProfile): Validated parameter profile from ``TuningPanel``.
@@ -1142,6 +1228,10 @@ class MissionControlWindow(QMainWindow):
         self._profile = profile
         self._vision.update_profile(profile)
         self._autopilot.update_profile(profile)
+        self._master_speed_panel.set_master_speed(
+            int(round(profile.target_cruise_speed_pct)),
+            emit=False,
+        )
 
     def _update_source_controls_visibility(self) -> None:
         """Show only the contextual controls relevant to the active source.
@@ -1279,6 +1369,23 @@ class MissionControlWindow(QMainWindow):
             return True
 
         return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Rescale active FPV frame cleanly whenever the user resizes or maximizes.
+
+        Description:
+            Ensures the FPV viewport expands immediately when entering full-screen
+            or maximized laptop display modes without waiting for the next frame.
+
+        Args:
+            event (QResizeEvent): Qt window resize event.
+
+        Returns:
+            None.
+        """
+        super().resizeEvent(event)
+        if self._last_overlay_frame is not None:
+            self._render_pixmap_to_label(self._last_overlay_frame)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Cleanly halt timers, finalize recordings, and safely stop RC car on exit.
