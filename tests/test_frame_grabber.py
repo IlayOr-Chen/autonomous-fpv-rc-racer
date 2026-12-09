@@ -350,6 +350,69 @@ class TestLatestFrameGrabber:
 
         assert second_cap.released is True
 
+    def test_low_latency_grab_retrieve_returns_newest_frame_and_valid_frame_age_ms(self) -> None:
+        """Verify LatestFrameGrabber uses grab/retrieve, returns newest frame, and exposes frame_age_ms.
+
+        input: none
+        output: None
+        """
+        class _GrabRetrieveCapture(MockFastCapture):
+            """Mock capture implementing separate grab() and retrieve() methods.
+
+            input: none
+            output: initialized grab/retrieve capture mock
+            """
+
+            def __init__(self) -> None:
+                """Initialize grab counter and cached frame slot.
+
+                input: none
+                output: None
+                """
+                super().__init__(opened=True, frame_delay_sec=0.002)
+                self.grab_calls: int = 0
+                self._cached: Optional[np.ndarray] = None
+
+            def grab(self) -> bool:
+                """Advance the simulated stream by one frame without decoding.
+
+                input: none
+                output: True when next frame is ready
+                """
+                self.grab_calls += 1
+                ok, frame = super().read()
+                self._cached = frame if ok else None
+                return ok
+
+            def retrieve(self) -> Tuple[bool, Optional[np.ndarray]]:
+                """Return the most recently grabbed frame buffer.
+
+                input: none
+                output: tuple of (success, frame)
+                """
+                return (self._cached is not None, self._cached)
+
+        cap = _GrabRetrieveCapture()
+        grabber = LatestFrameGrabber(
+            source="rtsp://low-latency-test",
+            capture_factory=lambda _s: cap,
+            poll_sleep_sec=0.001,
+        )
+        assert grabber.start(blocking=True) is True
+        try:
+            deadline = time.monotonic() + 1.0
+            while grabber.frames_grabbed < 8 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            pkt = grabber.read_latest(copy=True)
+            assert pkt is not None
+            assert cap.grab_calls >= 8
+            assert pkt.frame_id >= 8
+            assert 0.0 <= pkt.frame_age_ms < 500.0
+            assert 0.0 <= grabber.frame_age_ms < 500.0
+            assert grabber.capture_interval_ms >= 0.0
+        finally:
+            grabber.stop()
+
 
 class TestVideoFilePlayer:
     """Tests local video playback controls (Play, Pause, Step, Replay, Loop).

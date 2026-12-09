@@ -13,6 +13,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import queue
 import threading
 from typing import IO, Optional, Tuple
 
@@ -81,6 +82,8 @@ class RaceRecorder:
         self._frame_size: Optional[Tuple[int, int]] = None
         self._fps: float = settings.DEFAULT_VIDEO_FPS
         self._frame_count: int = 0
+        self._write_queue: Optional[queue.Queue[Optional[Tuple[np.ndarray, np.ndarray]]]] = None
+        self._writer_thread: Optional[threading.Thread] = None
 
     @property
     def is_recording(self) -> bool:
@@ -221,6 +224,18 @@ class RaceRecorder:
             self._frame_size = (frame_width, frame_height)
             self._fps = safe_fps
             self._frame_count = 0
+            write_q: queue.Queue[Optional[Tuple[np.ndarray, np.ndarray]]] = queue.Queue(
+                maxsize=settings.RECORDER_QUEUE_MAX_FRAMES
+            )
+            writer_t = threading.Thread(
+                target=self._writer_loop,
+                args=(write_q, raw_writer, overlay_writer),
+                name="RaceRecorderWriter",
+                daemon=True,
+            )
+            writer_t.start()
+            self._write_queue = write_q
+            self._writer_thread = writer_t
             self._paths = RecordingSessionPaths(
                 raw_video_path=raw_path,
                 overlay_video_path=overlay_path,
@@ -256,6 +271,7 @@ class RaceRecorder:
                 or self._overlay_writer is None
                 or self._csv_writer is None
                 or self._frame_size is None
+                or self._write_queue is None
             ):
                 return False
 
@@ -268,8 +284,11 @@ class RaceRecorder:
             else:
                 timestamp_sec = float(frame_idx) / self._fps
 
-            self._raw_writer.write(raw_ready)
-            self._overlay_writer.write(overlay_ready)
+            try:
+                self._write_queue.put_nowait((raw_ready.copy(), overlay_ready.copy()))
+            except queue.Full:
+                return False
+
             self._csv_writer.writerow(
                 [
                     f"{timestamp_sec:.3f}",
@@ -368,19 +387,40 @@ class RaceRecorder:
             counter += 1
         return candidate
 
-    def _close_locked(self) -> None:
-        """Release VideoWriters and close CSV file while holding ``self._lock``.
+    @staticmethod
+    def _writer_loop(
+        write_queue: "queue.Queue[Optional[Tuple[np.ndarray, np.ndarray]]]",
+        raw_writer: cv2.VideoWriter,
+        overlay_writer: cv2.VideoWriter,
+    ) -> None:
+        """Consume queued raw/overlay frame pairs and encode them to MP4 off the UI thread.
 
-        Description:
-            Internal cleanup helper guaranteeing MP4 trailers and CSV buffers
-            are flushed to disk even after exceptions.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: write_queue (Queue), raw_writer (cv2.VideoWriter), overlay_writer (cv2.VideoWriter)
+        output: None
         """
+        while True:
+            item = write_queue.get()
+            try:
+                if item is None:
+                    return
+                raw_frame, overlay_frame = item
+                raw_writer.write(raw_frame)
+                overlay_writer.write(overlay_frame)
+            finally:
+                write_queue.task_done()
+
+    def _close_locked(self) -> None:
+        """Drain background writer queue, release VideoWriters, and close CSV files.
+
+        input: none
+        output: None
+        """
+        self._is_recording = False
+        if self._write_queue is not None and self._writer_thread is not None:
+            self._write_queue.put(None)
+            self._writer_thread.join()
+            self._write_queue = None
+            self._writer_thread = None
         if self._raw_writer is not None:
             self._raw_writer.release()
             self._raw_writer = None
@@ -401,7 +441,6 @@ class RaceRecorder:
                 self._diag_file.close()
             self._diag_file = None
             self._diag_writer = None
-        self._is_recording = False
 
     @staticmethod
     def _ensure_frame_size(

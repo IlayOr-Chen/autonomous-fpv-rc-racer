@@ -205,11 +205,19 @@ class HybridStanleyPurePursuitController:
             wheelbase_eff = settings.SIM_CAR_WHEELBASE_M * k_pp
             pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
 
-        # Gate Pure Pursuit subtly when near dashes are completely straight (prevents far-curve pull)
+        # Adaptive Pure Pursuit blend: zero on dead-straightaways, smoothly scaled up on curves
+        curve_demand = min(
+            1.0,
+            max(abs(near_eff), abs(far_eff), abs(d_psi))
+            / max(settings.EPSILON_SAFE_DIV, settings.ADAPTIVE_PP_CURVATURE_SCALE),
+        )
+        adaptive_pp = settings.ADAPTIVE_PP_MIN_BLEND + curve_demand * (
+            settings.ADAPTIVE_PP_MAX_BLEND - settings.ADAPTIVE_PP_MIN_BLEND
+        )
         pp_weight = (
-            settings.STEERING_HYBRID_PP_BLEND
+            adaptive_pp
             if (near_eff != 0.0 or lat_eff != 0.0)
-            else settings.STEERING_HYBRID_PP_BLEND * settings.STANLEY_FAR_SLOPE_WEIGHT
+            else adaptive_pp * settings.STANLEY_FAR_SLOPE_WEIGHT
         )
         near_weight = 1.0 - pp_weight
         blended_rad = near_weight * near_dom_rad + pp_weight * pure_pursuit_rad

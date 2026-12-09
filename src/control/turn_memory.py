@@ -193,8 +193,10 @@ class TurnMemoryPlanner:
             else:
                 self._candidate_streak = 0
 
-        # 2. Exit TURN_MEMORY_ACTIVE ONLY when >=2 straight aligned dashes reappear in central corridor
+        # 2. Exit TURN_MEMORY_ACTIVE when >=2 aligned dashes reappear in central corridor
+        #    OR car has rotated past apex so dashes are already on the inside of the turn
         if self._buffered_turn is not None:
+            turn_dir = self._buffered_turn.direction
             aligned_exit = (
                 detected
                 and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES
@@ -202,6 +204,19 @@ class TurnMemoryPlanner:
                 and abs(tip_x) <= settings.TURN_MEMORY_EXIT_CORRIDOR_NORM
                 and abs(psi_near) <= settings.TURN_MEMORY_EXIT_MAX_SLOPE_RAD
                 and abs(psi_far) <= settings.TURN_MEMORY_UPCOMING_SLOPE_RAD
+            )
+            overshot_inside = (
+                self._executing
+                and detected
+                and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES
+                and (lat * float(turn_dir)) <= -settings.TURN_MEMORY_EXIT_MAX_LATERAL
+            )
+            rich_center_lock = (
+                self._executing
+                and detected
+                and num_dashes >= settings.STRAIGHT_HIGH_SPEED_MIN_DASHES
+                and abs(lat) <= settings.TURN_MEMORY_EXIT_CORRIDOR_NORM
+                and abs(psi_near) < settings.FULL_LOCK_SHARP_SLOPE_RAD
             )
             if aligned_exit:
                 self._exit_aligned_streak += 1
@@ -214,18 +229,30 @@ class TurnMemoryPlanner:
                         upcoming_turn=None,
                         active_direction=0,
                     )
+            elif overshot_inside or rich_center_lock:
+                # Yield blind override cleanly back to closed-loop tracking; keep turn queued
+                self._executing = False
+                self._exec_elapsed_sec = 0.0
+                self._exit_aligned_streak = 0
             else:
                 self._exit_aligned_streak = 0
 
-        # 3. Engage & HOLD TRUE 100% FULL LOCK when dashes drop to 0-1 OR exit extreme side edge
+        # 3. Engage & HOLD TRUE 100% FULL LOCK when dashes drop to 0-1 OR sparse edge-exit occurs
         sparse_or_lost = (not detected) or (num_dashes < settings.TURN_MEMORY_EXIT_MIN_DASHES)
-        edge_exiting = (
-            self._buffered_turn is not None
-            and (
-                (self._buffered_turn.direction > 0 and (tip_x >= settings.TURN_MEMORY_ACTIVE_EDGE_NORM or psi_near >= settings.FULL_LOCK_SHARP_SLOPE_RAD))
-                or (self._buffered_turn.direction < 0 and (tip_x <= -settings.TURN_MEMORY_ACTIVE_EDGE_NORM or psi_near <= -settings.FULL_LOCK_SHARP_SLOPE_RAD))
+        edge_exiting = False
+        if self._buffered_turn is not None:
+            turn_dir = float(self._buffered_turn.direction)
+            sparse_edge = (
+                num_dashes <= settings.TURN_MEMORY_EXIT_MIN_DASHES
+                and (tip_x * turn_dir) >= settings.TURN_MEMORY_ACTIVE_EDGE_NORM
+                and (lat * turn_dir) >= settings.TURN_MEMORY_EXIT_MAX_LATERAL
             )
-        )
+            acute_near_turn = (
+                (psi_near * turn_dir) >= settings.FULL_LOCK_SHARP_SLOPE_RAD
+                and (lat * turn_dir) >= settings.TURN_MEMORY_EXIT_MAX_LATERAL
+            )
+            edge_exiting = sparse_edge or acute_near_turn
+
         if self._buffered_turn is not None and (sparse_or_lost or edge_exiting or self._executing):
             # Once latched into active execution, HOLD full lock until central exit dashes reappear!
             self._executing = True

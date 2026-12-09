@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from src.config import TunableProfile, settings
+from src.vision.boundary_observer import RoadBoundaryObserver
 from src.vision.lane_filter import TemporalLaneFilter
 from src.vision.lane_tracker import BottomUpLaneTracker
 from src.vision.models import PreprocessOutput, VisionResult
@@ -116,6 +117,11 @@ class ColorAgnosticVisionPipeline:
             frame_width=width,
             camera_center_offset_pct=self._profile.camera_center_offset_pct,
         )
+        boundary = RoadBoundaryObserver.observe(
+            pre=pre,
+            frame_width=width,
+            camera_center_offset_pct=self._profile.camera_center_offset_pct,
+        )
         raw_slope = SlopeAnalyzer.analyze(
             tracking=raw_tracking,
             frame_width=width,
@@ -142,6 +148,7 @@ class ColorAgnosticVisionPipeline:
             slope=slope,
             debug_mask=debug_mask,
             processing_ms=elapsed_ms,
+            boundary=boundary,
         )
 
     @staticmethod

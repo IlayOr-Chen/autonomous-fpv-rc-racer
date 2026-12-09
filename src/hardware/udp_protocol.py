@@ -179,22 +179,13 @@ class UDPProtocol:
         cls,
         speed_pct: float,
         allow_reverse: bool = False,
+        throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD,
+        throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV,
     ) -> int:
-        """Convert normalized speed percentage to hardware Byte 10 throttle.
+        """Convert normalized speed percentage to hardware Byte 10 throttle using calibrated motor floors.
 
-        Description:
-            Maps 0% to ``THROTTLE_BYTE_STOP`` (0x80). Positive percentages in
-            (0, 100]% map linearly across [``THROTTLE_BYTE_MIN_FWD``,
-            ``THROTTLE_BYTE_MAX_FWD``] so small speed values overcome motor
-            deadband cleanly. Negative percentages map to reverse only when
-            ``allow_reverse=True``; otherwise they clamp to stop (0x80).
-
-        Args:
-            speed_pct (float): Desired speed percentage.
-            allow_reverse (bool): Permit negative speed values for manual reverse.
-
-        Returns:
-            int: Clamped hardware throttle byte.
+        input: speed_pct (float), allow_reverse (bool), throttle_min_move_fwd (int), throttle_min_move_rev (int)
+        output: clamped hardware throttle byte integer
         """
         lower_pct = (
             settings.SPEED_PERCENT_MIN_REVERSE
@@ -211,25 +202,34 @@ class UDPProtocol:
         if clamped == settings.SPEED_PERCENT_MIN:
             return settings.THROTTLE_BYTE_STOP
 
+        min_fwd = cls.clamp_int(
+            throttle_min_move_fwd,
+            settings.THROTTLE_FLOOR_FWD_MIN_BYTE,
+            settings.THROTTLE_BYTE_MAX_FWD,
+        )
         if clamped > settings.SPEED_PERCENT_MIN:
             ratio = clamped / settings.SPEED_PERCENT_MAX
-            fwd_span = settings.THROTTLE_BYTE_MAX_FWD - settings.THROTTLE_BYTE_MIN_FWD
-            raw_byte = int(round(settings.THROTTLE_BYTE_MIN_FWD + ratio * fwd_span))
+            fwd_span = settings.THROTTLE_BYTE_MAX_FWD - min_fwd
+            raw_byte = int(round(min_fwd + ratio * fwd_span))
             return cls.clamp_int(
                 raw_byte,
-                settings.THROTTLE_BYTE_MIN_FWD,
+                min_fwd,
                 settings.THROTTLE_BYTE_MAX_FWD,
             )
 
-        # Reverse branch: map (-0, -100] -> [THROTTLE_BYTE_MIN_REV, THROTTLE_BYTE_MAX_REV]
-        # overcoming static motor friction immediately (symmetric with forward mapping)
+        # Reverse branch: map (-0, -100] -> [min_rev, THROTTLE_BYTE_MAX_REV]
+        min_rev = cls.clamp_int(
+            throttle_min_move_rev,
+            settings.THROTTLE_BYTE_MAX_REV,
+            settings.THROTTLE_FLOOR_REV_MAX_BYTE,
+        )
         rev_ratio = abs(clamped) / abs(settings.SPEED_PERCENT_MIN_REVERSE)
-        rev_span = settings.THROTTLE_BYTE_MIN_REV - settings.THROTTLE_BYTE_MAX_REV
-        raw_byte = int(round(settings.THROTTLE_BYTE_MIN_REV - rev_ratio * rev_span))
+        rev_span = min_rev - settings.THROTTLE_BYTE_MAX_REV
+        raw_byte = int(round(min_rev - rev_ratio * rev_span))
         return cls.clamp_int(
             raw_byte,
             settings.THROTTLE_BYTE_MAX_REV,
-            settings.THROTTLE_BYTE_MIN_REV,
+            min_rev,
         )
 
     @classmethod
@@ -282,10 +282,12 @@ class UDPProtocol:
         steering_trim: int = settings.DEFAULT_STEERING_TRIM,
         invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
         steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
+        throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD,
+        throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV,
     ) -> bytes:
         """Build a 16-byte UDP control packet from normalized wheel/speed values.
 
-        input: wheel_pct (float), speed_pct (float), allow_reverse (bool), steering_trim (int), invert_steering (bool), steering_max_range (int)
+        input: wheel_pct (float), speed_pct (float), allow_reverse (bool), steering_trim (int), invert_steering (bool), steering_max_range (int), throttle_min_move_fwd (int), throttle_min_move_rev (int)
         output: encoded 16-byte UDP packet bytes with valid XOR checksum
         """
         steer_byte = cls.wheel_pct_to_byte(
@@ -294,7 +296,12 @@ class UDPProtocol:
             invert_steering=invert_steering,
             steering_max_range=steering_max_range,
         )
-        throttle_byte = cls.speed_pct_to_byte(speed_pct, allow_reverse=allow_reverse)
+        throttle_byte = cls.speed_pct_to_byte(
+            speed_pct,
+            allow_reverse=allow_reverse,
+            throttle_min_move_fwd=throttle_min_move_fwd,
+            throttle_min_move_rev=throttle_min_move_rev,
+        )
         return cls.build_packet_from_bytes(
             steer_byte,
             throttle_byte,

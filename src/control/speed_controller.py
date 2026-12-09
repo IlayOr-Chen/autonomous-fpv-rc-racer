@@ -50,6 +50,8 @@ class AdaptiveSpeedController:
         self._speed_state: str = settings.SPEED_STATE_STRAIGHT
         self._straight_streak: int = 0
         self._last_commanded_speed: Optional[float] = None
+        self._brake_pulse_frames: int = 0
+        self._prev_turn_queued: bool = False
 
     @property
     def last_speed_state(self) -> str:
@@ -70,6 +72,8 @@ class AdaptiveSpeedController:
         self._speed_state = settings.SPEED_STATE_STRAIGHT
         self._straight_streak = 0
         self._last_commanded_speed = None
+        self._brake_pulse_frames = 0
+        self._prev_turn_queued = False
 
     @property
     def last_corner_phase(self) -> str:
@@ -310,10 +314,13 @@ class AdaptiveSpeedController:
         curvature_delta: float = 0.0,
         missed_time_sec: float = 0.0,
         in_recovery: bool = False,
+        num_dashes: int = settings.STRAIGHT_HIGH_SPEED_MIN_DASHES,
+        turn_queued: bool = False,
+        turn_executing: bool = False,
     ) -> Tuple[float, str, str]:
-        """Compute preview-governed target speed with hysteresis, asymmetric slew, and anti-stall floor.
+        """Compute preview-governed target speed with early high-speed braking and safe corner cap.
 
-        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool)
+        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool), num_dashes (int), turn_queued (bool), turn_executing (bool)
         output: tuple of (commanded_speed_pct, corner_phase, speed_state)
         """
         safe_dt = max(
@@ -336,6 +343,36 @@ class AdaptiveSpeedController:
         effective_max_spd = min(self._profile.max_straight_speed_pct, cruise_top)
         effective_min_spd = min(effective_max_spd, self._profile.min_curve_speed_pct)
 
+        # Speed-adaptive earlier braking margin when DRIVE SPEED > 50%
+        if self._profile.target_cruise_speed_pct > settings.HIGH_SPEED_THRESHOLD_PCT:
+            hi_span = max(
+                settings.EPSILON_SAFE_DIV,
+                settings.MAX_TARGET_CRUISE_SPEED_PCT - settings.HIGH_SPEED_THRESHOLD_PCT,
+            )
+            hi_frac = min(
+                1.0,
+                (self._profile.target_cruise_speed_pct - settings.HIGH_SPEED_THRESHOLD_PCT)
+                / hi_span,
+            )
+            early_scale = 1.0 - hi_frac * (1.0 - settings.HIGH_SPEED_EARLY_BRAKE_MIN_SCALE)
+        else:
+            early_scale = 1.0
+
+        eff_bend_approach = settings.SPEED_BEND_APPROACH_THRESHOLD * early_scale
+        eff_far_approach = settings.SPEED_FAR_ERR_APPROACH_THRESHOLD * early_scale
+        eff_far_slope_brake = settings.BRAKE_ENTRY_FAR_SLOPE_RAD * early_scale
+
+        # Optional brief active brake pulse when entering a newly queued sharp turn from high speed
+        turn_active_now = bool(turn_queued or turn_executing)
+        if (
+            turn_active_now
+            and not self._prev_turn_queued
+            and self._last_commanded_speed is not None
+            and self._last_commanded_speed >= settings.PRE_TURN_BRAKE_PULSE_SPEED_TRIGGER_PCT
+        ):
+            self._brake_pulse_frames = settings.PRE_TURN_BRAKE_PULSE_FRAMES
+        self._prev_turn_queued = turn_active_now
+
         # 1. Evaluate base Slow-In/Fast-Out speed & phase
         base_speed, phase = self.compute_with_phase(
             lateral_error=near_error,
@@ -355,17 +392,22 @@ class AdaptiveSpeedController:
             and (missed_s > settings.BRIEF_LOSS_CRAWL_MAX_SEC)
         )
         is_turning = (
-            abs_near >= settings.SPEED_TURNING_SLOPE_THRESHOLD
+            turn_executing
+            or abs_near >= settings.SPEED_TURNING_SLOPE_THRESHOLD
             or steer_mag >= settings.SPEED_TURNING_STEER_RATIO_THRESHOLD
         )
         is_approaching = (
-            bend_mag >= settings.SPEED_BEND_APPROACH_THRESHOLD
-            or e_far_mag >= settings.SPEED_FAR_ERR_APPROACH_THRESHOLD
-            or abs_far >= settings.BRAKE_ENTRY_FAR_SLOPE_RAD
+            turn_queued
+            or bend_mag >= eff_bend_approach
+            or e_far_mag >= eff_far_approach
+            or abs_far >= eff_far_slope_brake
         )
         is_calm_straight = (
             lane_detected
             and not in_recovery
+            and not turn_active_now
+            and num_dashes >= settings.STRAIGHT_HIGH_SPEED_MIN_DASHES
+            and abs_near < settings.STRAIGHT_MAX_SLOPE_RAD
             and bend_mag <= settings.SPEED_STRAIGHT_MAX_BEND
             and e_near_mag <= settings.SPEED_STRAIGHT_MAX_NEAR_ERR
             and e_far_mag <= settings.SPEED_STRAIGHT_MAX_FAR_ERR
@@ -404,20 +446,35 @@ class AdaptiveSpeedController:
         preview_target = effective_max_spd - preview_demand * (
             effective_max_spd - effective_min_spd
         )
+        safe_corner_cap = min(
+            effective_max_spd,
+            max(effective_min_spd, settings.MAX_SAFE_CORNER_SPEED_PCT),
+        )
 
         if self._speed_state == settings.SPEED_STATE_STRAIGHT:
             target_speed = max(base_speed, preview_target)
+            if num_dashes < settings.STRAIGHT_HIGH_SPEED_MIN_DASHES:
+                target_speed = min(target_speed, self._profile.target_cruise_speed_pct)
         elif self._speed_state == settings.SPEED_STATE_APPROACHING_TURN:
             approach_cap = effective_min_spd + settings.SPEED_APPROACH_CAP_FRACTION * (
                 effective_max_spd - effective_min_spd
             )
-            target_speed = min(base_speed, preview_target, approach_cap)
+            target_speed = min(base_speed, preview_target, approach_cap, safe_corner_cap)
             if phase == settings.CORNER_PHASE_STRAIGHT:
                 phase = settings.CORNER_PHASE_BRAKE_ENTRY
         elif self._speed_state == settings.SPEED_STATE_TURNING:
-            target_speed = min(base_speed, preview_target)
+            target_speed = min(base_speed, preview_target, safe_corner_cap)
         else:
             target_speed = settings.LOST_LANE_SPEED_PCT
+
+        brake_pulse_active = False
+        if self._brake_pulse_frames > 0 and turn_active_now:
+            self._brake_pulse_frames -= 1
+            brake_pulse_active = True
+            target_speed = min(target_speed, settings.PRE_TURN_BRAKE_PULSE_SPEED_PCT)
+            phase = settings.CORNER_PHASE_BRAKE_ENTRY
+        elif not turn_active_now:
+            self._brake_pulse_frames = 0
 
         # 4. Confidence speed governor + brief gap crawl floor (prevents stutter on dash gaps)
         if not lane_detected and not using_turn_memory:
@@ -437,7 +494,8 @@ class AdaptiveSpeedController:
 
         # 5. High-steering-lock anti-stall floor (overcomes front-tire scrub at full lock)
         if (
-            target_speed > settings.SPEED_PERCENT_MIN
+            not brake_pulse_active
+            and target_speed > settings.SPEED_PERCENT_MIN
             and conf_val >= settings.ANTI_STALL_MIN_CONFIDENCE
             and steer_mag >= settings.ANTI_STALL_STEER_THRESHOLD_RATIO
         ):
@@ -454,8 +512,13 @@ class AdaptiveSpeedController:
             min(settings.SPEED_PERCENT_MAX, float(target_speed)),
         )
 
-        # 6. Asymmetric speed rate limiting (rapid deceleration, gradual acceleration)
-        if self._last_commanded_speed is None or target_speed <= settings.SPEED_PERCENT_MIN:
+        # 6. Asymmetric speed rate limiting (instant cut on Turn Queue/brake pulse, gradual accel)
+        if (
+            self._last_commanded_speed is None
+            or target_speed <= settings.SPEED_PERCENT_MIN
+            or brake_pulse_active
+            or (turn_active_now and target_speed < self._last_commanded_speed)
+        ):
             slewed_speed = target_speed
         elif target_speed < self._last_commanded_speed:
             max_drop = settings.SPEED_MAX_DECEL_PCT_PER_SEC * safe_dt

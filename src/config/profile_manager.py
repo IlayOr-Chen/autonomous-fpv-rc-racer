@@ -60,9 +60,20 @@ class TunableProfile:
     pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
     steering_trim: int = settings.DEFAULT_STEERING_TRIM
     steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
+    throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD
+    throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
     camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
     invert_steering: bool = settings.DEFAULT_INVERT_STEERING
     system_latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS
+
+    @property
+    def roi_horizon_ratio(self) -> float:
+        """Return calibrated vertical horizon cutoff ratio matching ``roi_top_ratio``.
+
+        input: none
+        output: normalized horizon cutoff ratio in [MIN_ROI_TOP_RATIO, MAX_ROI_TOP_RATIO]
+        """
+        return self.roi_top_ratio
 
     def __post_init__(self) -> None:
         """Validate and sanitize all parameter bounds after initialization.
@@ -179,6 +190,26 @@ class TunableProfile:
             )
 
         if not (
+            settings.THROTTLE_FLOOR_FWD_MIN_BYTE
+            <= self.throttle_min_move_fwd
+            <= settings.THROTTLE_FLOOR_FWD_MAX_BYTE
+        ):
+            raise ValueError(
+                f"throttle_min_move_fwd must be in [{settings.THROTTLE_FLOOR_FWD_MIN_BYTE}, "
+                f"{settings.THROTTLE_FLOOR_FWD_MAX_BYTE}], got {self.throttle_min_move_fwd}."
+            )
+
+        if not (
+            settings.THROTTLE_FLOOR_REV_MIN_BYTE
+            <= self.throttle_min_move_rev
+            <= settings.THROTTLE_FLOOR_REV_MAX_BYTE
+        ):
+            raise ValueError(
+                f"throttle_min_move_rev must be in [{settings.THROTTLE_FLOOR_REV_MIN_BYTE}, "
+                f"{settings.THROTTLE_FLOOR_REV_MAX_BYTE}], got {self.throttle_min_move_rev}."
+            )
+
+        if not (
             settings.MIN_CAMERA_CENTER_OFFSET_PCT
             <= self.camera_center_offset_pct
             <= settings.MAX_CAMERA_CENTER_OFFSET_PCT
@@ -229,10 +260,13 @@ class TunableProfile:
             TunableProfile: Validated profile instance.
         """
         defaults = cls().to_dict()
-        unknown_keys = set(raw.keys()) - set(defaults.keys())
+        normalized = dict(raw)
+        if "roi_horizon_ratio" in normalized and "roi_top_ratio" not in normalized:
+            normalized["roi_top_ratio"] = normalized.pop("roi_horizon_ratio")
+        unknown_keys = set(normalized.keys()) - set(defaults.keys())
         if unknown_keys:
             raise ValueError(f"Unknown profile keys: {sorted(unknown_keys)}")
-        merged = {**defaults, **raw}
+        merged = {**defaults, **normalized}
         return cls(**merged)
 
 

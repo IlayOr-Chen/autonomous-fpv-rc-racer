@@ -51,6 +51,7 @@ class ControlCommand:
     speed_state: str = settings.SPEED_STATE_STRAIGHT
     upcoming_turn_label: str = ""
     turn_memory_active: bool = False
+    control_tier: str = settings.CONTROL_TIER_DASHED_TRACK
 
 
 @dataclass

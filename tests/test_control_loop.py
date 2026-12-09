@@ -1246,3 +1246,479 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         assert out_exit.drive_state == settings.DRIVE_STATE_NORMAL
         assert out_exit.allow_reverse is False
         assert out_exit.speed_pct > 0.0
+
+    @pytest.mark.parametrize("turn_dir", [-1, 1], ids=["sharp_left_90", "sharp_right_90"])
+    def test_sharp_90_turn_queues_and_holds_true_full_lock_on_dash_dropout(
+        self,
+        turn_dir: int,
+    ) -> None:
+        """Verify 90-degree turn queues in TurnMemoryPlanner and commands TRUE 0%/100% full lock.
+
+        input: turn_dir (int -1 for left, +1 for right)
+        output: None
+        """
+        import numpy as np
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        tip_x = 580 if turn_dir > 0 else 60
+        mid_x = 460 if turn_dir > 0 else 180
+        near_x = 360 if turn_dir > 0 else 280
+
+        approach_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(near_x, 440), (mid_x, 380), (tip_x, 330)],
+                dashed_points=[(near_x, 440), (mid_x, 380), (tip_x, 330)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((near_x, 440), (mid_x, 380), 1.5 * turn_dir, 56.0 * turn_dir)],
+                near_slope=0.30 * turn_dir,
+                far_slope=0.88 * turn_dir,
+                curvature=0.75 * turn_dir,
+                lateral_error=0.12 * turn_dir,
+                target_point=(mid_x, 380),
+                bend_metric=0.65,
+                curvature_delta=0.58 * turn_dir,
+                cross_track_error_m=0.08 * turn_dir,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        for _ in range(settings.TURN_MEMORY_CONFIRM_FRAMES + 1):
+            autopilot.compute_command(approach_vision, dt=0.033)
+        assert autopilot.upcoming_turn is not None
+        assert autopilot.upcoming_turn.direction == turn_dir
+
+        # Dashes leave narrow camera FOV mid-90-deg turn -> instant TRUE 0% or 100% full lock held!
+        lost_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 372),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        for _ in range(8):
+            cmd = autopilot.compute_command(lost_vision, dt=0.033)
+            assert cmd.turn_memory_active is True
+            if turn_dir < 0:
+                assert cmd.wheel_pct <= 5.0
+            else:
+                assert cmd.wheel_pct >= 95.0
+
+    def test_noisy_straight_dashes_stay_locked_within_47_to_53_percent(self) -> None:
+        """Verify straight-line anti-drift EMA lock keeps noisy straight wheel inside [47%, 53%].
+
+        input: none
+        output: None
+        """
+        import numpy as np
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        noise_pattern = (-0.025, 0.022, -0.018, 0.028, -0.024, 0.019, -0.015, 0.021, -0.020, 0.017)
+
+        for idx, jitter in enumerate(noise_pattern):
+            cx = int(round(320.0 + jitter * 180.0))
+            vision = VisionResult(
+                frame_width=640,
+                frame_height=480,
+                roi_y_start=264,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=210.0,
+                tracking=LaneTrackingResult(
+                    detected=True,
+                    using_turn_memory=False,
+                    confidence=0.95,
+                    center_points=[(cx, 445), (320, 385), (320, 330)],
+                    dashed_points=[(cx, 445), (320, 385), (320, 330)],
+                ),
+                slope=SlopeAnalysis(
+                    segments=[LaneSegment((cx, 445), (320, 385), 0.0, 0.0)],
+                    near_slope=jitter * 1.1,
+                    far_slope=jitter * 0.8,
+                    curvature=jitter * 0.5,
+                    lateral_error=jitter,
+                    target_point=(320, 385),
+                    near_lateral_error=jitter,
+                    far_lateral_error=jitter * 0.5,
+                    bend_metric=abs(jitter),
+                    cross_track_error_m=jitter * 0.25,
+                ),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+            )
+            cmd = autopilot.compute_command(vision, dt=0.033)
+            assert 47.0 <= cmd.wheel_pct <= 53.0, f"Step {idx}: wheel={cmd.wheel_pct:.2f}% drifted!"
+
+    def test_high_speed_early_braking_and_safe_corner_cap(self) -> None:
+        """Verify Turbo 100% triggers earlier turn braking, brake pulse, and safe corner speed cap.
+
+        input: none
+        output: None
+        """
+        cruise, max_s, min_c = compute_master_scaled_speeds(100.0)
+        turbo_profile = TunableProfile(
+            target_cruise_speed_pct=cruise,
+            max_straight_speed_pct=max_s,
+            min_curve_speed_pct=min_c,
+        )
+        normal_cruise, normal_max, normal_min = compute_master_scaled_speeds(45.0)
+        normal_profile = TunableProfile(
+            target_cruise_speed_pct=normal_cruise,
+            max_straight_speed_pct=normal_max,
+            min_curve_speed_pct=normal_min,
+        )
+        spd_turbo = AdaptiveSpeedController(profile=turbo_profile)
+        spd_normal = AdaptiveSpeedController(profile=normal_profile)
+
+        # Build high straightaway speed with >=3 dashes
+        for _ in range(10):
+            s_hi, _, st_hi = spd_turbo.compute_preview_speed(
+                near_error=0.0,
+                far_error=0.0,
+                bend_metric=0.0,
+                steering_ratio=0.0,
+                confidence=0.95,
+                dt=0.05,
+                lane_detected=True,
+                num_dashes=4,
+            )
+        assert st_hi == settings.SPEED_STATE_STRAIGHT
+        assert s_hi >= 90.0
+
+        # Moderate upcoming bend triggers early APPROACHING_TURN at Turbo speed while staying STRAIGHT at 45%
+        _, _, turbo_early_state = spd_turbo.compute_preview_speed(
+            near_error=0.02,
+            far_error=0.05,
+            bend_metric=0.20,
+            steering_ratio=0.05,
+            confidence=0.95,
+            dt=0.05,
+            lane_detected=True,
+            num_dashes=4,
+        )
+        _, _, normal_same_state = spd_normal.compute_preview_speed(
+            near_error=0.02,
+            far_error=0.05,
+            bend_metric=0.20,
+            steering_ratio=0.05,
+            confidence=0.95,
+            dt=0.05,
+            lane_detected=True,
+            num_dashes=4,
+        )
+        assert turbo_early_state == settings.SPEED_STATE_APPROACHING_TURN
+        assert normal_same_state == settings.SPEED_STATE_STRAIGHT
+
+        # Turn Queue trigger from high speed engages immediate brake pulse + safe corner cap
+        s_pulse, _, _ = spd_turbo.compute_preview_speed(
+            near_error=0.05,
+            far_error=0.45,
+            bend_metric=0.65,
+            steering_ratio=0.25,
+            confidence=0.90,
+            dt=0.033,
+            lane_detected=True,
+            num_dashes=3,
+            turn_queued=True,
+        )
+        assert s_pulse <= settings.PRE_TURN_BRAKE_PULSE_SPEED_PCT + 1.0
+        for _ in range(settings.PRE_TURN_BRAKE_PULSE_FRAMES + 2):
+            s_corner, _, _ = spd_turbo.compute_preview_speed(
+                near_error=0.15,
+                far_error=0.45,
+                bend_metric=0.65,
+                steering_ratio=0.75,
+                confidence=0.90,
+                dt=0.033,
+                near_slope=0.55,
+                lane_detected=True,
+                num_dashes=2,
+                turn_queued=True,
+            )
+        assert s_corner <= max(turbo_profile.min_curve_speed_pct, settings.MAX_SAFE_CORNER_SPEED_PCT) + 0.5
+
+    @pytest.mark.parametrize("turn_dir", [-1, 1], ids=["left_guardrail_turn", "right_guardrail_turn"])
+    def test_boundary_guided_turn_holds_remembered_direction_and_reaches_full_lock(
+        self,
+        turn_dir: int,
+    ) -> None:
+        """Verify Tier-2 BOUNDARY_GUIDED_TURN steers decisively away from solid wall up to full lock without flipping.
+
+        input: turn_dir (int -1 for left, +1 for right)
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        tip_x = 580 if turn_dir > 0 else 60
+        mid_x = 460 if turn_dir > 0 else 180
+        near_x = 360 if turn_dir > 0 else 280
+
+        # 1. Queue upcoming turn while dashes are visible
+        approach_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(near_x, 440), (mid_x, 380), (tip_x, 330)],
+                dashed_points=[(near_x, 440), (mid_x, 380), (tip_x, 330)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((near_x, 440), (mid_x, 380), 1.4 * turn_dir, 54.0 * turn_dir)],
+                near_slope=0.25 * turn_dir,
+                far_slope=0.82 * turn_dir,
+                curvature=0.70 * turn_dir,
+                lateral_error=0.10 * turn_dir,
+                target_point=(mid_x, 380),
+                bend_metric=0.60,
+                curvature_delta=0.57 * turn_dir,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        for _ in range(settings.TURN_MEMORY_CONFIRM_FRAMES + 1):
+            autopilot.compute_command(approach_vision, dt=0.033)
+
+        # 2. Dashes disappear mid-turn, outer solid wall is tight -> Tier 2 commands full lock in remembered dir
+        outer_wall_side = settings.BOUNDARY_SIDE_LEFT if turn_dir > 0 else settings.BOUNDARY_SIDE_RIGHT
+        wall_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 372),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=outer_wall_side,
+                boundary_x_norm=-0.18 * turn_dir,
+                boundary_slope=0.45 * turn_dir,
+                boundary_margin=0.18,
+            ),
+        )
+        for _ in range(6):
+            cmd = autopilot.compute_command(wall_vision, dt=0.033)
+            assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
+            assert cmd.allow_reverse is False
+            if turn_dir < 0:
+                assert cmd.wheel_pct <= 5.0
+            else:
+                assert cmd.wheel_pct >= 95.0
+
+    @pytest.mark.parametrize("reacquire_via", ["solid_border", "dashes"])
+    def test_reverse_counter_steer_exits_immediately_on_solid_border_or_dashes(
+        self,
+        reacquire_via: str,
+    ) -> None:
+        """Verify Tier-3 REVERSE_COUNTER_STEER reverses briskly on total loss and exits on border OR dashes.
+
+        input: reacquire_via (str 'solid_border' or 'dashes')
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+
+        # 1. Establish initial lane side before losing everything
+        seed_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(390, 440), (390, 380), (390, 330)],
+                dashed_points=[(390, 440), (390, 380), (390, 330)],
+                last_known_lane_side=1.0,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((390, 440), (390, 380), 0.0, 0.0)],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.25,
+                target_point=(390, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        autopilot.compute_command(seed_vision, dt=0.033)
+
+        # 2. Complete track loss (neither dashes nor solid border visible) -> triggers Tier 3 reverse
+        blind_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=150.0,
+            tracking=LaneTrackingResult(detected=False, using_turn_memory=False, confidence=0.0),
+            slope=SlopeAnalysis(segments=[], near_slope=0.0, far_slope=0.0, curvature=0.0, lateral_error=0.0, target_point=(320, 372)),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(boundary_visible=False),
+        )
+        rev_cmd = None
+        for _ in range(settings.LOST_LANE_TRIGGER_FRAMES + settings.SHORT_REVERSE_PAUSE_FRAMES + 3):
+            rev_cmd = autopilot.compute_command(blind_vision, dt=0.033)
+        assert rev_cmd is not None
+        assert rev_cmd.control_tier == settings.CONTROL_TIER_REVERSE_COUNTER
+        assert rev_cmd.allow_reverse is True
+        assert rev_cmd.speed_pct < 0.0
+        assert rev_cmd.wheel_pct < settings.WHEEL_PERCENT_CENTER
+
+        # 3. Reacquire EITHER solid border OR dashed line -> immediate forward exit
+        if reacquire_via == "solid_border":
+            exit_vision = VisionResult(
+                frame_width=640,
+                frame_height=480,
+                roi_y_start=264,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=210.0,
+                tracking=LaneTrackingResult(detected=False, using_turn_memory=False, confidence=0.0),
+                slope=SlopeAnalysis(segments=[], near_slope=0.0, far_slope=0.0, curvature=0.0, lateral_error=0.0, target_point=(320, 372)),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+                boundary=RoadBoundaryObservation(
+                    boundary_visible=True,
+                    boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                    boundary_x_norm=-0.40,
+                    boundary_slope=0.10,
+                    boundary_margin=0.40,
+                ),
+            )
+        else:
+            exit_vision = seed_vision
+
+        exit_cmd = autopilot.compute_command(exit_vision, dt=0.033)
+        assert exit_cmd.allow_reverse is False
+        assert exit_cmd.speed_pct > 0.0
+        assert exit_cmd.control_tier != settings.CONTROL_TIER_REVERSE_COUNTER
+
+    def test_straight_lock_ignores_single_frame_outlier_spike(self) -> None:
+        """Verify an isolated 1-frame lateral spike does not break a stable straight lock.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        straight_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.95,
+                center_points=[(320, 440), (320, 380), (320, 320)],
+                dashed_points=[(320, 440), (320, 380), (320, 320)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (320, 380), 0.0, 0.0)],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        for _ in range(3):
+            autopilot.compute_command(straight_vision, dt=0.033)
+
+        # Single isolated noisy frame (lateral jump 0.30, mild slope) -> held calm inside [47%, 53%]
+        outlier_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(415, 440), (410, 380), (405, 320)],
+                dashed_points=[(415, 440), (410, 380), (405, 320)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((415, 440), (410, 380), 0.0, 0.0)],
+                near_slope=0.18,
+                far_slope=0.15,
+                curvature=0.12,
+                lateral_error=0.30,
+                target_point=(410, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        cmd_outlier = autopilot.compute_command(outlier_vision, dt=0.033)
+        assert 47.0 <= cmd_outlier.wheel_pct <= 53.0

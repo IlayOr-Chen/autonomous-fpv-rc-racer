@@ -80,6 +80,9 @@ class AutopilotController:
         self._turn_clear_streak: int = 0
         self._smooth_near_slope: Optional[float] = None
         self._smooth_far_slope: Optional[float] = None
+        self._straight_smooth_wheel: float = settings.WHEEL_PERCENT_CENTER
+        self._straight_outlier_streak: int = 0
+        self._in_straight_lock: bool = False
 
     @property
     def mode(self) -> str:
@@ -247,6 +250,9 @@ class AutopilotController:
         self._turn_clear_streak = 0
         self._smooth_near_slope = None
         self._smooth_far_slope = None
+        self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
+        self._straight_outlier_streak = 0
+        self._in_straight_lock = False
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -302,6 +308,9 @@ class AutopilotController:
         self._turn_clear_streak = 0
         self._smooth_near_slope = None
         self._smooth_far_slope = None
+        self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
+        self._straight_outlier_streak = 0
+        self._in_straight_lock = False
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -344,6 +353,9 @@ class AutopilotController:
         self._turn_clear_streak = 0
         self._smooth_near_slope = None
         self._smooth_far_slope = None
+        self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
+        self._straight_outlier_streak = 0
+        self._in_straight_lock = False
 
     def compute_command(
         self,
@@ -491,6 +503,7 @@ class AutopilotController:
 
         # 2. Predictive Turn Memory Planner (buffers upcoming turns before dashes exit FOV)
         num_dashes = len(vision.tracking.dashed_points)
+        chain_tip_x_norm = self._compute_chain_tip_x_norm(vision)
         tm_decision = self._turn_memory.update(
             detected=vision.tracking.detected,
             num_dashes=num_dashes,
@@ -501,6 +514,7 @@ class AutopilotController:
             confidence=vision.confidence,
             speed_mps=est_speed_mps,
             dt=safe_dt,
+            chain_tip_x_norm=chain_tip_x_norm,
         )
         upcoming_label = (
             tm_decision.upcoming_turn.direction_label
@@ -513,7 +527,7 @@ class AutopilotController:
             else vision.bend_metric
         )
 
-        # 3. Preview-based adaptive longitudinal speed (bend anticipation, hysteresis, slew, anti-stall)
+        # 3. Preview-based adaptive longitudinal speed (early high-speed braking + safe corner cap)
         steer_demand_ratio = min(
             1.0,
             abs(hybrid_out.wheel_pct - settings.WHEEL_PERCENT_CENTER)
@@ -540,19 +554,25 @@ class AutopilotController:
             curvature_delta=comp_delta,
             missed_time_sec=vision.missed_time_sec,
             in_recovery=in_recovery_now,
+            num_dashes=num_dashes,
+            turn_queued=(tm_decision.upcoming_turn is not None),
+            turn_executing=tm_decision.executing,
         )
 
-        # 4. Turn-Memory Execution + Hard Turn-Commitment Supervisor (NEVER flip mid-turn!)
-        base_wheel = (
-            tm_decision.wheel_override_pct
-            if tm_decision.executing and tm_decision.wheel_override_pct is not None
-            else hybrid_out.wheel_pct
-        )
-        if tm_decision.executing:
-            raw_speed_pct = max(
-                raw_speed_pct,
-                self._profile.min_curve_speed_pct * tm_decision.speed_cap_factor,
+        # 4. Tier 2 BOUNDARY_GUIDED_TURN (remembered turn + solid border guardrail) vs Tier 1 DASHED_TRACK
+        boundary_turn_active, tier2_wheel, tier2_speed, tier2_dir = (
+            self._compute_boundary_guided_turn(
+                vision=vision,
+                tm_executing=tm_decision.executing,
+                tm_direction=tm_decision.active_direction,
+                tm_wheel_override=tm_decision.wheel_override_pct,
+                tm_speed_factor=tm_decision.speed_cap_factor,
+                base_speed_pct=raw_speed_pct,
             )
+        )
+        base_wheel = tier2_wheel if boundary_turn_active else hybrid_out.wheel_pct
+        if boundary_turn_active:
+            raw_speed_pct = tier2_speed
 
         raw_wheel_pct, raw_speed_pct, commit_holding, effective_lane_side = (
             self._apply_turn_commitment(
@@ -562,15 +582,54 @@ class AutopilotController:
                 near_slope=comp_near_slope,
             )
         )
-        if tm_decision.active_direction != 0 and effective_lane_side == 0.0:
+        if tier2_dir != 0 and effective_lane_side == 0.0:
+            effective_lane_side = float(tier2_dir)
+        elif tm_decision.active_direction != 0 and effective_lane_side == 0.0:
             effective_lane_side = float(tm_decision.active_direction)
 
-        # 5. Adaptive steering authority, anti-oscillation & short/off-track reverse recovery
-        holding_turn = commit_holding or tm_decision.executing
+        # Tier 1 Straight-Line Anti-Drift Lock + 2-frame outlier confirmation (zero lag on turns)
+        holding_turn = commit_holding or tm_decision.executing or boundary_turn_active
+        is_sharp_corner = holding_turn or (
+            abs(comp_near_slope) >= settings.FULL_LOCK_SHARP_SLOPE_RAD
+        )
+        is_calm_straight = (
+            vision.dashed_valid
+            and not is_sharp_corner
+            and self._committed_turn_dir == 0
+            and abs(comp_near_slope) <= settings.STRAIGHT_LOCK_MAX_SLOPE_RAD
+            and abs(vision.cross_track_error) <= settings.STRAIGHT_LOCK_MAX_LAT_ERR
+        )
+        if is_calm_straight:
+            self._in_straight_lock = True
+            self._straight_outlier_streak = 0
+            a_str = settings.STRAIGHT_LOCK_EMA_ALPHA
+            self._straight_smooth_wheel = (
+                (1.0 - a_str) * self._straight_smooth_wheel + a_str * raw_wheel_pct
+            )
+            raw_wheel_pct = self._straight_smooth_wheel
+        elif (
+            self._in_straight_lock
+            and not is_sharp_corner
+            and abs(comp_near_slope) < settings.TURN_COMMIT_SLOPE_RAD
+            and (self._straight_outlier_streak + 1) < settings.STRAIGHT_OUTLIER_CONFIRM_FRAMES
+        ):
+            # Single isolated noisy frame cannot break a calm straight lock
+            self._straight_outlier_streak += 1
+            raw_wheel_pct = self._straight_smooth_wheel
+        else:
+            self._in_straight_lock = False
+            self._straight_outlier_streak = 0
+            self._straight_smooth_wheel = raw_wheel_pct
+
+        # 5. Adaptive steering authority, anti-oscillation & Tier 3 REVERSE_COUNTER_STEER
         active_turn_dir = (
-            self._committed_turn_dir
-            if self._committed_turn_dir != 0
-            else tm_decision.active_direction
+            tier2_dir
+            if boundary_turn_active and tier2_dir != 0
+            else (
+                self._committed_turn_dir
+                if self._committed_turn_dir != 0
+                else tm_decision.active_direction
+            )
         )
         effective_near = (
             float(active_turn_dir) * settings.TURN_COMMIT_SLOPE_RAD
@@ -591,6 +650,8 @@ class AutopilotController:
             far_slope=comp_far_slope,
             curvature=curv,
             num_dashes=num_dashes,
+            bypass_slew=is_sharp_corner,
+            boundary_visible=vision.boundary_visible,
         )
         self._last_speed_pct = max(0.0, fsm_out.speed_pct)
         self._last_wheel_pct = fsm_out.wheel_pct
@@ -602,13 +663,20 @@ class AutopilotController:
             dt=safe_dt,
         )
 
+        is_reverse_tier = fsm_out.drive_state in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+        )
+        if is_reverse_tier:
+            control_tier = settings.CONTROL_TIER_REVERSE_COUNTER
+        elif boundary_turn_active:
+            control_tier = settings.CONTROL_TIER_BOUNDARY_TURN
+        else:
+            control_tier = settings.CONTROL_TIER_DASHED_TRACK
+
         active_phase = (
             settings.CORNER_PHASE_REVERSE_RECOVERY
-            if fsm_out.drive_state
-            in (
-                settings.DRIVE_STATE_RECOVERY_REVERSE,
-                settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
-            )
+            if is_reverse_tier
             else speed_phase
         )
         active_speed_state = (
@@ -636,8 +704,108 @@ class AutopilotController:
             corner_phase=active_phase,
             speed_state=active_speed_state,
             upcoming_turn_label=upcoming_label,
-            turn_memory_active=tm_decision.executing,
+            turn_memory_active=tm_decision.executing or boundary_turn_active,
+            control_tier=control_tier,
         )
+
+    def _compute_boundary_guided_turn(
+        self,
+        vision: VisionResult,
+        tm_executing: bool,
+        tm_direction: int,
+        tm_wheel_override: Optional[float],
+        tm_speed_factor: float,
+        base_speed_pct: float,
+    ) -> tuple[bool, float, float, int]:
+        """Execute Tier-2 BOUNDARY_GUIDED_TURN combining remembered turn memory with solid border guardrail.
+
+        input: vision (VisionResult), tm_executing (bool), tm_direction (int), tm_wheel_override (Optional[float]), tm_speed_factor (float), base_speed_pct (float)
+        output: tuple of (active, wheel_pct, speed_pct, turn_direction)
+        """
+        # Tier 2 activates ONLY when primary dashed tracking is lost/sparse (< 2 dashes)
+        if vision.dashed_valid:
+            return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
+
+        # Resolve authoritative turn direction: remembered turn > committed turn > inward away from wall
+        turn_dir = tm_direction if tm_direction != 0 else self._committed_turn_dir
+        if turn_dir == 0 and vision.boundary_visible:
+            if vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
+                turn_dir = 1
+            elif vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT:
+                turn_dir = -1
+            elif abs(vision.boundary_slope) > settings.STRAIGHT_SLOPE_DEADBAND_RAD:
+                turn_dir = 1 if vision.boundary_slope > 0.0 else -1
+
+        should_engage = tm_executing or (vision.boundary_visible and turn_dir != 0)
+        if not should_engage or turn_dir == 0:
+            return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
+
+        # Compute decisive guardrail steering strictly in turn_dir (NEVER flips opposite!)
+        tight_margin = (
+            vision.boundary_visible
+            and vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
+        )
+        if tm_executing and tm_wheel_override is not None:
+            wheel_pct = tm_wheel_override
+        elif tight_margin:
+            wheel_pct = (
+                settings.WHEEL_PERCENT_MAX
+                if turn_dir > 0
+                else settings.WHEEL_PERCENT_MIN
+            )
+        else:
+            margin_val = (
+                vision.boundary_margin
+                if vision.boundary_visible
+                else settings.BOUNDARY_DEFAULT_MARGIN
+            )
+            tightness = max(
+                0.0,
+                min(
+                    1.0,
+                    (settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM - margin_val)
+                    / max(settings.EPSILON_SAFE_DIV, settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM),
+                ),
+            )
+            steer_offset = (
+                settings.BOUNDARY_TURN_BASE_STEER_OFFSET_PCT
+                + settings.BOUNDARY_TURN_WALL_REPULSION_GAIN_PCT * tightness
+            )
+            wheel_pct = max(
+                settings.WHEEL_PERCENT_MIN,
+                min(
+                    settings.WHEEL_PERCENT_MAX,
+                    settings.WHEEL_PERCENT_CENTER + float(turn_dir) * steer_offset,
+                ),
+            )
+
+        floor_spd = min(
+            settings.MAX_SAFE_CORNER_SPEED_PCT,
+            self._profile.min_curve_speed_pct * min(tm_speed_factor, settings.BOUNDARY_TURN_SPEED_FACTOR),
+        )
+        safe_spd = min(
+            settings.MAX_SAFE_CORNER_SPEED_PCT,
+            max(base_speed_pct, floor_spd),
+        )
+        return (True, wheel_pct, safe_spd, turn_dir)
+
+    def _compute_chain_tip_x_norm(self, vision: VisionResult) -> float:
+        """Compute normalized horizontal position [-1.0, 1.0] of the top-most chained dash.
+
+        input: vision (VisionResult)
+        output: normalized chain-tip x coordinate in [-1.0, 1.0] relative to calibrated camera center
+        """
+        if not vision.tracking.dashed_points or vision.frame_width <= 0:
+            return 0.0
+        center_frac = 0.5 + (self._profile.camera_center_offset_pct / settings.PERCENT_SCALE)
+        clamped_frac = max(
+            settings.CAMERA_CENTER_FRACTION_MIN,
+            min(settings.CAMERA_CENTER_FRACTION_MAX, center_frac),
+        )
+        cal_center_x = float(vision.frame_width) * clamped_frac
+        half_w = max(1.0, float(vision.frame_width) * 0.5)
+        tip_x = float(vision.tracking.dashed_points[-1][0])
+        return max(-1.0, min(1.0, (tip_x - cal_center_x) / half_w))
 
     def _apply_turn_commitment(
         self,

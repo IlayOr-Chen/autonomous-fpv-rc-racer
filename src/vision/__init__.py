@@ -7,6 +7,7 @@ Description:
     Tesla-style AR HUD renderer.
 """
 
+from src.vision.boundary_observer import RoadBoundaryObserver
 from src.vision.ground_plane import GroundPlaneProjector
 from src.vision.lane_filter import TemporalLaneFilter
 from src.vision.lane_tracker import BottomUpLaneTracker, DashBlob, PureDashedLineTracker
@@ -14,6 +15,7 @@ from src.vision.models import (
     LaneSegment,
     LaneTrackingResult,
     PreprocessOutput,
+    RoadBoundaryObservation,
     SlopeAnalysis,
     StripObservation,
     VisionResult,
@@ -33,6 +35,8 @@ __all__ = [
     "LaneTrackingResult",
     "PreprocessOutput",
     "PureDashedLineTracker",
+    "RoadBoundaryObservation",
+    "RoadBoundaryObserver",
     "SlopeAnalysis",
     "SlopeAnalyzer",
     "StripObservation",

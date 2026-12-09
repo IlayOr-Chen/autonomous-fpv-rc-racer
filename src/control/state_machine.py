@@ -81,6 +81,7 @@ class DrivingStateMachine:
         self._recovery_retries: int = 0
         self._ramp_frames_remaining: int = 0
         self._last_road_side: float = 0.0
+        self._reverse_cooldown_frames: int = 0
 
     @property
     def state(self) -> str:
@@ -159,6 +160,7 @@ class DrivingStateMachine:
         self._recovery_retries = 0
         self._ramp_frames_remaining = 0
         self._last_road_side = 0.0
+        self._reverse_cooldown_frames = 0
 
     def step(
         self,
@@ -176,10 +178,11 @@ class DrivingStateMachine:
         curvature: float = 0.0,
         num_dashes: int = 0,
         bypass_slew: bool = False,
+        boundary_visible: bool = False,
     ) -> StateMachineOutput:
-        """Evaluate stability, off-track recovery, and SHORT_REVERSE_REACQUIRE transitions.
+        """Evaluate stability, off-track recovery, and Tier-3 reverse counter-steer transitions.
 
-        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int), bypass_slew (bool)
+        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int), bypass_slew (bool), boundary_visible (bool)
         output: StateMachineOutput containing safe filtered steering, speed, allow_reverse, and active state
         """
         clamped_raw_wheel = self._clamp(
@@ -219,18 +222,24 @@ class DrivingStateMachine:
             or abs(lateral_error) >= settings.CORNER_FULL_AUTHORITY_ERROR
         )
 
-        # Update off-track & lost-lane streaks
+        # Update off-track & complete track-loss streaks (Tier 3 only when BOTH dashes and border vanish)
+        if self._reverse_cooldown_frames > 0 and self._state not in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+        ):
+            self._reverse_cooldown_frames -= 1
+
         if is_off_track:
             self._off_track_streak += 1
         else:
             self._off_track_streak = 0
 
-        if not lane_detected and not using_turn_memory:
+        if not lane_detected and not using_turn_memory and not boundary_visible:
             self._lost_lane_streak += 1
         else:
             self._lost_lane_streak = 0
 
-        # Check trigger into RECOVERY_REVERSE (off-track) or SHORT_REVERSE_REACQUIRE (0 dashes lost)
+        # Check trigger into RECOVERY_REVERSE (off-track) or SHORT_REVERSE_REACQUIRE (complete loss)
         if self._state in (settings.DRIVE_STATE_NORMAL, settings.DRIVE_STATE_STABILIZE):
             off_track_trigger = (
                 self._auto_recovery_enabled
@@ -238,6 +247,7 @@ class DrivingStateMachine:
             )
             lost_dashes_trigger = (
                 self._auto_recovery_enabled
+                and self._reverse_cooldown_frames == 0
                 and self._lost_lane_streak >= settings.LOST_LANE_TRIGGER_FRAMES
             )
             if (off_track_trigger or lost_dashes_trigger) and self._recovery_retries < settings.RECOVERY_MAX_RETRIES:
@@ -258,6 +268,7 @@ class DrivingStateMachine:
                 num_dashes=num_dashes,
                 lateral_error=lateral_error,
                 is_off_track=is_off_track,
+                boundary_visible=boundary_visible,
             )
 
         if self._state == settings.DRIVE_STATE_RECOVERY_REVERSE:
@@ -422,26 +433,33 @@ class DrivingStateMachine:
         num_dashes: int,
         lateral_error: float,
         is_off_track: bool,
+        boundary_visible: bool = False,
     ) -> StateMachineOutput:
-        """Pause briefly then briskly reverse with counter-steer until >= 2 dashes reappear.
+        """Pause briefly then briskly reverse with counter-steer until dashes OR solid border reappear.
 
-        input: lane_detected (bool), num_dashes (int), lateral_error (float), is_off_track (bool)
-        output: StateMachineOutput commanding brief pause, short reverse, or immediate forward exit
+        input: lane_detected (bool), num_dashes (int), lateral_error (float), is_off_track (bool), boundary_visible (bool)
+        output: StateMachineOutput commanding brief pause, counter-steer reverse, or immediate forward exit
         """
         self._reverse_frames += 1
 
-        # Immediate auto-exit as soon as >= 2 valid dashes reappear cleanly in forward corridor
+        # Immediate auto-exit as soon as >= 2 valid dashes OR a solid road boundary reappears cleanly
         dashes_reacquired = (
             lane_detected
             and not is_off_track
             and num_dashes >= settings.SHORT_REVERSE_MIN_DASHES_EXIT
             and abs(lateral_error) <= settings.SHORT_REVERSE_EXIT_MAX_LATERAL
         )
-        if dashes_reacquired:
+        border_reacquired = (
+            boundary_visible
+            and not is_off_track
+            and self._reverse_frames > settings.SHORT_REVERSE_PAUSE_FRAMES
+        )
+        if dashes_reacquired or border_reacquired:
             self._state = settings.DRIVE_STATE_NORMAL
             self._reverse_frames = 0
             self._lost_lane_streak = 0
             self._recovery_retries = 0
+            self._reverse_cooldown_frames = settings.REVERSE_ANTI_OSCILLATION_COOLDOWN_FRAMES
             self._ramp_frames_remaining = settings.SPEED_RAMP_UP_FRAMES
             return StateMachineOutput(
                 wheel_pct=settings.WHEEL_PERCENT_CENTER,

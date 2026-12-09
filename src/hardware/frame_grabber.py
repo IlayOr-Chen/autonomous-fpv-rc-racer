@@ -9,6 +9,7 @@ Description:
 """
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import threading
 import time
@@ -39,6 +40,7 @@ class FramePacket:
     timestamp: float
     frame_id: int
     source_fps: float
+    frame_age_ms: float = 0.0
 
 
 CaptureFactory = Callable[[Union[str, int]], Any]
@@ -103,26 +105,21 @@ class LatestFrameGrabber:
         self._reconnect_attempts: int = 0
         self._last_error: Optional[str] = None
         self._source_fps: float = settings.DEFAULT_VIDEO_FPS
+        self._last_capture_mono: Optional[float] = None
+        self._capture_interval_ms: float = settings.MS_PER_SECOND / settings.DEFAULT_VIDEO_FPS
         self._is_running: bool = False
         self._is_opened: bool = False
         self._auto_reconnect: bool = True
 
     @staticmethod
     def _default_capture_factory(source: Union[str, int]) -> cv2.VideoCapture:
-        """Create an OpenCV VideoCapture configured for minimal buffering and safe timeouts.
+        """Create an ultra-low-latency OpenCV VideoCapture with UDP-first RTSP FFmpeg options.
 
-        Description:
-            Instantiates ``cv2.VideoCapture`` with bounded FFmpeg open/read
-            timeouts for RTSP/network streams so unreachable endpoints fail
-            promptly instead of hanging, and sets a 1-frame internal buffer
-            to minimize latency.
-
-        Args:
-            source (Union[str, int]): RTSP URL or camera index.
-
-        Returns:
-            cv2.VideoCapture: Configured OpenCV capture object.
+        input: source (Union[str, int]) RTSP URL or camera index
+        output: configured cv2.VideoCapture with zero-buffer low-delay options and buffer size 1
         """
+        is_rtsp = isinstance(source, str) and source.lower().startswith("rtsp://")
+        params: list[int] = []
         if isinstance(source, str) and hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
             open_ms = int(round(settings.FRAME_GRABBER_OPEN_TIMEOUT_SEC * settings.MS_PER_SECOND))
             read_ms = int(round(settings.FRAME_GRABBER_READ_TIMEOUT_SEC * settings.MS_PER_SECOND))
@@ -132,6 +129,31 @@ class LatestFrameGrabber:
                 cv2.CAP_PROP_READ_TIMEOUT_MSEC,
                 read_ms,
             ]
+
+        if is_rtsp:
+            # Set OPENCV_FFMPEG_CAPTURE_OPTIONS strictly BEFORE creating VideoCapture (UDP -> TCP fallback)
+            for ffmpeg_opts in (
+                settings.RTSP_FFMPEG_UDP_OPTIONS,
+                settings.RTSP_FFMPEG_TCP_OPTIONS,
+            ):
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ffmpeg_opts
+                try:
+                    cap = (
+                        cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+                        if params
+                        else cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+                    )
+                except (TypeError, cv2.error):
+                    cap = cv2.VideoCapture(source)
+                if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, settings.CAPTURE_BUFFER_SIZE)
+                    return cap
+                cap.release()
+            cap = cv2.VideoCapture(source)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, settings.CAPTURE_BUFFER_SIZE)
+            return cap
+
+        if params:
             try:
                 cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
             except (TypeError, cv2.error):
@@ -228,17 +250,34 @@ class LatestFrameGrabber:
     def reconnect_attempts(self) -> int:
         """Return the count of automatic stream reconnect attempts performed.
 
-        Description:
-            Exposes recovery telemetry for diagnostics and unit tests.
-
-        Args:
-            None.
-
-        Returns:
-            int: Number of reconnect cycles attempted since ``start()``.
+        input: none
+        output: reconnect cycle integer count
         """
         with self._lock:
             return self._reconnect_attempts
+
+    @property
+    def frame_age_ms(self) -> float:
+        """Return real-time age in milliseconds of the currently buffered latest frame.
+
+        input: none
+        output: elapsed milliseconds since the newest frame was captured (0.0 if none)
+        """
+        with self._lock:
+            if self._latest_packet is None:
+                return 0.0
+            ts = self._latest_packet.timestamp
+        return max(0.0, (time.monotonic() - ts) * settings.MS_PER_SECOND)
+
+    @property
+    def capture_interval_ms(self) -> float:
+        """Return smoothed inter-frame capture interval in milliseconds.
+
+        input: none
+        output: EMA-smoothed capture interval in milliseconds
+        """
+        with self._lock:
+            return self._capture_interval_ms
 
     def start(self, blocking: bool = True) -> bool:
         """Open the capture stream and launch the latest-frame reader thread.
@@ -351,14 +390,14 @@ class LatestFrameGrabber:
             packet = self._latest_packet
             self._unread_flag = False
 
-        if copy:
-            return FramePacket(
-                frame=packet.frame.copy(),
-                timestamp=packet.timestamp,
-                frame_id=packet.frame_id,
-                source_fps=packet.source_fps,
-            )
-        return packet
+        age_ms = max(0.0, (time.monotonic() - packet.timestamp) * settings.MS_PER_SECOND)
+        return FramePacket(
+            frame=packet.frame.copy() if copy else packet.frame,
+            timestamp=packet.timestamp,
+            frame_id=packet.frame_id,
+            source_fps=packet.source_fps,
+            frame_age_ms=age_ms,
+        )
 
     def stop(self) -> None:
         """Stop the background grabber thread and release capture resources safely.
@@ -435,7 +474,14 @@ class LatestFrameGrabber:
                     consecutive_fails = 0
 
                 try:
-                    ret, frame = cap.read()
+                    if hasattr(cap, "grab") and hasattr(cap, "retrieve"):
+                        grabbed = bool(cap.grab())
+                        if grabbed:
+                            ret, frame = cap.retrieve()
+                        else:
+                            ret, frame = False, None
+                    else:
+                        ret, frame = cap.read()
                 except Exception as exc:
                     ret, frame = False, None
                     with self._lock:
@@ -467,6 +513,13 @@ class LatestFrameGrabber:
                 consecutive_fails = 0
                 now = time.monotonic()
                 with self._lock:
+                    if self._last_capture_mono is not None:
+                        dt_ms = max(0.0, (now - self._last_capture_mono) * settings.MS_PER_SECOND)
+                        alpha = settings.LIVE_LATENCY_EMA_ALPHA
+                        self._capture_interval_ms = (
+                            (1.0 - alpha) * self._capture_interval_ms + alpha * dt_ms
+                        )
+                    self._last_capture_mono = now
                     if self._unread_flag:
                         self._dropped_frames += 1
                     self._frames_grabbed += 1
@@ -475,6 +528,7 @@ class LatestFrameGrabber:
                         timestamp=now,
                         frame_id=self._frames_grabbed,
                         source_fps=self._source_fps,
+                        frame_age_ms=0.0,
                     )
                     self._unread_flag = True
                     self._is_opened = True

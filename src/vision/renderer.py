@@ -10,7 +10,7 @@ Description:
 """
 
 import math
-from typing import Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -56,11 +56,13 @@ class TeslaOverlayRenderer:
         speed_state: str = settings.SPEED_STATE_STRAIGHT,
         upcoming_turn_label: str = "",
         turn_memory_active: bool = False,
+        control_tier: str = settings.CONTROL_TIER_DASHED_TRACK,
+        frame_age_ms: Optional[float] = None,
     ) -> np.ndarray:
-        """Draw racing-game glowing checkpoint circles, yellow centerline, and telemetry HUD.
+        """Draw glowing checkpoint circles, guardrail wall indicators, yellow centerline, and telemetry HUD.
 
-        input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool)
-        output: annotated BGR image array with game-style checkpoint AR and HUD
+        input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool), control_tier (str), frame_age_ms (Optional[float])
+        output: annotated BGR image array with dual-layer checkpoint/guardrail AR and HUD
         """
         self._tick += 1
         canvas = frame_bgr.copy()
@@ -71,7 +73,11 @@ class TeslaOverlayRenderer:
             self._draw_zone_dividers(canvas, vision, width)
 
         tracking = vision.tracking
-        # Show rejected solid-border contours ONLY in subtle dim gray when CV Debug Mask is enabled
+        # Render secondary solid road boundary lightly as a distinct guardrail wall indicator
+        if vision.boundary_visible and vision.boundary.guardrail_polylines:
+            self._draw_boundary_guardrails(canvas, vision.boundary.guardrail_polylines)
+
+        # Show raw rejected solid-border contours ONLY in subtle dim gray when CV Debug Mask is enabled
         if show_debug_mask and tracking.rejected_border_contours:
             cv2.drawContours(
                 canvas,
@@ -109,8 +115,33 @@ class TeslaOverlayRenderer:
             speed_state=speed_state,
             upcoming_turn_label=upcoming_turn_label,
             turn_memory_active=turn_memory_active,
+            control_tier=control_tier,
+            frame_age_ms=frame_age_ms,
         )
         return canvas
+
+    @staticmethod
+    def _draw_boundary_guardrails(
+        canvas: np.ndarray,
+        guardrail_polylines: List[List[Tuple[int, int]]],
+    ) -> None:
+        """Render detected solid outer road borders lightly as distinct guardrail wall indicators.
+
+        input: canvas (np.ndarray), guardrail_polylines (List[List[Tuple[int, int]]])
+        output: None
+        """
+        for poly in guardrail_polylines:
+            if len(poly) < settings.MIN_POINTS_FOR_SLOPE:
+                continue
+            pts = np.array(poly, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(
+                canvas,
+                [pts],
+                isClosed=False,
+                color=settings.COLOR_BOUNDARY_GUARDRAIL_BGR,
+                thickness=settings.BOUNDARY_GUARDRAIL_THICKNESS,
+                lineType=cv2.LINE_AA,
+            )
 
     @staticmethod
     def _draw_zone_dividers(
@@ -248,19 +279,28 @@ class TeslaOverlayRenderer:
         """
         if len(left_boundary) < 2 or len(right_boundary) < 2:
             return
+        h, w = canvas.shape[:2]
         polygon_pts = np.array(
             left_boundary + list(reversed(right_boundary)),
             dtype=np.int32,
         )
-        overlay = canvas.copy()
-        cv2.fillPoly(overlay, [polygon_pts], settings.COLOR_CYAN_CARPET_BGR)
+        x0 = max(0, int(np.min(polygon_pts[:, 0])))
+        y0 = max(0, int(np.min(polygon_pts[:, 1])))
+        x1 = min(w, int(np.max(polygon_pts[:, 0])) + 1)
+        y1 = min(h, int(np.max(polygon_pts[:, 1])) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        sub = canvas[y0:y1, x0:x1]
+        overlay = sub.copy()
+        shifted_pts = polygon_pts - np.array([x0, y0], dtype=np.int32)
+        cv2.fillPoly(overlay, [shifted_pts], settings.COLOR_CYAN_CARPET_BGR)
         cv2.addWeighted(
             overlay,
             settings.CARPET_ALPHA_BLEND,
-            canvas,
+            sub,
             1.0 - settings.CARPET_ALPHA_BLEND,
             0.0,
-            dst=canvas,
+            dst=sub,
         )
 
     @staticmethod
@@ -277,9 +317,13 @@ class TeslaOverlayRenderer:
         """
         if not dashed_points:
             return
+        h, w = canvas.shape[:2]
         roi_span = float(max(1, frame_height - roi_y_start))
-        glow_layer = canvas.copy()
         radii: list[int] = []
+        min_x = w
+        min_y = h
+        max_x = 0
+        max_y = 0
 
         for cx, cy in dashed_points:
             depth_frac = max(0.0, min(1.0, float(cy - roi_y_start) / roi_span))
@@ -294,23 +338,36 @@ class TeslaOverlayRenderer:
                 )
             )
             radii.append(ring_r)
-            cv2.circle(
-                glow_layer,
-                (cx, cy),
-                ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX,
-                settings.COLOR_CHECKPOINT_OUTER_BGR,
-                -1,
-                cv2.LINE_AA,
-            )
+            glow_r = ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX + 1
+            min_x = min(min_x, cx - glow_r)
+            min_y = min(min_y, cy - glow_r)
+            max_x = max(max_x, cx + glow_r + 1)
+            max_y = max(max_y, cy + glow_r + 1)
 
-        cv2.addWeighted(
-            glow_layer,
-            settings.CHECKPOINT_GLOW_ALPHA,
-            canvas,
-            1.0 - settings.CHECKPOINT_GLOW_ALPHA,
-            0.0,
-            dst=canvas,
-        )
+        bx0 = max(0, min_x)
+        by0 = max(0, min_y)
+        bx1 = min(w, max_x)
+        by1 = min(h, max_y)
+        if bx1 > bx0 and by1 > by0:
+            sub = canvas[by0:by1, bx0:bx1]
+            glow_sub = sub.copy()
+            for (cx, cy), ring_r in zip(dashed_points, radii):
+                cv2.circle(
+                    glow_sub,
+                    (cx - bx0, cy - by0),
+                    ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX,
+                    settings.COLOR_CHECKPOINT_OUTER_BGR,
+                    -1,
+                    cv2.LINE_AA,
+                )
+            cv2.addWeighted(
+                glow_sub,
+                settings.CHECKPOINT_GLOW_ALPHA,
+                sub,
+                1.0 - settings.CHECKPOINT_GLOW_ALPHA,
+                0.0,
+                dst=sub,
+            )
 
         for idx, ((cx, cy), ring_r) in enumerate(zip(dashed_points, radii), start=1):
             ring_color = (
@@ -617,10 +674,12 @@ class TeslaOverlayRenderer:
         speed_state: str = settings.SPEED_STATE_STRAIGHT,
         upcoming_turn_label: str = "",
         turn_memory_active: bool = False,
+        control_tier: str = settings.CONTROL_TIER_DASHED_TRACK,
+        frame_age_ms: Optional[float] = None,
     ) -> None:
-        """Draw translucent top-left telemetry HUD showing checkpoint lock, state, and next turn.
+        """Draw translucent top-left telemetry HUD showing tier state, guardrail, age, and next turn.
 
-        input: canvas (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool)
+        input: canvas (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool), control_tier (str), frame_age_ms (Optional[float])
         output: None
         """
         pol_short = (
@@ -635,28 +694,28 @@ class TeslaOverlayRenderer:
             else ("TURN_MEM" if (vision.tracking.using_turn_memory or turn_memory_active) else "SEARCH")
         )
 
-        # Clean unified on-screen driving state badge
-        if drive_state in (
-            settings.DRIVE_STATE_RECOVERY_REVERSE,
-            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+        # Clean unified on-screen 3-tier driving state badge
+        if (
+            control_tier == settings.CONTROL_TIER_REVERSE_COUNTER
+            or drive_state
+            in (
+                settings.DRIVE_STATE_RECOVERY_REVERSE,
+                settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+            )
         ):
-            headline_state = "REVERSE_REACQUIRE"
+            headline_state = settings.CONTROL_TIER_REVERSE_COUNTER
             state_color = settings.COLOR_PHASE_RECOVERY_BGR
-        elif turn_memory_active and upcoming_turn_label:
-            headline_state = f"TURN_MEMORY: {upcoming_turn_label}"
+        elif control_tier == settings.CONTROL_TIER_BOUNDARY_TURN or turn_memory_active:
+            suffix = f" ({upcoming_turn_label})" if upcoming_turn_label else ""
+            headline_state = f"{settings.CONTROL_TIER_BOUNDARY_TURN}{suffix}"
             state_color = settings.COLOR_PHASE_APPROACH_BGR
-        elif corner_phase == settings.CORNER_PHASE_APEX_ACCEL:
-            headline_state = "APEX_ACCEL"
-            state_color = settings.COLOR_PHASE_APEX_BGR
-        elif speed_state == settings.SPEED_STATE_APPROACHING_TURN:
-            headline_state = "APPROACHING_TURN"
-            state_color = settings.COLOR_PHASE_APPROACH_BGR
-        elif speed_state == settings.SPEED_STATE_TURNING:
-            headline_state = "TURNING"
-            state_color = settings.COLOR_PHASE_TURNING_BGR
         else:
-            headline_state = "STRAIGHT"
-            state_color = settings.COLOR_PHASE_STRAIGHT_BGR
+            headline_state = f"{settings.CONTROL_TIER_DASHED_TRACK} ({speed_state})"
+            state_color = (
+                settings.COLOR_PHASE_APEX_BGR
+                if corner_phase == settings.CORNER_PHASE_APEX_ACCEL
+                else settings.COLOR_PHASE_STRAIGHT_BGR
+            )
 
         if upcoming_turn_label == "RIGHT":
             next_turn_text = "NEXT: >> RIGHT"
@@ -668,6 +727,13 @@ class TeslaOverlayRenderer:
             next_turn_text = "NEXT: CLEAR"
             next_turn_color = settings.COLOR_PHASE_STRAIGHT_BGR
 
+        age_part = f"   Age: {frame_age_ms:4.1f} ms" if frame_age_ms is not None else ""
+        wall_text = (
+            f"Wall: {vision.boundary_side} (m={vision.boundary_margin:.2f})"
+            if vision.boundary_visible
+            else "Wall: NONE"
+        )
+
         lines = [
             (
                 f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
@@ -675,12 +741,12 @@ class TeslaOverlayRenderer:
                 settings.HUD_PRIMARY_FONT_SCALE,
             ),
             (
-                f"FPS: {fps:4.1f}   Latency: {vision.processing_ms:4.1f} ms",
+                f"FPS: {fps:4.1f}   Lat: {vision.processing_ms:4.1f} ms{age_part}",
                 settings.COLOR_HUD_TEXT_BGR,
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
             (
-                f"Polarity: {pol_prefix} ({pol_short})",
+                f"Polarity: {pol_prefix} ({pol_short})   {wall_text}",
                 settings.COLOR_HUD_TEXT_BGR,
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
@@ -700,7 +766,7 @@ class TeslaOverlayRenderer:
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
             (
-                f"STATE: {headline_state}",
+                f"TIER: {headline_state}",
                 state_color,
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
@@ -716,21 +782,16 @@ class TeslaOverlayRenderer:
         panel_w = settings.HUD_PANEL_WIDTH_PX
         panel_h = settings.HUD_PANEL_HEIGHT_PX
         if panel_x + panel_w < canvas.shape[1] and panel_y + panel_h < canvas.shape[0]:
-            overlay = canvas.copy()
-            cv2.rectangle(
-                overlay,
-                (panel_x, panel_y),
-                (panel_x + panel_w, panel_y + panel_h),
-                settings.COLOR_HUD_BG_BGR,
-                -1,
-            )
+            sub = canvas[panel_y : panel_y + panel_h, panel_x : panel_x + panel_w]
+            bg_block = np.empty_like(sub)
+            bg_block[:] = settings.COLOR_HUD_BG_BGR
             cv2.addWeighted(
-                overlay,
+                bg_block,
                 settings.HUD_PANEL_ALPHA,
-                canvas,
+                sub,
                 1.0 - settings.HUD_PANEL_ALPHA,
                 0.0,
-                dst=canvas,
+                dst=sub,
             )
             cv2.rectangle(
                 canvas,

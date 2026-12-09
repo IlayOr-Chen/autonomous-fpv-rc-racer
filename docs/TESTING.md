@@ -39,15 +39,19 @@ In a previous assignment, omitting a dedicated testing document and leaving algo
 Activate the project's virtual environment first (see root [README.md](../README.md) for Windows Git Bash, PowerShell, CMD, and macOS/Linux activation commands):
 
 ```bash
-# 1. Run the complete unit, GUI & integration test suite (140 tests across 10 test modules)
+# 1. Run the complete unit, GUI & integration test suite (155 tests across 10 test modules)
 pytest -v
 
-# 2. Verify 60-second autonomous lap completion across all 3 simulator track color themes
+# 2. Verify 60-second autonomous lap completion across all 3 simulator track color themes (Default & Turbo 100%)
 python scripts/verify_sim_laps.py
 
-# 3. Evaluate the color-agnostic vision pipeline across all local FPV videos in data/
+# 3. Evaluate the dual-layer color-agnostic vision pipeline across all local FPV videos in data/
 python scripts/evaluate_video.py
 # Optional flags: --path data/4.mp4  --samples 4
+
+# 4. Field horizon & live RC hardware calibration wizard
+python scripts/track_setup.py --horizon
+python scripts/track_setup.py --hardware
 ```
 
 **Real-Video Verification Pass Criteria**:
@@ -84,7 +88,7 @@ Before any live demonstration or final submission, verify every item manually:
 | **REQ 5** (Autonomous Sim Lap <60s, 0 Off-Track) | Closed-Loop Automated Proof | `tests/test_simulation.py`, `scripts/verify_sim_laps.py` | **PASS** |
 | **REQ 6** (Real FPV Videos + Yellow Centerline) | Unit + Real-Video Headless | `tests/test_vision_pipeline.py`, `tests/test_slope_analyzer.py`, `scripts/evaluate_video.py` | **PASS** |
 | **REQ 7** (Tuning & Benchmark) | Multi-Stage Calibration + CLI | `docs/BENCHMARK.md`, `tests/test_config.py`, `scripts/` | **PASS** |
-| **REQ 8** (Separate Test Doc + Pytest) | Dedicated Document + 140 Tests | `docs/TESTING.md`, `pytest` (`140 passed`) | **PASS** |
+| **REQ 8** (Separate Test Doc + Pytest) | Dedicated Document + 155 Tests | `docs/TESTING.md`, `pytest` (`155 passed`) | **PASS** |
 | **REQ 9** (Synchronized Recorder + CSV) | Unit + Integration + GUI | `tests/test_recorder.py`, `tests/test_integration.py`, `tests/test_gui.py` | **PASS** |
 | **REQ 10** (Demo GUI, Manual/Auto, E-Stop) | Hardware + Control + GUI | `tests/test_udp_protocol.py`, `tests/test_control_loop.py`, `tests/test_gui.py` | **PASS** |
 | **REQ 11** (Results & Conclusion) | Final Synthesis Report | `docs/RESULTS.md`, `README.md` | **PASS** |
@@ -109,3 +113,5 @@ Before any live demonstration or final submission, verify every item manually:
 | Hybrid Racing Control Upgrade (`feat/stanley-pure-pursuit-racing`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` | **121 passed** | 0 | Added 10 tests for ground-plane dashed-line `near_slope`/`far_slope`/`curvature_delta` (corner entry, apex exit & vanishing-point invariance), Hybrid Stanley + Pure Pursuit full steering lock & speed-adaptive lookahead, 3-phase Slow-In/Fast-Out speed scheduling (`STRAIGHT`/`BRAKE_ENTRY`/`APEX_ACCEL`), adaptive corner slew unlocking, upgraded brisk reverse speed (Manual, Recovery & UDP), bilateral left/right counter-steer recovery, and Turbo 100% zero-off-track laps; verified **4 laps/60s (`12.37–12.50 s`, `0.098–0.099 m` CTE, `0` off-track, `104–136 FPS`)** on all 3 sim themes, **99.5%–99.9% direct lock / 100% track (`6.18–7.25 ms`, `137.9–161.8 FPS`)** on all 5 real videos, and **0 AST/magic-number issues** across 54 Python files |
 | Real-Car Vision & Hardware Overhaul (`fix/pure-dashed-near-slope-rc-cal`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` | **130 passed** | 0 | Added 9 tests for Pure Dashed-Center-Line rejection of solid borders, horizontal mat edges & floor tile grout (White & Dark mats), Near-Slope Dominance + straight-line anti-drift deadband + slope-sign invariants, Hard Turn Commitment holding `> 80%` lock across 10 blank mid-turn frames without flipping opposite, real-RC throttle/steering deadzone + trim + invert + `RCCarDriver.update_calibration()`, and Tab 2 real-RC calibration widgets; verified **0 mid-turn sign flips across all 5,268 real frames (down from 38)**, **4.41–4.82 ms (`207.6–226.8 FPS`)**, **3 laps/60s (`15.27–15.47 s`, `0.118–0.121 m` CTE, `0` off-track)** across all 3 sim themes + off-track recovery PASS, and **0 AST/magic-number issues** across 54 Python files |
 | Advanced Racing Upgrade (`feat/homography-turn-memory-latency-hud`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` | **140 passed** | 0 | Added 10 tests for shaded white-mat contrast-tail polarity invariance, multi-zone `bend_metric` + `TemporalLaneFilter` outlier gate & `dt` confidence decay, `GroundPlaneProjector` homography + periodicity, `TurnMemoryPlanner` upcoming-turn buffering & blind-turn execution, `LatencyCompensator` bicycle forward pose prediction, preview speed hysteresis/asymmetric slew/anti-stall/brief-gap crawl, `SHORT_REVERSE_REACQUIRE`, companion `diagnostics_<ts>.csv`, and Game-Style Glowing Checkpoint Circles HUD; verified **0 mid-turn sign flips (`2.54–4.50%` steering delta, `11.88–13.22 ms` / `75.7–84.2 FPS`)**, **3 laps/60s (`0.120–0.123 m` CTE, `0` off-track)** on all 3 sim themes + off-track recovery PASS, and **0 AST/magic-number issues** across 58 Python files |
+| Live-Run 90°-Lock, Clutter Rejection & 58-FPS Decoupled Upgrade (`fix/live-90-lock-corridor-58fps`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` | **146 passed** | 0 | Added 6 tests for 90° left/right Turn Queue true `0%/100%` full-lock hold on dash dropout, straight-line anti-drift EMA lock (`47%–53%` under jitter), Turbo 100% early braking + brake pulse + independent safe corner speed cap, handwritten `#2` & bare-floor smudge rejection (Pick's-theorem solidity, peak local contrast & solid-border bridge blocking), and expandable **Hardware Max Turn Range** UDP bounds (`±96`, `±127`); upgraded `scripts/verify_sim_laps.py` to verify BOTH Default and Turbo 100% across all 3 themes (**3 laps/60s, `17.27–17.70 s`, `0.130–0.135 m` CTE, `0` off-track** + recovery PASS), `data/4–8.mp4` (**100% track, `5.84–7.17 ms` / `139.5–171.3 FPS`**), `1280x720` live replay (**58.2 FPS** with active async dual-MP4 recording, up from `11.6–14.7 FPS`), and **0 AST/magic-number issues** across 58 Python files |
+| Dual-Layer Vision, 3-Tier Control, Ultra-Low-Latency RTSP & Field Setup (`feat/homography-turn-memory-latency-hud`) | `pytest -v` + AST audit + `scripts/verify_sim_laps.py` + `scripts/evaluate_video.py` + `scripts/track_setup.py --horizon --dry-run` | **155 passed** | 0 | Added 9 tests covering `RoadBoundaryObserver` (White & Dark mat separation without pulling dashes), Tier-2 `BOUNDARY_GUIDED_TURN` (left/right full lock away from wall with 0 opposite flips), Tier-3 `REVERSE_COUNTER_STEER` (exiting cleanly on EITHER solid border OR dashes with anti-oscillation cooldown), 2-frame straight outlier resistance, ultra-low-latency `LatestFrameGrabber` (`grab()`/`retrieve()` + `frame_age_ms`), and `scripts/track_setup.py` horizon cutoff estimator (`y = 271px / 0.567` on `data/4–8.mp4`); verified **3 laps/60s (`17.27–17.77 s`, `0.127–0.134 m` CTE, `0` off-track)** across ALL 3 themes at Default & Turbo 100% + recovery PASS, `data/4–8.mp4` (**100% track, `10.07–14.24 ms` / `70.2–99.3 FPS`**), and **0 AST/magic-number issues** across all 60 Python files |

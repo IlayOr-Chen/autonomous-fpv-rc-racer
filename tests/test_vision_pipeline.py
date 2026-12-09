@@ -9,6 +9,7 @@ Description:
 
 from typing import Callable
 
+import cv2
 import numpy as np
 import pytest
 
@@ -649,3 +650,77 @@ class TestTeslaOverlayRenderer:
         )
         assert clean_ovl.shape == white_mat_straight_frame.shape
         assert not np.array_equal(clean_ovl, debug_ovl)
+
+    def test_handwritten_hash2_clutter_and_faint_floor_smudges_are_rejected(
+        self,
+        white_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify handwritten '#2' marks outside/near the lane and faint floor smudges are rejected.
+
+        input: white_mat_straight_frame (np.ndarray)
+        output: None
+        """
+        frame = white_mat_straight_frame.copy()
+        # Draw handwritten '#2' clutter outside the left solid border AND near the upper-right
+        cv2.putText(frame, "#2", (40, 390), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (15, 15, 15), 3, cv2.LINE_AA)
+        cv2.putText(frame, "#2", (515, 360), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (18, 18, 18), 3, cv2.LINE_AA)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+        assert vision.tracking.detected is True
+        assert len(vision.tracking.dashed_points) >= 3
+        # Every chained dash must remain tightly centered on the true lane (x ~ 320), never pulled to '#2'
+        for px, _ in vision.tracking.dashed_points:
+            assert abs(px - 320) < 35
+
+        # Bare gray hallway floor with low-contrast dust smudges (contrast ~ 18 < 32) -> MUST NOT lock
+        bare_floor = np.full((480, 640, 3), 148, dtype=np.uint8)
+        cv2.rectangle(bare_floor, (305, 420), (335, 445), (130, 130, 130), -1)
+        cv2.rectangle(bare_floor, (310, 365), (330, 385), (128, 128, 128), -1)
+        pipeline_floor = ColorAgnosticVisionPipeline()
+        res_floor = pipeline_floor.process(bare_floor)
+        assert res_floor.tracking.detected is False
+        assert len(res_floor.tracking.dashed_points) == 0
+
+    @pytest.mark.parametrize("is_dark", [False, True], ids=["white_mat", "dark_mat"])
+    def test_road_boundary_observer_detects_solid_borders_without_corrupting_dashes(
+        self,
+        white_mat_straight_frame: np.ndarray,
+        dark_mat_straight_frame: np.ndarray,
+        is_dark: bool,
+    ) -> None:
+        """Verify RoadBoundaryObserver detects solid outer borders on both mat polarities without pulling dashes.
+
+        input: white_mat_straight_frame (np.ndarray), dark_mat_straight_frame (np.ndarray), is_dark (bool)
+        output: None
+        """
+        frame = dark_mat_straight_frame if is_dark else white_mat_straight_frame
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+
+        assert vision.dashed_valid is True
+        assert vision.boundary_visible is True
+        assert vision.boundary_side in (settings.BOUNDARY_SIDE_LEFT, settings.BOUNDARY_SIDE_RIGHT)
+        assert 0.0 <= vision.boundary_margin <= 1.0
+        assert len(vision.boundary.guardrail_polylines) >= 1
+        # Separation invariant: center dashes must remain locked near frame center (never pulled to border)
+        for px, _ in vision.tracking.dashed_points:
+            assert abs(px - 320) < 25
+
+    def test_track_setup_horizon_cutoff_estimator_computes_valid_ratio(
+        self,
+        white_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify scripts/track_setup.py horizon estimator returns a valid row y and clamped ratio.
+
+        input: white_mat_straight_frame (np.ndarray)
+        output: None
+        """
+        from scripts.track_setup import estimate_horizon_cutoff_from_frames
+
+        res = estimate_horizon_cutoff_from_frames([white_mat_straight_frame, white_mat_straight_frame])
+        assert res.frames_analyzed == 2
+        assert res.frame_height == white_mat_straight_frame.shape[0]
+        assert settings.MIN_ROI_TOP_RATIO <= res.roi_horizon_ratio <= settings.MAX_ROI_TOP_RATIO
+        assert 0 < res.cutoff_row_y < res.frame_height
+        assert res.dash_samples >= 2

@@ -278,6 +278,31 @@ class TestUDPProtocol:
         finally:
             driver.disconnect()
 
+    def test_steering_max_range_expands_udp_bounds_with_valid_checksum(self) -> None:
+        """Verify Hardware Max Turn Range unlocks wider UDP steering bounds with valid XOR checksums.
+
+        input: none
+        output: None
+        """
+        # ±96 range -> 0x20 .. 0xE0
+        left_96 = UDPProtocol.wheel_pct_to_byte(0.0, steering_max_range=96)
+        right_96 = UDPProtocol.wheel_pct_to_byte(100.0, steering_max_range=96)
+        assert left_96 == 0x20
+        assert right_96 == 0xE0
+        pkt_96 = UDPProtocol.build_packet(100.0, 50.0, steering_max_range=96)
+        assert UDPProtocol.validate_packet(pkt_96, steering_max_range=96)
+
+        # ±127 range -> 0x01 .. 0xFF (safely clamped in [0, 255])
+        left_127 = UDPProtocol.wheel_pct_to_byte(0.0, steering_max_range=127)
+        right_127 = UDPProtocol.wheel_pct_to_byte(100.0, steering_max_range=127)
+        assert left_127 == 0x01
+        assert right_127 == 0xFF
+        pkt_127 = UDPProtocol.build_packet(0.0, 40.0, steering_max_range=127)
+        assert UDPProtocol.validate_packet(pkt_127, steering_max_range=127)
+        s_byte, t_byte, a_byte, c_byte = UDPProtocol.decode_bytes(pkt_127)
+        assert s_byte == 0x01
+        assert c_byte == (s_byte ^ t_byte ^ a_byte)
+
 
 class TestRCCarDriver:
     """Verifies RCCarDriver heartbeat, immediate control, and 10x stop safety.

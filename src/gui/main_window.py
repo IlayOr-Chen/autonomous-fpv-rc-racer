@@ -112,6 +112,7 @@ class MissionControlWindow(QMainWindow):
         self._sim_paused: bool = False
         self._manual_keys: ManualInputState = ManualInputState()
         self._last_tick_mono: float = time.monotonic()
+        self._last_ui_paint_mono: float = 0.0
         self._smoothed_fps: float = settings.DEFAULT_VIDEO_FPS
         self._last_raw_frame: Optional[np.ndarray] = None
         self._last_overlay_frame: Optional[np.ndarray] = None
@@ -593,7 +594,11 @@ class MissionControlWindow(QMainWindow):
             self._play_pause_btn.setText("Play")
             pkt = self._video_player.step_frame()
             if pkt is not None:
-                self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+                self._process_external_frame(
+                    pkt.frame,
+                    dt=1.0 / max(1.0, pkt.source_fps),
+                    force_paint=True,
+                )
 
     def replay_or_reset(self) -> None:
         """Reset Simulation race to start line or replay active Video File from frame 0.
@@ -764,7 +769,12 @@ class MissionControlWindow(QMainWindow):
             self._last_live_frame_mono = now
             self._live_watchdog_tripped = False
             self._last_source_fps = pkt.source_fps
-            self._process_external_frame(pkt.frame, dt=wall_dt, drive_live_car=True)
+            self._process_external_frame(
+                pkt.frame,
+                dt=wall_dt,
+                drive_live_car=True,
+                frame_age_ms=pkt.frame_age_ms,
+            )
             return
 
         # No new RTSP frame this tick: surface offline/reconnecting status cleanly
@@ -842,22 +852,28 @@ class MissionControlWindow(QMainWindow):
         )
         self._last_command = cmd
 
-        overlay = self._renderer.render(
-            frame_bgr=raw_fpv,
-            vision=vision,
-            wheel_pct=cmd.wheel_pct,
-            speed_pct=cmd.speed_pct,
-            fps=self._smoothed_fps,
-            mode=cmd.mode,
-            show_horizon=self._horizon_chk.isChecked(),
-            show_debug_mask=self._debug_chk.isChecked(),
-            drive_state=cmd.drive_state,
-            corner_phase=cmd.corner_phase,
-            speed_state=cmd.speed_state,
-            upcoming_turn_label=cmd.upcoming_turn_label,
-            turn_memory_active=cmd.turn_memory_active,
-        )
-        self._display_and_record(
+        paint_due = self._is_ui_paint_due(force_paint=not step_sim)
+        if paint_due or self._recorder.is_recording:
+            overlay = self._renderer.render(
+                frame_bgr=raw_fpv,
+                vision=vision,
+                wheel_pct=cmd.wheel_pct,
+                speed_pct=cmd.speed_pct,
+                fps=self._smoothed_fps,
+                mode=cmd.mode,
+                show_horizon=self._horizon_chk.isChecked(),
+                show_debug_mask=self._debug_chk.isChecked(),
+                drive_state=cmd.drive_state,
+                corner_phase=cmd.corner_phase,
+                speed_state=cmd.speed_state,
+                upcoming_turn_label=cmd.upcoming_turn_label,
+                turn_memory_active=cmd.turn_memory_active,
+                control_tier=cmd.control_tier,
+            )
+        else:
+            overlay = raw_fpv
+
+        painted = self._display_and_record(
             raw_frame=raw_fpv,
             overlay_frame=overlay,
             vision=vision,
@@ -868,8 +884,10 @@ class MissionControlWindow(QMainWindow):
             best_lap_sec=state.best_lap_time_sec,
             elapsed_for_csv=state.elapsed_time_sec if step_sim else None,
             record_frame=step_sim,
+            paint_now=paint_due,
         )
-        self._minimap_widget.update_minimap(current_snap.minimap_frame)
+        if painted:
+            self._minimap_widget.update_minimap(current_snap.minimap_frame)
 
         if step_sim:
             self._autopilot.apply_to_car(self._sim, cmd)
@@ -880,23 +898,21 @@ class MissionControlWindow(QMainWindow):
         raw_frame: np.ndarray,
         dt: float,
         drive_live_car: bool = False,
+        force_paint: bool = False,
+        frame_age_ms: Optional[float] = None,
     ) -> None:
-        """Process a frame from a local video file or live RTSP camera stream.
+        """Process a frame from a local video file or live RTSP camera stream with live latency feed.
 
-        Description:
-            Runs ``ColorAgnosticVisionPipeline`` and ``AutopilotController``,
-            optionally transmits commands to ``RCCarDriver`` in Live RC mode,
-            renders the Tesla AR overlay, updates gauges, and records if active.
-
-        Args:
-            raw_frame (np.ndarray): Raw BGR frame from video file or RTSP stream.
-            dt (float): Time step duration in seconds.
-            drive_live_car (bool): Dispatch command to ``self._rc_driver`` when True.
-
-        Returns:
-            None.
+        input: raw_frame (np.ndarray), dt (float), drive_live_car (bool), force_paint (bool), frame_age_ms (Optional[float])
+        output: None
         """
         vision = self._vision.process(raw_frame, dt=dt)
+        if drive_live_car and frame_age_ms is not None and self._profile.system_latency_ms <= 0.0:
+            measured_ms = min(
+                settings.MAX_SYSTEM_LATENCY_MS,
+                max(0.0, float(frame_age_ms) + vision.processing_ms),
+            )
+            self._autopilot.latency_compensator.set_latency_ms(measured_ms)
         cmd = self._autopilot.compute_command(
             vision=vision,
             dt=dt,
@@ -907,21 +923,28 @@ class MissionControlWindow(QMainWindow):
         if drive_live_car and self._rc_driver is not None and self._rc_driver.is_connected:
             self._autopilot.apply_to_car(self._rc_driver, cmd)
 
-        overlay = self._renderer.render(
-            frame_bgr=raw_frame,
-            vision=vision,
-            wheel_pct=cmd.wheel_pct,
-            speed_pct=cmd.speed_pct,
-            fps=self._smoothed_fps,
-            mode=cmd.mode,
-            show_horizon=self._horizon_chk.isChecked(),
-            show_debug_mask=self._debug_chk.isChecked(),
-            drive_state=cmd.drive_state,
-            corner_phase=cmd.corner_phase,
-            speed_state=cmd.speed_state,
-            upcoming_turn_label=cmd.upcoming_turn_label,
-            turn_memory_active=cmd.turn_memory_active,
-        )
+        paint_due = self._is_ui_paint_due(force_paint=force_paint)
+        if paint_due or self._recorder.is_recording:
+            overlay = self._renderer.render(
+                frame_bgr=raw_frame,
+                vision=vision,
+                wheel_pct=cmd.wheel_pct,
+                speed_pct=cmd.speed_pct,
+                fps=self._smoothed_fps,
+                mode=cmd.mode,
+                show_horizon=self._horizon_chk.isChecked(),
+                show_debug_mask=self._debug_chk.isChecked(),
+                drive_state=cmd.drive_state,
+                corner_phase=cmd.corner_phase,
+                speed_state=cmd.speed_state,
+                upcoming_turn_label=cmd.upcoming_turn_label,
+                turn_memory_active=cmd.turn_memory_active,
+                control_tier=cmd.control_tier,
+                frame_age_ms=frame_age_ms,
+            )
+        else:
+            overlay = raw_frame
+
         self._display_and_record(
             raw_frame=raw_frame,
             overlay_frame=overlay,
@@ -932,7 +955,19 @@ class MissionControlWindow(QMainWindow):
             off_track_count=0,
             best_lap_sec=None,
             elapsed_for_csv=None,
+            paint_now=paint_due,
         )
+
+    def _is_ui_paint_due(self, force_paint: bool = False) -> bool:
+        """Return True when the throttled GUI repaint interval has elapsed.
+
+        input: force_paint (bool)
+        output: True if UI pixmap and sidebar gauges should repaint this tick
+        """
+        if force_paint or self._last_ui_paint_mono <= 0.0:
+            return True
+        interval_sec = float(settings.GUI_DISPLAY_INTERVAL_MS) / settings.MS_PER_SECOND
+        return (time.monotonic() - self._last_ui_paint_mono) >= interval_sec
 
     def _display_and_record(
         self,
@@ -946,29 +981,16 @@ class MissionControlWindow(QMainWindow):
         best_lap_sec: Optional[float],
         elapsed_for_csv: Optional[float],
         record_frame: bool = True,
-    ) -> None:
-        """Push annotated overlay to QLabel, update sidebar widgets, and record frame.
+        paint_now: bool = True,
+    ) -> bool:
+        """Record synchronized frames immediately and repaint Qt widgets at throttled rate.
 
-        Description:
-            Centralizes UI display and synchronized ``RaceRecorder`` writes.
-
-        Args:
-            raw_frame (np.ndarray): Unmodified BGR frame.
-            overlay_frame (np.ndarray): Annotated AR BGR frame.
-            vision (VisionResult): Vision metadata for telemetry panel.
-            cmd (ControlCommand): Active wheel/speed/mode command.
-            remaining_sec (float): Remaining race seconds.
-            laps (int): Completed laps.
-            off_track_count (int): Off-track violations.
-            best_lap_sec (Optional[float]): Best lap duration.
-            elapsed_for_csv (Optional[float]): Optional explicit CSV timestamp.
-            record_frame (bool): When True and recorder is active, writes this frame.
-
-        Returns:
-            None.
+        input: raw_frame (np.ndarray), overlay_frame (np.ndarray), vision (VisionResult), cmd (ControlCommand), remaining_sec (float), laps (int), off_track_count (int), best_lap_sec (Optional[float]), elapsed_for_csv (Optional[float]), record_frame (bool), paint_now (bool)
+        output: True if Qt display widgets were repainted on this tick
         """
         self._last_raw_frame = raw_frame
-        self._last_overlay_frame = overlay_frame
+        if paint_now or self._recorder.is_recording:
+            self._last_overlay_frame = overlay_frame
 
         if record_frame and self._recorder.is_recording:
             self._recorder.write_frame(
@@ -984,6 +1006,10 @@ class MissionControlWindow(QMainWindow):
                 drive_state=cmd.speed_state,
             )
 
+        if not paint_now:
+            return False
+
+        self._last_ui_paint_mono = time.monotonic()
         self._render_pixmap_to_label(overlay_frame)
 
         self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
@@ -1007,6 +1033,7 @@ class MissionControlWindow(QMainWindow):
             is_recording=self._recorder.is_recording,
             drive_state=cmd.drive_state,
         )
+        return True
 
     # ==========================================================================
     # HELPER SLOTS & GLOBAL KEYBOARD EVENT FILTER
@@ -1088,7 +1115,11 @@ class MissionControlWindow(QMainWindow):
         self._play_pause_btn.setText("Pause")
         pkt = player.next_frame()
         if pkt is not None:
-            self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
+            self._process_external_frame(
+                pkt.frame,
+                dt=1.0 / max(1.0, pkt.source_fps),
+                force_paint=True,
+            )
         self._set_status(f"Loaded video: {Path(file_path_str).name} ({player.source_fps:.1f} FPS)")
 
     def _reconnect_live_rc(self) -> None:
@@ -1112,6 +1143,9 @@ class MissionControlWindow(QMainWindow):
         driver.update_calibration(
             steering_trim=self._profile.steering_trim,
             invert_steering=self._profile.invert_steering,
+            steering_max_range=self._profile.steering_max_range,
+            throttle_min_move_fwd=self._profile.throttle_min_move_fwd,
+            throttle_min_move_rev=self._profile.throttle_min_move_rev,
         )
         driver.connect()
         self._rc_driver = driver
@@ -1250,6 +1284,9 @@ class MissionControlWindow(QMainWindow):
             self._rc_driver.update_calibration(
                 steering_trim=profile.steering_trim,
                 invert_steering=profile.invert_steering,
+                steering_max_range=profile.steering_max_range,
+                throttle_min_move_fwd=profile.throttle_min_move_fwd,
+                throttle_min_move_rev=profile.throttle_min_move_rev,
             )
         self._master_speed_panel.set_master_speed(
             int(round(profile.target_cruise_speed_pct)),

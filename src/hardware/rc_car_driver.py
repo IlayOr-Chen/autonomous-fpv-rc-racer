@@ -78,6 +78,8 @@ class RCCarDriver(CarInterface):
         self._speed_pct: float = settings.SPEED_PERCENT_MIN
         self._steering_trim: int = settings.DEFAULT_STEERING_TRIM
         self._steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
+        self._throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD
+        self._throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
         self._invert_steering: bool = settings.DEFAULT_INVERT_STEERING
         self._current_packet: bytes = UDPProtocol.build_stop_packet()
         self._packets_sent: int = 0
@@ -198,10 +200,12 @@ class RCCarDriver(CarInterface):
         steering_trim: int = settings.DEFAULT_STEERING_TRIM,
         invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
         steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
+        throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD,
+        throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV,
     ) -> None:
-        """Update real RC hardware steering trim, inversion, and max turn range live.
+        """Update real RC hardware steering trim, inversion, max turn range, and motor floors live.
 
-        input: steering_trim (int), invert_steering (bool), steering_max_range (int)
+        input: steering_trim (int), invert_steering (bool), steering_max_range (int), throttle_min_move_fwd (int), throttle_min_move_rev (int)
         output: None
         """
         with self._lock:
@@ -215,7 +219,40 @@ class RCCarDriver(CarInterface):
                 settings.MIN_STEERING_MAX_RANGE,
                 settings.MAX_STEERING_MAX_RANGE,
             )
+            self._throttle_min_move_fwd = UDPProtocol.clamp_int(
+                throttle_min_move_fwd,
+                settings.THROTTLE_FLOOR_FWD_MIN_BYTE,
+                settings.THROTTLE_FLOOR_FWD_MAX_BYTE,
+            )
+            self._throttle_min_move_rev = UDPProtocol.clamp_int(
+                throttle_min_move_rev,
+                settings.THROTTLE_FLOOR_REV_MIN_BYTE,
+                settings.THROTTLE_FLOOR_REV_MAX_BYTE,
+            )
             self._invert_steering = bool(invert_steering)
+
+    def send_raw_bytes(
+        self,
+        steering_byte: int,
+        throttle_byte: int,
+    ) -> None:
+        """Transmit a safe clamped 16-byte packet directly from raw steering and throttle bytes.
+
+        input: steering_byte (int), throttle_byte (int)
+        output: None
+        """
+        with self._lock:
+            max_range = self._steering_max_range
+        packet = UDPProtocol.build_packet_from_bytes(
+            steering_byte=steering_byte,
+            throttle_byte=throttle_byte,
+            steering_max_range=max_range,
+        )
+        with self._lock:
+            self._current_packet = packet
+            if not self._connected:
+                return
+            self._transmit_locked(packet)
 
     def send_control(
         self,
@@ -260,6 +297,8 @@ class RCCarDriver(CarInterface):
             trim = self._steering_trim
             invert = self._invert_steering
             max_range = self._steering_max_range
+            min_fwd = self._throttle_min_move_fwd
+            min_rev = self._throttle_min_move_rev
         packet = UDPProtocol.build_packet(
             clamped_wheel,
             clamped_speed,
@@ -267,6 +306,8 @@ class RCCarDriver(CarInterface):
             steering_trim=trim,
             invert_steering=invert,
             steering_max_range=max_range,
+            throttle_min_move_fwd=min_fwd,
+            throttle_min_move_rev=min_rev,
         )
 
         with self._lock:

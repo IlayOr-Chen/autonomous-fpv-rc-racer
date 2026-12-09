@@ -11,6 +11,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from src.config import settings
+
 
 @dataclass
 class PreprocessOutput:
@@ -187,6 +189,22 @@ class SlopeAnalysis:
     outlier_rejected: bool = False
 
 
+@dataclass(frozen=True)
+class RoadBoundaryObservation:
+    """Structured telemetry describing the nearest visible solid outer road border.
+
+    input: boundary_visible (bool), boundary_side (str), boundary_x_norm (float), boundary_slope (float), boundary_margin (float), guardrail_polylines (List[List[Tuple[int, int]]])
+    output: immutable RoadBoundaryObservation dataclass
+    """
+
+    boundary_visible: bool = False
+    boundary_side: str = settings.BOUNDARY_SIDE_UNKNOWN
+    boundary_x_norm: float = 0.0
+    boundary_slope: float = 0.0
+    boundary_margin: float = settings.BOUNDARY_DEFAULT_MARGIN
+    guardrail_polylines: List[List[Tuple[int, int]]] = field(default_factory=list)
+
+
 @dataclass
 class VisionResult:
     """Complete output of one pass through ``ColorAgnosticVisionPipeline``.
@@ -218,6 +236,64 @@ class VisionResult:
     slope: SlopeAnalysis
     debug_mask: np.ndarray
     processing_ms: float
+    boundary: RoadBoundaryObservation = field(default_factory=RoadBoundaryObservation)
+
+    @property
+    def dashed_valid(self) -> bool:
+        """Return True when a valid primary dashed center-line chain is locked.
+
+        input: none
+        output: True if primary dashed tracking has >= 2 locked dashes
+        """
+        return bool(
+            self.tracking.detected
+            and len(self.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
+        )
+
+    @property
+    def boundary_visible(self) -> bool:
+        """Return True when the secondary observer detects a solid outer road border.
+
+        input: none
+        output: boolean visibility flag for solid outer road boundary
+        """
+        return self.boundary.boundary_visible
+
+    @property
+    def boundary_side(self) -> str:
+        """Return side classification ('LEFT', 'RIGHT', or 'UNKNOWN') of the nearest solid border.
+
+        input: none
+        output: side string identifier
+        """
+        return self.boundary.boundary_side
+
+    @property
+    def boundary_x_norm(self) -> float:
+        """Return normalized horizontal position [-1.0, 1.0] of the nearest solid boundary point.
+
+        input: none
+        output: normalized boundary x-coordinate float
+        """
+        return self.boundary.boundary_x_norm
+
+    @property
+    def boundary_slope(self) -> float:
+        """Return orientation angle in radians of the nearest visible solid boundary.
+
+        input: none
+        output: solid boundary orientation slope in radians
+        """
+        return self.boundary.boundary_slope
+
+    @property
+    def boundary_margin(self) -> float:
+        """Return normalized horizontal clearance [0.0, 1.0] between car center and solid border.
+
+        input: none
+        output: normalized clearance margin float before crossing the boundary
+        """
+        return self.boundary.boundary_margin
 
     @property
     def near_slope(self) -> float:

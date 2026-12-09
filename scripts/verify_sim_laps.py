@@ -233,37 +233,77 @@ def main() -> int:
         int: 0 when all themes and recovery pass strictly, 1 otherwise.
     """
     profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+    turbo_cruise = settings.MAX_TARGET_CRUISE_SPEED_PCT
+    turbo_straight = min(
+        settings.SPEED_PERCENT_MAX,
+        turbo_cruise * settings.MASTER_SPEED_STRAIGHT_RATIO,
+    )
+    turbo_curve = max(
+        settings.MASTER_SPEED_MIN_CURVE_FLOOR_PCT,
+        min(
+            settings.MASTER_SPEED_MIN_CURVE_CAP_PCT,
+            turbo_cruise * settings.MASTER_SPEED_CURVE_RATIO,
+        ),
+    )
+    turbo_profile = TunableProfile(
+        roi_top_ratio=profile.roi_top_ratio,
+        polarity_mode=profile.polarity_mode,
+        pid_kp=profile.pid_kp,
+        pid_ki=profile.pid_ki,
+        pid_kd=profile.pid_kd,
+        curvature_ff_gain=profile.curvature_ff_gain,
+        target_cruise_speed_pct=turbo_cruise,
+        max_straight_speed_pct=turbo_straight,
+        min_curve_speed_pct=turbo_curve,
+        adaptive_c_offset=profile.adaptive_c_offset,
+        steering_trim=profile.steering_trim,
+        camera_center_offset_pct=profile.camera_center_offset_pct,
+        invert_steering=profile.invert_steering,
+        system_latency_ms=profile.system_latency_ms,
+        steering_max_range=profile.steering_max_range,
+    )
+
     print(
-        f"{'Track Theme':<28} {'Polarity':<26} {'Laps':>5} "
+        f"{'Track Theme (Speed Profile)':<36} {'Polarity':<18} {'Laps':>5} "
         f"{'BestLap':>8} {'MeanCTE':>8} {'OffTrk':>7} {'FPS':>7}"
     )
     print("-" * settings.SIM_VERIFY_TABLE_RULE_WIDTH)
 
     all_passed = True
-    for theme_name in settings.SIM_AVAILABLE_THEMES:
-        rep = run_theme_race(theme_name=theme_name, profile=profile)
-        pol_short = (
-            "DARK_ON_LIGHT"
-            if rep.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
-            else "LIGHT_ON_DARK"
-        )
-        print(
-            f"{rep.theme_name:<28} {pol_short:<26} {rep.laps_completed:>5d} "
-            f"{rep.best_lap_sec:>7.2f}s {rep.mean_cte_m:>7.3f}m "
-            f"{rep.off_track_violations:>7d} {rep.avg_fps:>7.1f}"
-        )
-        if not (
-            rep.polarity_matched
-            and rep.laps_completed >= 1
-            and rep.off_track_violations == 0
-        ):
-            all_passed = False
+    speed_modes = (
+        ("Default", profile, True),
+        ("Turbo 100%", turbo_profile, False),
+    )
+    for speed_label, active_prof, save_snap in speed_modes:
+        for theme_name in settings.SIM_AVAILABLE_THEMES:
+            rep = run_theme_race(
+                theme_name=theme_name,
+                profile=active_prof,
+                save_snapshot=save_snap,
+            )
+            pol_short = (
+                "DARK_ON_LIGHT"
+                if rep.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+                else "LIGHT_ON_DARK"
+            )
+            row_label = f"{rep.theme_name} [{speed_label}]"
+            print(
+                f"{row_label:<36} {pol_short:<18} {rep.laps_completed:>5d} "
+                f"{rep.best_lap_sec:>7.2f}s {rep.mean_cte_m:>7.3f}m "
+                f"{rep.off_track_violations:>7d} {rep.avg_fps:>7.1f}"
+            )
+            if not (
+                rep.polarity_matched
+                and rep.laps_completed >= 1
+                and rep.off_track_violations == 0
+            ):
+                all_passed = False
 
     recovery_ok = verify_off_track_recovery(profile=profile)
     print(f"\nOff-Track Recovery (RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE): {'PASS' if recovery_ok else 'FAIL'}")
 
     if all_passed and recovery_ok:
-        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes + verified off-track recovery!")
+        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes (Default & Turbo 100%) + verified off-track recovery!")
         return 0
 
     print("FAIL: One or more simulator themes or off-track recovery checks failed.")
