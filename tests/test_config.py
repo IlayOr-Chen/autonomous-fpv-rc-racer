@@ -174,6 +174,10 @@ class TestTunableProfileAndManager:
             {"target_cruise_speed_pct": 120.0},
             {"max_straight_speed_pct": 120.0},
             {"min_curve_speed_pct": 90.0, "max_straight_speed_pct": 60.0},
+            {"steering_trim": -25},
+            {"steering_trim": 25},
+            {"camera_center_offset_pct": -20.0},
+            {"camera_center_offset_pct": 20.0},
         ],
     )
     def test_invalid_profile_parameters_raise_value_error(self, kwargs: dict) -> None:

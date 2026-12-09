@@ -1,17 +1,12 @@
-"""Hybrid Stanley + Pure Pursuit autonomous racing lateral controller.
+"""Near-Slope Dominant Hybrid Stanley + Pure Pursuit autonomous steering controller.
 
 Description:
-    Combines two industry-standard autonomous racing steering laws (used in
-    DARPA Grand Challenge and F1TENTH racing) to eliminate corner understeer:
-      1. **Stanley Steering Law**: Aligns vehicle heading directly to the
-         dashed center-line slopes (``near_slope`` blended with ``far_slope``)
-         plus nonlinear speed-normalized cross-track correction
-         ``atan(k_e * e_ct / (v + k_soft))``.
-      2. **Pure Pursuit Geometric Arc Law**: Tracks a speed-adaptive lookahead
-         point ``L_d(v)`` along the ground-projected dashed center line via
-         ``atan(2 * L * sin(alpha) / L_d)``.
-    Blends both steering angles cleanly and maps to ``wheel_pct`` in
-    ``[0.0, 100.0]%`` with full steering lock authority on tight corners.
+    Combines near-dash slope dominance (``k_near * near_slope + k_far * far_slope
+    + k_lat * lateral_error``) with an anti-drift straight-line deadband and
+    speed-adaptive Pure Pursuit geometric arc tracking. Ensures dead-straight
+    stability (zero frame-1 left drift), calm straightaways when distant turns
+    appear high in the ROI, and full steering lock authority in tight 90-degree
+    corners and U-turn hairpins.
 """
 
 from dataclasses import dataclass
@@ -32,11 +27,11 @@ class HybridSteeringOutput:
 
     Args:
         wheel_pct (float): Commanded steering percentage in [0.0, 100.0]%.
-        stanley_rad (float): Stanley steering contribution in radians.
+        stanley_rad (float): Near-dominant Stanley steering contribution in radians.
         pure_pursuit_rad (float): Pure Pursuit arc steering contribution in radians.
         blended_rad (float): Fused steering angle before saturation (radians).
-        heading_error_rad (float): Blended dashed-line heading error ``psi_err`` (rad).
-        cross_track_term_rad (float): Stanley nonlinear cross-track term (rad).
+        heading_error_rad (float): Deadbanded near/far heading error ``psi_err`` (rad).
+        cross_track_term_rad (float): Nonlinear cross-track term (rad).
         lookahead_dist_m (float): Active speed-adaptive lookahead distance ``L_d`` (m).
     """
 
@@ -50,24 +45,25 @@ class HybridSteeringOutput:
 
 
 class HybridStanleyPurePursuitController:
-    """Blended Stanley + Pure Pursuit lateral controller for high-speed cornering.
+    """Near-slope dominant Hybrid Stanley + Pure Pursuit racing controller.
 
     Description:
-        Uses perspective-corrected dashed-line slopes (``near_slope``,
-        ``far_slope``, ``curvature_delta``), metric cross-track error, and
-        ground-projected lookahead geometry to achieve sharp corner turn-in
-        with full lock authority and smooth straightaway tracking.
+        Steers primarily from the closest chained center dashes right ahead of
+        the car (``near_slope`` + ``lateral_error``) with an anti-drift
+        deadband (ignoring tiny <3 deg slopes and <0.03 lateral offsets),
+        subtle far-slope preview, and speed-adaptive Pure Pursuit geometric
+        lookahead so tight corners reach full [0, 100]% steering lock cleanly.
 
     Args:
         profile (Optional[TunableProfile]): Active racing steering gains.
     """
 
     def __init__(self, profile: Optional[TunableProfile] = None) -> None:
-        """Initialize Hybrid Stanley + Pure Pursuit controller with profile gains.
+        """Initialize Hybrid steering controller with configured profile gains.
 
         Description:
-            Stores the active ``TunableProfile`` governing Stanley heading/CTE
-            gains, Pure Pursuit arc gain, and live tuning sliders.
+            Stores the active ``TunableProfile`` governing near/far slope
+            authority, Stanley CTE centering, and Pure Pursuit arc tracking.
 
         Args:
             profile (Optional[TunableProfile]): Optional initial tuning profile.
@@ -81,7 +77,7 @@ class HybridStanleyPurePursuitController:
         """Apply live parameter updates from GUI sliders or JSON config.
 
         Description:
-            Updates Stanley, Pure Pursuit, and slider scaling gains on the next tick.
+            Updates steering gains immediately on the next frame tick.
 
         Args:
             profile (TunableProfile): Validated parameter profile.
@@ -100,27 +96,29 @@ class HybridStanleyPurePursuitController:
         speed_mps: float,
         ground_points: Optional[List[Tuple[float, float]]] = None,
         pid_trim_pct: float = 0.0,
+        lateral_error: Optional[float] = None,
     ) -> HybridSteeringOutput:
-        """Compute hybrid Stanley + Pure Pursuit steering command in [0.0, 100.0]%.
+        """Compute near-slope dominant hybrid steering command in [0.0, 100.0]%.
 
         Description:
-            Sanitizes all inputs against non-finite values, evaluates the
-            Stanley heading + nonlinear cross-track term, evaluates the
-            speed-adaptive Pure Pursuit arc term along ``ground_points``,
-            blends both angles, adds optional light integral/derivative trim,
-            and maps radians linearly onto ``[0.0, 100.0]%`` (full lock at
-            ``+-SIM_CAR_MAX_STEER_RAD``).
+            Applies a soft anti-drift deadband to tiny straight-line slope and
+            lateral jitter so straight centered dashes produce exact 50.0%
+            steering. Blends near-dominant ``k_near * near_slope + k_far * far_slope
+            + k_lat * lateral_error`` with speed-adaptive Pure Pursuit geometric
+            curvature and light derivative damping without ever capping full
+            lock authority in sharp corners.
 
         Args:
-            near_slope (float): Near-field dashed-line heading angle ``psi_near`` (rad).
-            far_slope (float): Far-field dashed-line heading angle ``psi_far`` (rad).
+            near_slope (float): Near-field dashed-line slope angle ``psi_near`` (rad).
+            far_slope (float): Upper/far dashed-line slope angle ``psi_far`` (rad).
             curvature_delta (float): Heading change ``psi_far - psi_near`` (rad).
             cross_track_error_m (float): Lateral offset from dashed center line in meters
-                (>0 lane center is right of car, <0 left).
+                (>0 lane center right of car, <0 left).
             speed_mps (float): Current/target vehicle longitudinal speed in m/s.
             ground_points (Optional[List[Tuple[float, float]]]): Projected ground-plane
                 centerline points ``(z_fwd_m, y_lat_m)``.
             pid_trim_pct (float): Optional light PID integral/derivative trim in %.
+            lateral_error (Optional[float]): Optional normalized lateral error in [-1, 1].
 
         Returns:
             HybridSteeringOutput: Clamped wheel percentage and full diagnostic terms.
@@ -131,6 +129,19 @@ class HybridStanleyPurePursuitController:
         cte_m = self._safe_finite(cross_track_error_m, 0.0)
         v_mps = max(0.0, self._safe_finite(speed_mps, 0.0))
         trim_pct = self._safe_finite(pid_trim_pct, 0.0)
+
+        half_lane_m = max(settings.EPSILON_SAFE_DIV, settings.SIM_TRACK_LANE_WIDTH_M * 0.5)
+        raw_lat_err = (
+            self._safe_finite(lateral_error, 0.0)
+            if lateral_error is not None
+            else max(-1.0, min(1.0, cte_m / half_lane_m))
+        )
+
+        # Anti-drift soft deadband: eliminate frame-1 drift on straight centered dashes
+        near_eff = self._apply_soft_deadband(psi_near, settings.STRAIGHT_SLOPE_DEADBAND_RAD)
+        far_eff = self._apply_soft_deadband(psi_far, settings.STRAIGHT_SLOPE_DEADBAND_RAD)
+        lat_eff = self._apply_soft_deadband(raw_lat_err, settings.STRAIGHT_LATERAL_DEADBAND)
+        cte_eff_m = 0.0 if lat_eff == 0.0 else cte_m
 
         # Live Tab 2 slider responsiveness while honoring exact profile gains at defaults
         kp_ratio = self._profile.pid_kp / max(settings.EPSILON_SAFE_DIV, settings.DEFAULT_PID_KP)
@@ -151,21 +162,26 @@ class HybridStanleyPurePursuitController:
         k_e = self._profile.stanley_cte_gain * kp_scale
         k_pp = self._profile.pure_pursuit_gain
 
-        # 1. Stanley Steering Law:
-        #    delta_stanley = k_psi * psi_err + tightening_boost + atan(k_e * e_ct / (v + k_soft))
+        # 1. Near-Slope Dominant Control Law:
+        #    steer_near_dom = k_near * near_slope + k_far * far_slope + k_lat * lateral_error
         psi_err = (
-            settings.STANLEY_NEAR_SLOPE_WEIGHT * psi_near
-            + settings.STANLEY_FAR_SLOPE_WEIGHT * psi_far
+            settings.STANLEY_NEAR_SLOPE_WEIGHT * near_eff
+            + settings.STANLEY_FAR_SLOPE_WEIGHT * far_eff
         )
-        tightening_boost = (
-            settings.STANLEY_CURVATURE_DELTA_GAIN * d_psi
-            if (psi_far * d_psi) > 0.0
-            else 0.0
-        )
-        cte_term = math.atan2(k_e * cte_m, v_mps + settings.STANLEY_SOFTENING_MPS)
-        stanley_rad = k_psi * psi_err + tightening_boost + cte_term
+        cte_term = math.atan2(k_e * cte_eff_m, v_mps + settings.STANLEY_SOFTENING_MPS)
+        stanley_rad = k_psi * psi_err + cte_term
 
-        # 2. Pure Pursuit Lookahead Curvature Law:
+        near_dom_pct = (
+            (settings.NEAR_SLOPE_STEER_GAIN * ff_scale) * near_eff
+            + (settings.FAR_SLOPE_STEER_GAIN * ff_scale) * far_eff
+            + (settings.LATERAL_ERROR_STEER_GAIN * kp_scale) * lat_eff
+        )
+        # Convert near-dominant command to equivalent steering angle in radians
+        near_dom_rad = (
+            near_dom_pct / max(settings.EPSILON_SAFE_DIV, settings.WHEEL_PERCENT_CENTER)
+        ) * settings.SIM_CAR_MAX_STEER_RAD
+
+        # 2. Pure Pursuit Speed-Adaptive Lookahead Arc Law:
         #    delta_pp = atan(2 * L_eff * sin(alpha) / L_d)
         lookahead_m = max(
             settings.PURE_PURSUIT_MIN_LOOKAHEAD_M,
@@ -175,27 +191,46 @@ class HybridStanleyPurePursuitController:
                 + settings.PURE_PURSUIT_LOOKAHEAD_GAIN_SEC * v_mps,
             ),
         )
-        z_la, y_la = self._select_lookahead_point(
-            ground_points=ground_points,
-            lookahead_m=lookahead_m,
-            fallback_cte_m=cte_m,
-            fallback_heading_rad=psi_err,
-        )
-        eff_dist = max(settings.PURE_PURSUIT_MIN_DIST_M, math.hypot(z_la, y_la))
-        alpha = math.atan2(y_la, max(settings.PURE_PURSUIT_MIN_DIST_M, z_la))
-        wheelbase_eff = settings.SIM_CAR_WHEELBASE_M * k_pp
-        pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
+        # Suppress Pure Pursuit noise completely when inside the straight-line deadband
+        if near_eff == 0.0 and lat_eff == 0.0 and far_eff == 0.0:
+            eff_dist = lookahead_m
+            pure_pursuit_rad = 0.0
+        else:
+            z_la, y_la = self._select_lookahead_point(
+                ground_points=ground_points,
+                lookahead_m=lookahead_m,
+                fallback_cte_m=cte_eff_m,
+                fallback_heading_rad=psi_err,
+            )
+            eff_dist = max(settings.PURE_PURSUIT_MIN_DIST_M, math.hypot(z_la, y_la))
+            alpha = math.atan2(y_la, max(settings.PURE_PURSUIT_MIN_DIST_M, z_la))
+            wheelbase_eff = settings.SIM_CAR_WHEELBASE_M * k_pp
+            pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
 
-        # 3. Blend Stanley + Pure Pursuit and map radians linearly to [0.0, 100.0]%
-        blended_rad = (
-            settings.HYBRID_STANLEY_WEIGHT * stanley_rad
-            + settings.HYBRID_PURE_PURSUIT_WEIGHT * pure_pursuit_rad
+        # Gate Pure Pursuit subtly when near dashes are completely straight (prevents far-curve pull)
+        pp_weight = (
+            settings.STEERING_HYBRID_PP_BLEND
+            if (near_eff != 0.0 or lat_eff != 0.0)
+            else settings.STEERING_HYBRID_PP_BLEND * settings.STANLEY_FAR_SLOPE_WEIGHT
         )
+        near_weight = 1.0 - pp_weight
+        blended_rad = near_weight * near_dom_rad + pp_weight * pure_pursuit_rad
+
+        # Subtle tightening assist ONLY when already curving near-field
+        if near_eff != 0.0 and (near_eff * d_psi) > 0.0:
+            blended_rad += settings.STANLEY_CURVATURE_DELTA_GAIN * d_psi
+
         steer_norm = blended_rad / max(settings.EPSILON_SAFE_DIV, settings.SIM_CAR_MAX_STEER_RAD)
+        # Keep pure zero inside deadband even if light PID integral/derivative trim is tiny
+        applied_trim = (
+            0.0
+            if (near_eff == 0.0 and far_eff == 0.0 and lat_eff == 0.0)
+            else settings.HYBRID_PID_TRIM_SCALE * trim_pct
+        )
         raw_wheel = (
             settings.WHEEL_PERCENT_CENTER
             + steer_norm * settings.WHEEL_PERCENT_CENTER
-            + settings.HYBRID_PID_TRIM_SCALE * trim_pct
+            + applied_trim
         )
         wheel_pct = max(
             settings.WHEEL_PERCENT_MIN,
@@ -211,6 +246,26 @@ class HybridStanleyPurePursuitController:
             cross_track_term_rad=cte_term,
             lookahead_dist_m=eff_dist,
         )
+
+    @staticmethod
+    def _apply_soft_deadband(value: float, deadband: float) -> float:
+        """Apply continuous soft deadband zeroing tiny jitter inside ``[-deadband, +deadband]``.
+
+        Description:
+            Eliminates straight-line micro-wander while keeping control output
+            smooth and continuous right outside the deadband boundary.
+
+        Args:
+            value (float): Raw signed error or angle.
+            deadband (float): Non-negative deadband half-width.
+
+        Returns:
+            float: Deadbanded signed value.
+        """
+        mag = abs(value)
+        if mag <= deadband:
+            return 0.0
+        return math.copysign(mag - deadband, value)
 
     @staticmethod
     def _select_lookahead_point(

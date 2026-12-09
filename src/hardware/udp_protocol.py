@@ -90,15 +90,29 @@ class UDPProtocol:
         return (steering_byte ^ throttle_byte ^ aux_byte) & settings.UDP_BYTE_MAX
 
     @classmethod
-    def wheel_pct_to_byte(cls, wheel_pct: float) -> int:
+    def wheel_pct_to_byte(
+        cls,
+        wheel_pct: float,
+        steering_trim: int = settings.DEFAULT_STEERING_TRIM,
+        invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
+        deadzone_jump: int = settings.STEERING_HARDWARE_DEADZONE_JUMP,
+    ) -> int:
         """Convert normalized steering percentage [0, 100]% to hardware Byte 9.
 
         Description:
-            Maps 0% -> ``STEERING_BYTE_MIN`` (0x40), 50% -> ``STEERING_BYTE_CENTER``
-            (0x80), and 100% -> ``STEERING_BYTE_MAX`` (0xC0) symmetrically.
+            Maps 50% (within ``STEERING_HARDWARE_CENTER_DEADBAND_PCT``) to
+            ``STEERING_BYTE_CENTER + steering_trim``. Any non-center steering
+            command jumps immediately past mechanical slack by ``deadzone_jump``
+            and scales cleanly to ``STEERING_BYTE_MIN`` (0x40) at 0% and
+            ``STEERING_BYTE_MAX`` (0xC0) at 100%. Supports optional hardware
+            steering inversion.
 
         Args:
             wheel_pct (float): Desired steering percentage (50% = straight).
+            steering_trim (int): Hardware center trim offset in [-20, +20] bytes.
+            invert_steering (bool): When True, mirrors left/right around 50%.
+            deadzone_jump (int): Byte jump outside center deadband to overcome
+                mechanical steering slack on the physical RC car.
 
         Returns:
             int: Clamped hardware steering byte in [0x40, 0xC0].
@@ -109,16 +123,36 @@ class UDPProtocol:
             settings.WHEEL_PERCENT_MAX,
             nan_default=settings.WHEEL_PERCENT_CENTER,
         )
-        normalized = (clamped - settings.WHEEL_PERCENT_MIN) / (
-            settings.WHEEL_PERCENT_MAX - settings.WHEEL_PERCENT_MIN
+        effective_wheel = (
+            settings.WHEEL_PERCENT_MAX - clamped if invert_steering else clamped
         )
-        span = settings.STEERING_BYTE_MAX - settings.STEERING_BYTE_MIN
-        raw_byte = int(round(settings.STEERING_BYTE_MIN + normalized * span))
-        return cls.clamp_int(
-            raw_byte,
+        safe_trim = cls.clamp_int(
+            steering_trim,
+            settings.MIN_STEERING_TRIM,
+            settings.MAX_STEERING_TRIM,
+        )
+        center_byte = cls.clamp_int(
+            settings.STEERING_BYTE_CENTER + safe_trim,
             settings.STEERING_BYTE_MIN,
             settings.STEERING_BYTE_MAX,
         )
+        offset_pct = effective_wheel - settings.WHEEL_PERCENT_CENTER
+        if abs(offset_pct) <= settings.STEERING_HARDWARE_CENTER_DEADBAND_PCT:
+            return center_byte
+
+        jump = max(0, int(deadzone_jump))
+        if offset_pct > 0.0:
+            mag = offset_pct / settings.WHEEL_PERCENT_CENTER
+            start_byte = min(settings.STEERING_BYTE_MAX, center_byte + jump)
+            span = settings.STEERING_BYTE_MAX - start_byte
+            raw_byte = int(round(start_byte + mag * span))
+            return cls.clamp_int(raw_byte, center_byte, settings.STEERING_BYTE_MAX)
+
+        mag = abs(offset_pct) / settings.WHEEL_PERCENT_CENTER
+        start_byte = max(settings.STEERING_BYTE_MIN, center_byte - jump)
+        span = start_byte - settings.STEERING_BYTE_MIN
+        raw_byte = int(round(start_byte - mag * span))
+        return cls.clamp_int(raw_byte, settings.STEERING_BYTE_MIN, center_byte)
 
     @classmethod
     def speed_pct_to_byte(
@@ -233,23 +267,32 @@ class UDPProtocol:
         wheel_pct: float,
         speed_pct: float,
         allow_reverse: bool = False,
+        steering_trim: int = settings.DEFAULT_STEERING_TRIM,
+        invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
     ) -> bytes:
         """Build a 16-byte UDP control packet from normalized wheel/speed values.
 
         Description:
-            Converts ``wheel_pct`` and ``speed_pct`` into safe actuator bytes
-            and encodes them with a valid XOR checksum.
+            Converts ``wheel_pct`` (with trim, deadzone compensation, and
+            optional inversion) and ``speed_pct`` (with motor stall deadzone
+            compensation) into safe actuator bytes with a valid XOR checksum.
 
         Args:
             wheel_pct (float): Steering percentage in [0.0, 100.0] (50% center).
             speed_pct (float): Speed percentage in [0.0, 100.0] (or negative if
                 ``allow_reverse=True``).
             allow_reverse (bool): Whether negative throttle values are allowed.
+            steering_trim (int): Hardware center trim byte offset in [-20, +20].
+            invert_steering (bool): Invert left/right hardware steering byte.
 
         Returns:
             bytes: Encoded 16-byte UDP packet ready for transmission.
         """
-        steer_byte = cls.wheel_pct_to_byte(wheel_pct)
+        steer_byte = cls.wheel_pct_to_byte(
+            wheel_pct,
+            steering_trim=steering_trim,
+            invert_steering=invert_steering,
+        )
         throttle_byte = cls.speed_pct_to_byte(speed_pct, allow_reverse=allow_reverse)
         return cls.build_packet_from_bytes(steer_byte, throttle_byte)
 

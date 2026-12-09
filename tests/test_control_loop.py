@@ -22,7 +22,13 @@ from src.control import (
 )
 from src.gui.widgets import compute_master_scaled_speeds
 from src.hardware import CarInterface, UDPProtocol
-from src.vision import ColorAgnosticVisionPipeline
+from src.vision import (
+    ColorAgnosticVisionPipeline,
+    LaneSegment,
+    LaneTrackingResult,
+    SlopeAnalysis,
+    VisionResult,
+)
 
 
 class StubCar(CarInterface):
@@ -781,3 +787,175 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         rev_full = UDPProtocol.speed_pct_to_byte(-100.0, allow_reverse=True)
         assert rev_full == settings.THROTTLE_BYTE_MAX_REV
         assert rev_full < rev_low <= settings.THROTTLE_BYTE_MIN_REV < settings.THROTTLE_BYTE_STOP
+
+    def test_near_slope_dominance_anti_drift_deadband_and_slope_signs(self) -> None:
+        """Verify dead-straight deadband, near-slope dominance, and strict steering signs.
+
+        Description:
+            Confirms:
+              1. Tiny straight-line jitter (|lat| < 0.03, |slope| < 3 deg) yields
+                 exact 50.0% steering (zero frame-1 left drift).
+              2. Straight near dashes + sharp far curve keeps steering calm near
+                 straight while slowing speed proactively (BRAKE_ENTRY).
+              3. Positive near slope (up-and-right) steers >50% and negative
+                 near slope (up-and-left) steers <50%.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        ctrl = HybridStanleyPurePursuitController()
+        spd = AdaptiveSpeedController()
+
+        # 1. Anti-drift deadband -> exact 50.0% on tiny straight-line noise
+        dead = ctrl.compute(
+            near_slope=-0.02,
+            far_slope=-0.02,
+            curvature_delta=0.0,
+            cross_track_error_m=-0.008,
+            speed_mps=1.2,
+            lateral_error=-0.02,
+        )
+        assert dead.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+
+        # 2. Straight near dashes + sharp far curve: calm steering, proactive braking
+        near_straight_far_curve = ctrl.compute(
+            near_slope=0.0,
+            far_slope=0.85,
+            curvature_delta=0.85,
+            cross_track_error_m=0.0,
+            speed_mps=1.6,
+            lateral_error=0.0,
+        )
+        assert abs(near_straight_far_curve.wheel_pct - 50.0) < 6.0
+        spd_val, phase = spd.compute_with_phase(
+            lateral_error=0.0,
+            curvature=0.75,
+            lane_detected=True,
+            near_slope=0.0,
+            far_slope=0.85,
+            curvature_delta=0.85,
+        )
+        assert phase == settings.CORNER_PHASE_BRAKE_ENTRY
+        assert spd_val < settings.DEFAULT_MAX_STRAIGHT_SPEED_PCT
+
+        # 3. Strict slope sign invariants
+        right_out = ctrl.compute(0.45, 0.45, 0.0, 0.0, speed_mps=1.0, lateral_error=0.0)
+        left_out = ctrl.compute(-0.45, -0.45, 0.0, 0.0, speed_mps=1.0, lateral_error=0.0)
+        assert right_out.wheel_pct > 50.0
+        assert left_out.wheel_pct < 50.0
+
+    def test_hard_turn_commitment_holds_lock_and_never_flips_on_dash_loss(self) -> None:
+        """Verify losing dashes mid-90-deg right turn holds strong right lock without flipping.
+
+        Description:
+            Feeds a sharp right corner (3 chained dashes angling right) to latch
+            ``committed_turn_dir == +1``, then feeds 10 consecutive blank frames
+            (0 dashes visible, mimicking dashes exiting the right frame edge),
+            asserting ``wheel_pct > 80%`` throughout and never flipping left.
+            Then feeds aligned straight dashes and confirms commitment clears.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        import numpy as np
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+
+        sharp_right_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.95,
+                center_points=[(380, 440), (470, 380), (560, 320)],
+                dashed_points=[(380, 440), (470, 380), (560, 320)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((380, 440), (470, 380), 1.5, 56.3)],
+                near_slope=0.85,
+                far_slope=0.90,
+                curvature=0.85,
+                lateral_error=0.35,
+                target_point=(470, 380),
+                curvature_delta=0.05,
+                cross_track_error_m=0.22,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+        )
+        cmd_enter = autopilot.compute_command(sharp_right_vision, dt=0.033)
+        assert autopilot.committed_turn_dir == 1
+        assert cmd_enter.wheel_pct > 65.0
+
+        # Dashes exit right edge of frame (0 dashes visible) -> MUST hold right lock (>80%), NEVER flip left!
+        lost_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 372),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+        )
+        for _ in range(10):
+            cmd_hold = autopilot.compute_command(lost_vision, dt=0.033)
+            assert cmd_hold.wheel_pct > 80.0
+            assert cmd_hold.speed_pct > 0.0
+
+        # Re-aligned straight multi-dash frames clear commitment cleanly
+        aligned_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.95,
+                center_points=[(320, 440), (320, 380), (320, 320)],
+                dashed_points=[(320, 440), (320, 380), (320, 320)],
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (320, 380), 0.0, 0.0)],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+        )
+        for _ in range(6):
+            autopilot.compute_command(aligned_vision, dt=0.033)
+        assert autopilot.committed_turn_dir == 0

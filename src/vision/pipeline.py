@@ -118,12 +118,17 @@ class ColorAgnosticVisionPipeline:
         height, width = frame_bgr.shape[:2]
 
         pre = self._preprocessor.process(frame_bgr)
-        tracking = self._tracker.track(pre=pre, frame_width=width)
+        tracking = self._tracker.track(
+            pre=pre,
+            frame_width=width,
+            camera_center_offset_pct=self._profile.camera_center_offset_pct,
+        )
         slope = SlopeAnalyzer.analyze(
             tracking=tracking,
             frame_width=width,
             frame_height=height,
             roi_y_start=pre.roi_y_start,
+            camera_center_offset_pct=self._profile.camera_center_offset_pct,
         )
         debug_mask = self._build_debug_mask(pre)
         elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND

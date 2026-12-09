@@ -238,10 +238,16 @@ class TeslaOverlayRenderer:
                     lineType=cv2.LINE_AA,
                 )
 
-        # Crisp neon green-yellow diamond beacons marking verified dashed center segments
-        # visually distinct from the solid blue outer lane borders
+        # Crisp neon markers on every chained dash centroid; highlight the
+        # primary NEAR dashes (P_0, P_1, P_2) distinctly with glowing rings!
         d_rad = settings.DASH_MARKER_DIAMOND_HALF_PX
-        for dx_pt, dy_pt in dashed_points:
+        for idx, (dx_pt, dy_pt) in enumerate(dashed_points):
+            is_primary_near = idx < settings.DASH_PRIMARY_NEAR_COUNT
+            fill_color = (
+                settings.COLOR_NEAR_DASH_MARKING_BGR
+                if is_primary_near
+                else settings.COLOR_DASHED_MARKING_BGR
+            )
             diamond = np.array(
                 [
                     (dx_pt, dy_pt - d_rad),
@@ -251,7 +257,7 @@ class TeslaOverlayRenderer:
                 ],
                 dtype=np.int32,
             )
-            cv2.fillPoly(canvas, [diamond], settings.COLOR_DASHED_MARKING_BGR)
+            cv2.fillPoly(canvas, [diamond], fill_color)
             cv2.polylines(
                 canvas,
                 [diamond],
@@ -260,6 +266,15 @@ class TeslaOverlayRenderer:
                 thickness=2,
                 lineType=cv2.LINE_AA,
             )
+            if is_primary_near:
+                cv2.circle(
+                    canvas,
+                    (dx_pt, dy_pt),
+                    settings.NEAR_DASH_MARKER_RADIUS_PX,
+                    settings.COLOR_SLOPE_VECTOR_BGR,
+                    2,
+                    cv2.LINE_AA,
+                )
 
     @staticmethod
     def _draw_slope_vectors(canvas: np.ndarray, vision: VisionResult) -> None:

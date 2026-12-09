@@ -376,6 +376,55 @@ class TestColorAgnosticVisionPipeline:
         assert res_right.tracking.detected is True
         assert res_right.slope.lateral_error < -0.12
 
+    @pytest.mark.parametrize(
+        ("road_luma", "line_luma"),
+        [(220, 20), (38, 235)],
+        ids=["white_mat", "dark_mat"],
+    )
+    def test_pure_dashed_detector_rejects_borders_horizontal_edges_and_floor_grout(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+        road_luma: int,
+        line_luma: int,
+    ) -> None:
+        """Verify pure dashed-line tracker ignores solid borders and bare floor grout lines.
+
+        Description:
+            Checks that (1) on light and dark mats with bold borders and a
+            horizontal mat edge, ``left_boundary``/``right_boundary`` remain
+            empty (no fake border hallucination) while chained ``dashed_points``
+            lock cleanly onto real center dashes, and (2) on a bare tiled floor
+            with a long solid tile grout line, the detector refuses to lock.
+
+        Args:
+            frame_factory (Callable[..., np.ndarray]): Frame generator fixture.
+            road_luma (int): Road mat surface intensity.
+            line_luma (int): Lane marking intensity.
+
+        Returns:
+            None.
+        """
+        import cv2
+
+        frame = frame_factory(road_luma=road_luma, line_luma=line_luma, curve_shift_px=0.0)
+        # Add a bold horizontal mat edge across the upper ROI
+        cv2.line(frame, (0, 275), (639, 275), (line_luma, line_luma, line_luma), 10)
+        pipe = ColorAgnosticVisionPipeline()
+        res = pipe.process(frame)
+        assert res.tracking.detected is True
+        assert res.tracking.left_boundary == []
+        assert res.tracking.right_boundary == []
+        assert len(res.tracking.dashed_points) >= 2
+        assert all(abs(px - 320) < 40 for px, _ in res.tracking.dashed_points)
+
+        # Bare tiled floor with a single long diagonal grout line (no dashes!) -> NO LOCK
+        tile_floor = np.full((480, 640, 3), 185, dtype=np.uint8)
+        cv2.line(tile_floor, (120, 479), (290, 240), (65, 65, 65), 6)
+        pipe_floor = ColorAgnosticVisionPipeline()
+        res_floor = pipe_floor.process(tile_floor)
+        assert res_floor.tracking.detected is False
+        assert res_floor.tracking.dashed_points == []
+
 
 class TestTeslaOverlayRenderer:
     """Verifies Tesla-style AR overlay rendering and bright yellow centerline.

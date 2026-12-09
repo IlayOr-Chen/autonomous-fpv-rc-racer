@@ -1098,6 +1098,10 @@ class MissionControlWindow(QMainWindow):
         rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
 
         driver = RCCarDriver()
+        driver.update_calibration(
+            steering_trim=self._profile.steering_trim,
+            invert_steering=self._profile.invert_steering,
+        )
         driver.connect()
         self._rc_driver = driver
 
@@ -1231,6 +1235,11 @@ class MissionControlWindow(QMainWindow):
         self._profile = profile
         self._vision.update_profile(profile)
         self._autopilot.update_profile(profile)
+        if self._rc_driver is not None:
+            self._rc_driver.update_calibration(
+                steering_trim=profile.steering_trim,
+                invert_steering=profile.invert_steering,
+            )
         self._master_speed_panel.set_master_speed(
             int(round(profile.target_cruise_speed_pct)),
             emit=False,

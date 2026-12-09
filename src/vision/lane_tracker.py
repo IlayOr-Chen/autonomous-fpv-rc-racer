@@ -1,14 +1,17 @@
-"""Bottom-up horizontal strip lane tracker with adjacent-lane rejection.
+"""Pure Dashed-Center-Line blob detector and bottom-up nearest-neighbor chainer.
 
 Description:
-    Tracks left solid border, dashed center line, and right solid border
-    simultaneously from the bottom of the ROI (closest to the car) upward.
-    Anchoring from the bottom and enforcing perspective corridor bounds
-    prevents distant parallel lanes on the mat from hijacking steering, while
-    single-border inference and turn-memory fallback preserve smooth tracking
-    through sharp 90-degree corners and U-turn hairpins.
+    Tracks ONLY genuine discrete dashed center-line markings bottom-up without
+    relying on or hallucinating solid outer road borders. Uses color-agnostic
+    connected-component geometry filtering (width, height, area, and bilateral
+    road-surface flank symmetry calibrated from real RC car footage) to reject
+    solid outer borders, horizontal mat boundaries, shadows, shoes, and floor
+    tile grout lines, then chains consecutive dashes upward (P_0 -> P_1 -> ...)
+    within a strict perspective-scaled step radius and forward cone angle.
 """
 
+from dataclasses import dataclass
+import math
 from typing import List, Optional, Tuple
 
 import cv2
@@ -18,24 +21,48 @@ from src.config import settings
 from src.vision.models import LaneTrackingResult, PreprocessOutput, StripObservation
 
 
-ClassifiedRun = Tuple[float, float, str]
+@dataclass(frozen=True)
+class DashBlob:
+    """Validated discrete center-dash candidate in working-ROI coordinates.
+
+    Description:
+        Represents one connected component that passed perspective geometry
+        bounds and bilateral road-surface flank symmetry checks.
+
+    Args:
+        cx (float): Centroid x-coordinate in working ROI pixels.
+        cy (float): Centroid y-coordinate in working ROI pixels (larger = closer).
+        width (float): Bounding-box width in working ROI pixels.
+        height (float): Bounding-box height in working ROI pixels.
+        area (float): Pixel area in working ROI pixels.
+        min_flank_road (float): Minimum road coverage across left/right flanks [0, 1].
+    """
+
+    cx: float
+    cy: float
+    width: float
+    height: float
+    area: float
+    min_flank_road: float
 
 
 class BottomUpLaneTracker:
-    """Tracks the active lane bottom-up across horizontal ROI strips.
+    """Pure Dashed-Center-Line tracker using blob filtering and bottom-up chaining.
 
     Description:
-        Maintains temporal anchor continuity, dynamic perspective lane-width
-        estimation, 3-feature fusion (left border + center dash + right border),
-        polynomial/polyline smoothing, and blind-corner turn memory.
+        Extracts discrete center dashes strictly surrounded by drivable road
+        surface on both sides, locks onto the bottom-most active lane anchor
+        dash (with temporal continuity to reject adjacent track loops), chains
+        dashes upward inside a tight forward cone, and maintains brief turn
+        memory during temporary blind-corner occlusions.
     """
 
     def __init__(self) -> None:
-        """Initialize temporal tracking state and turn-memory buffers.
+        """Initialize temporal anchor continuity and blind-corner turn memory.
 
         Description:
-            Starts unanchored until the first frame establishes lane center and
-            width baselines.
+            Starts unanchored until the first frame establishes a valid dashed
+            center-line chain.
 
         Args:
             None.
@@ -43,16 +70,14 @@ class BottomUpLaneTracker:
         Returns:
             None.
         """
-        self._last_anchor_x: Optional[float] = None
+        self._last_anchor_full: Optional[Tuple[float, float]] = None
         self._last_center_points: List[Tuple[int, int]] = []
-        self._last_left_boundary: List[Tuple[int, int]] = []
-        self._last_right_boundary: List[Tuple[int, int]] = []
+        self._last_slope_dx_dy: float = 0.0
         self._blind_frames: int = 0
-        self._learned_bottom_half_w: Optional[float] = None
         self._last_known_lane_side: float = 0.0
 
     def reset(self) -> None:
-        """Reset all temporal smoothing and turn-memory history.
+        """Reset all temporal anchor and turn-memory history.
 
         Description:
             Should be invoked when switching videos, restarting simulation, or
@@ -64,223 +89,180 @@ class BottomUpLaneTracker:
         Returns:
             None.
         """
-        self._last_anchor_x = None
+        self._last_anchor_full = None
         self._last_center_points = []
-        self._last_left_boundary = []
-        self._last_right_boundary = []
+        self._last_slope_dx_dy = 0.0
         self._blind_frames = 0
-        self._learned_bottom_half_w = None
         self._last_known_lane_side = 0.0
 
     def track(
         self,
         pre: PreprocessOutput,
         frame_width: int,
+        camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
     ) -> LaneTrackingResult:
-        """Track the active lane bottom-up from a preprocessed marking mask.
+        """Detect discrete center dashes and chain them bottom-up from closest upward.
 
         Description:
-            Scans ``NUM_TRACKING_STRIPS`` horizontal bands from bottom to top,
-            extracts valid marking runs, matches them against predicted
-            left/center/right corridors, fuses them into lane centers, fits a
-            smooth trajectory, and falls back gracefully to turn memory when a
-            sharp hairpin briefly obscures lane lines.
+            Filters connected components in the active near-to-mid ROI to
+            retain only genuine dashed center markings, selects the bottom-most
+            active-lane anchor dash P_0, chains consecutive upward dashes
+            P_0 -> P_1 -> ... -> P_k inside strict distance and cone bounds,
+            and returns clean dash points and bright-yellow trajectory points
+            with NO hallucinated solid road borders.
 
         Args:
             pre (PreprocessOutput): Output of ``ColorAgnosticPreprocessor``.
             frame_width (int): Full frame width in pixels.
+            camera_center_offset_pct (float): Calibrated camera center offset in
+                percent of frame width (default 0.0%).
 
         Returns:
-            LaneTrackingResult: Smoothed lane center, boundaries, and confidence.
+            LaneTrackingResult: Chained dashed-line trajectory and confidence.
         """
         marking_mask = pre.marking_mask
         road_mask = pre.road_mask
         roi_h, roi_w = marking_mask.shape[:2]
         scale_x = pre.scale_x
         scale_y = pre.scale_y
-        num_strips = settings.NUM_TRACKING_STRIPS
 
-        # Strictly focus on near-to-mid field by ignoring the distant top band of the ROI
         active_top_y = int(round(float(roi_h) * settings.FAR_FIELD_IGNORE_TOP_RATIO))
-        active_h = max(num_strips, roi_h - active_top_y)
-        strip_h = max(1.0, float(active_h) / float(num_strips))
+        active_h = max(1, roi_h - active_top_y)
 
-        # Connected-component analysis on active marking mask to distinguish
-        # short broken center dashes from long unbroken solid outer borders
-        active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
-        _, comp_labels, comp_stats, _ = cv2.connectedComponentsWithStats(
-            active_markings,
-            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
+        dash_blobs = self._extract_dash_blobs(
+            marking_mask=marking_mask,
+            road_mask=road_mask,
+            active_top_y=active_top_y,
+            active_h=active_h,
+            roi_w=roi_w,
+        )
+        if not dash_blobs:
+            return self._build_turn_memory_fallback(frame_width)
+
+        center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
+        cal_center_work = float(roi_w) * float(
+            np.clip(
+                center_frac,
+                settings.CAMERA_CENTER_FRACTION_MIN,
+                settings.CAMERA_CENTER_FRACTION_MAX,
+            )
         )
 
-        # Anchor bottom strip near previous lane center (scaled to working width)
-        default_center = float(roi_w) * 0.5
-        pred_center = (
-            (self._last_anchor_x / scale_x)
-            if self._last_anchor_x is not None
-            else default_center
+        prev_anchor_work: Optional[Tuple[float, float]] = None
+        if self._last_anchor_full is not None:
+            prev_anchor_work = (
+                self._last_anchor_full[0] / max(settings.EPSILON_SAFE_DIV, scale_x),
+                (self._last_anchor_full[1] - float(pre.roi_y_start))
+                / max(settings.EPSILON_SAFE_DIV, scale_y),
+            )
+
+        chain = self._chain_dashes_bottom_up(
+            blobs=dash_blobs,
+            cal_center_work=cal_center_work,
+            prev_anchor_work=prev_anchor_work,
+            roi_h=roi_h,
+            roi_w=roi_w,
+            active_top_y=active_top_y,
         )
-        base_bottom_half_w = (
-            (self._learned_bottom_half_w / scale_x)
-            if self._learned_bottom_half_w is not None
-            else float(roi_w) * settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO
-        )
-        top_half_w = float(roi_w) * settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO
-
-        observations: List[StripObservation] = []
-        dashed_points: List[Tuple[int, int]] = []
-        running_dx: float = 0.0
-        measured_bottom_half_widths: List[float] = []
-
-        for strip_idx in range(num_strips):
-            # Bottom-to-top strip indexing: strip_idx=0 is closest to the car
-            y1_roi = int(round(roi_h - strip_idx * strip_h))
-            y0_roi = max(active_top_y, int(round(roi_h - (strip_idx + 1) * strip_h)))
-            if y1_roi <= y0_roi:
-                continue
-
-            progress = float(strip_idx) / float(max(1, num_strips - 1))
-            expected_half_w = base_bottom_half_w * (1.0 - progress) + top_half_w * progress
-            y_center_work = (float(y0_roi) + float(y1_roi)) * 0.5
-            y_center_full = pre.roi_y_start + int(round(y_center_work * scale_y))
-
-            strip_slice = marking_mask[y0_roi:y1_roi, 0:roi_w]
-            road_slice = road_mask[y0_roi:y1_roi, 0:roi_w]
-            label_slice = comp_labels[y0_roi - active_top_y : y1_roi - active_top_y, 0:roi_w]
-            runs = self._extract_classified_runs(
-                strip_mask=strip_slice,
-                road_strip=road_slice,
-                label_strip=label_slice,
-                comp_stats=comp_stats,
-                active_roi_h=active_h,
-                frame_width=roi_w,
-            )
-            if not runs:
-                pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
-                continue
-
-            matched = self._match_strip_features(
-                runs=runs,
-                pred_center=pred_center,
-                expected_half_w=expected_half_w,
-                frame_width=roi_w,
-                is_bottom_zone=(strip_idx < settings.BOTTOM_ZONE_STRIP_COUNT),
-            )
-            if matched is None:
-                pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
-                continue
-
-            left_x, dash_x, right_x, fused_center, used_half_w, conf = matched
-
-            # Enforce tight maximum horizontal step jump between consecutive strips
-            if observations:
-                prev_center_work = observations[-1].center_x / scale_x
-                max_shift = float(roi_w) * settings.MAX_STRIP_STEP_SHIFT_RATIO
-                step_delta = fused_center - prev_center_work
-                if abs(step_delta) > max_shift * settings.MAX_STEP_JUMP_MULTIPLIER:
-                    pred_center = self._advance_prediction(pred_center, running_dx, roi_w)
-                    continue
-                dx_alpha = settings.RUNNING_DX_SMOOTHING_ALPHA
-                running_dx = (1.0 - dx_alpha) * running_dx + dx_alpha * float(
-                    np.clip(step_delta, -max_shift, max_shift)
-                )
-
-            if (
-                left_x is not None
-                and right_x is not None
-                and strip_idx < settings.WIDTH_LEARNING_STRIP_LIMIT
-            ):
-                inferred_bottom_hw = (right_x - left_x) * 0.5 / max(
-                    settings.PERSPECTIVE_WIDTH_DECAY_MIN,
-                    1.0 - progress * settings.PERSPECTIVE_WIDTH_DECAY_SLOPE,
-                )
-                min_hw = float(roi_w) * settings.MIN_LANE_WIDTH_RATIO * 0.5
-                max_hw = float(roi_w) * settings.MAX_LANE_WIDTH_RATIO * 0.5
-                measured_bottom_half_widths.append(
-                    float(np.clip(inferred_bottom_hw, min_hw, max_hw)) * scale_x
-                )
-
-            # Scale matched working-resolution coordinates cleanly back to display frame space
-            obs = StripObservation(
-                y_full=y_center_full,
-                left_x=(left_x * scale_x) if left_x is not None else None,
-                dash_x=(dash_x * scale_x) if dash_x is not None else None,
-                right_x=(right_x * scale_x) if right_x is not None else None,
-                center_x=fused_center * scale_x,
-                estimated_half_width=used_half_w * scale_x,
-                confidence=conf,
-            )
-            observations.append(obs)
-            if dash_x is not None:
-                dashed_points.append((int(round(dash_x * scale_x)), y_center_full))
-
-            pred_center = self._advance_prediction(fused_center, running_dx, roi_w)
-
-        if measured_bottom_half_widths:
-            median_hw = float(np.median(measured_bottom_half_widths))
-            if self._learned_bottom_half_w is None:
-                self._learned_bottom_half_w = median_hw
-            else:
-                self._learned_bottom_half_w = (
-                    (1.0 - settings.LANE_SMOOTHING_ALPHA) * self._learned_bottom_half_w
-                    + settings.LANE_SMOOTHING_ALPHA * median_hw
-                )
-
-        if len(observations) < settings.MIN_POINTS_FOR_SLOPE:
+        if not chain:
             return self._build_turn_memory_fallback(frame_width)
 
         self._blind_frames = 0
-        raw_center_pts, raw_left_pts, raw_right_pts = self._fit_smooth_trajectories(
-            observations=observations,
-            frame_width=frame_width,
-        )
-        smoothed_center = self._blend_points(self._last_center_points, raw_center_pts)
-        smoothed_left = self._blend_points(self._last_left_boundary, raw_left_pts)
-        smoothed_right = self._blend_points(self._last_right_boundary, raw_right_pts)
 
-        # Update temporal anchor and lane-side memory from bottom-most smoothed center point
-        bottom_x = float(smoothed_center[0][0])
-        if self._last_anchor_x is None:
-            self._last_anchor_x = bottom_x
-        else:
-            self._last_anchor_x = (
-                (1.0 - settings.LANE_SMOOTHING_ALPHA) * self._last_anchor_x
-                + settings.LANE_SMOOTHING_ALPHA * bottom_x
+        # Scale chained dash centroids cleanly back to full display frame coordinates
+        dashed_points: List[Tuple[int, int]] = []
+        observations: List[StripObservation] = []
+        for blob in chain:
+            fx = float(np.clip(blob.cx * scale_x, 0.0, float(frame_width - 1)))
+            fy = float(pre.roi_y_start) + blob.cy * scale_y
+            ix = int(round(fx))
+            iy = int(round(fy))
+            dashed_points.append((ix, iy))
+            observations.append(
+                StripObservation(
+                    y_full=iy,
+                    left_x=None,
+                    dash_x=fx,
+                    right_x=None,
+                    center_x=fx,
+                    estimated_half_width=float(frame_width)
+                    * settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO,
+                    confidence=blob.min_flank_road,
+                )
             )
 
-        frame_mid = float(frame_width) * 0.5
-        bottom_half_w = max(
+        # Build clean yellow center trajectory strictly from the chained dashes
+        if len(dashed_points) >= settings.MIN_POINTS_FOR_SLOPE:
+            center_points = list(dashed_points)
+            p0 = dashed_points[0]
+            p1 = dashed_points[1]
+            dy_near = max(1.0, float(p0[1] - p1[1]))
+            inst_slope = float(p1[0] - p0[0]) / dy_near
+            alpha = settings.LANE_SMOOTHING_ALPHA
+            self._last_slope_dx_dy = (1.0 - alpha) * self._last_slope_dx_dy + alpha * inst_slope
+            overall_conf = float(
+                np.clip(
+                    settings.DASH_CONF_BASE_MULTI
+                    + settings.DASH_CONF_PER_BLOB_WEIGHT * float(len(dashed_points) - 1),
+                    0.0,
+                    1.0,
+                )
+            )
+        else:
+            # Single visible dash: project short continuation along last known slope
+            p0 = dashed_points[0]
+            synth_dy = max(
+                float(settings.SIM_MIN_MAT_THICKNESS_PX),
+                float(pre.roi_y_end - pre.roi_y_start) * settings.DASH_SINGLE_SYNTH_DY_RATIO,
+            )
+            synth_x = int(
+                round(
+                    float(
+                        np.clip(
+                            float(p0[0]) + self._last_slope_dx_dy * synth_dy,
+                            0.0,
+                            float(frame_width - 1),
+                        )
+                    )
+                )
+            )
+            synth_y = max(pre.roi_y_start, int(round(float(p0[1]) - synth_dy)))
+            center_points = [p0, (synth_x, synth_y)]
+            overall_conf = settings.DASH_CONF_MIN_SINGLE
+
+        # Update temporal anchor & lane-side memory from bottom-most chained dash P_0
+        anchor_x = float(dashed_points[0][0])
+        anchor_y = float(dashed_points[0][1])
+        self._last_anchor_full = (anchor_x, anchor_y)
+        self._last_center_points = center_points
+
+        cal_center_full = float(frame_width) * float(
+            np.clip(
+                center_frac,
+                settings.CAMERA_CENTER_FRACTION_MIN,
+                settings.CAMERA_CENTER_FRACTION_MAX,
+            )
+        )
+        norm_span = max(
             settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX,
-            float(observations[0].estimated_half_width),
+            float(frame_width) * settings.DASH_BORDER_PROXIMITY_NORM_RATIO,
         )
         near_border_proximity = float(
-            min(settings.MAX_BORDER_PROXIMITY_METRIC, abs(bottom_x - frame_mid) / bottom_half_w)
-        )
-        if abs(bottom_x - frame_mid) > settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX:
-            self._last_known_lane_side = 1.0 if bottom_x > frame_mid else -1.0
-
-        self._last_center_points = smoothed_center
-        self._last_left_boundary = smoothed_left
-        self._last_right_boundary = smoothed_right
-
-        coverage = float(len(observations)) / float(num_strips)
-        mean_strip_conf = float(np.mean([o.confidence for o in observations]))
-        overall_conf = float(
-            np.clip(
-                settings.CONFIDENCE_COVERAGE_WEIGHT * coverage
-                + settings.CONFIDENCE_STRIP_WEIGHT * mean_strip_conf,
-                0.0,
-                1.0,
+            min(
+                settings.MAX_BORDER_PROXIMITY_METRIC,
+                abs(anchor_x - cal_center_full) / norm_span,
             )
         )
+        if abs(anchor_x - cal_center_full) > settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX:
+            self._last_known_lane_side = 1.0 if anchor_x > cal_center_full else -1.0
 
         return LaneTrackingResult(
             detected=True,
             using_turn_memory=False,
             confidence=overall_conf,
-            center_points=smoothed_center,
-            left_boundary=smoothed_left,
-            right_boundary=smoothed_right,
+            center_points=center_points,
+            left_boundary=[],
+            right_boundary=[],
             dashed_points=dashed_points,
             observations=observations,
             near_border_proximity=near_border_proximity,
@@ -288,497 +270,309 @@ class BottomUpLaneTracker:
         )
 
     @staticmethod
-    def _extract_classified_runs(
-        strip_mask: np.ndarray,
-        road_strip: np.ndarray,
-        label_strip: np.ndarray,
-        comp_stats: np.ndarray,
-        active_roi_h: int,
-        frame_width: int,
-    ) -> List[ClassifiedRun]:
-        """Extract horizontal marking runs classified as dashed center vs. solid outer borders.
+    def _extract_dash_blobs(
+        marking_mask: np.ndarray,
+        road_mask: np.ndarray,
+        active_top_y: int,
+        active_h: int,
+        roi_w: int,
+    ) -> List[DashBlob]:
+        """Extract genuine center-dash connected components while rejecting solid borders.
 
         Description:
-            Projects the binary strip vertically to find valid horizontal runs,
-            then classifies each run color-agnostically using TWO physical cues:
-              1. Connected-component vertical continuity: broken short segments
-                 (``span_ratio <= DASH_COMPONENT_MAX_HEIGHT_RATIO``) vs. long
-                 unbroken solid borders (``span_ratio >= SOLID_COMPONENT_MIN_HEIGHT_RATIO``).
-              2. Left/right ``road_mask`` flank symmetry: center dashes sit
-                 between drivable road surface on BOTH sides, whereas solid
-                 outer borders have road surface on one flank and off-track
-                 background on the opposite flank.
+            Applies strict perspective-aware bounding-box and area limits
+            calibrated from Phase 0 real RC car video measurements, then
+            requires drivable ``road_mask`` surface on BOTH left and right
+            sides of every candidate blob so solid outer borders, horizontal
+            mat boundaries, shoes, and floor tile grout lines are 100% rejected.
 
         Args:
-            strip_mask (np.ndarray): Binary uint8 slice of one horizontal strip.
-            road_strip (np.ndarray): Binary uint8 isolated road-mat slice for this strip.
-            label_strip (np.ndarray): Connected-component label slice matching ``strip_mask``.
-            comp_stats (np.ndarray): Component statistics from ``connectedComponentsWithStats``.
-            active_roi_h (int): Height of the active near-to-mid ROI in pixels.
-            frame_width (int): Working width of the ROI in pixels.
+            marking_mask (np.ndarray): Binary marking mask (working ROI).
+            road_mask (np.ndarray): Binary isolated road surface mask (working ROI).
+            active_top_y (int): Top row of active near-to-mid ROI band.
+            active_h (int): Height of active band in pixels.
+            roi_w (int): Working width of the ROI in pixels.
 
         Returns:
-            List[ClassifiedRun]: Filtered ``(center_x, width, role)`` tuples.
+            List[DashBlob]: Validated discrete dash blobs sorted bottom-to-top.
         """
-        strip_h, strip_w = strip_mask.shape[:2]
-        min_active_rows = max(1, int(round(strip_h * settings.STRIP_ACTIVE_ROW_FRACTION)))
-        col_counts = np.count_nonzero(strip_mask, axis=0)
-        active = col_counts >= min_active_rows
-
-        if not np.any(active):
+        roi_h = marking_mask.shape[0]
+        active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
+        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+            active_markings,
+            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
+        )
+        if num_labels <= 1:
             return []
 
-        padded = np.concatenate(([False], active, [False]))
-        transitions = np.diff(padded.astype(np.int8))
-        starts = np.flatnonzero(transitions == 1)
-        ends = np.flatnonzero(transitions == -1)
-
-        max_run_w = float(frame_width) * settings.MAX_RUN_WIDTH_RATIO
-        probe_in = max(1, int(round(float(frame_width) * settings.ROAD_FLANK_PROBE_INNER_RATIO)))
-        probe_out = max(
-            probe_in + 2,
-            int(round(float(frame_width) * settings.ROAD_FLANK_PROBE_OUTER_RATIO)),
+        road_bool = road_mask > 0
+        roi_area = float(max(1, roi_w * active_h))
+        pad_in = max(1, int(round(float(roi_w) * settings.DASH_FLANK_PROBE_INNER_RATIO)))
+        pad_out = max(
+            pad_in + settings.DASH_EDGE_MARGIN_PX,
+            int(round(float(roi_w) * settings.DASH_FLANK_PROBE_OUTER_RATIO)),
         )
-        road_col_frac = np.mean(road_strip > 0, axis=0)
-        denom_h = float(max(1, active_roi_h))
 
-        runs: List[ClassifiedRun] = []
-        for s_idx, e_idx in zip(starts, ends):
-            width = float(e_idx - s_idx)
-            if not (settings.MIN_RUN_WIDTH_PX <= width <= max_run_w):
+        blobs: List[DashBlob] = []
+        for cid in range(1, num_labels):
+            bx = int(stats[cid, cv2.CC_STAT_LEFT])
+            by_rel = int(stats[cid, cv2.CC_STAT_TOP])
+            bw = int(stats[cid, cv2.CC_STAT_WIDTH])
+            bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+
+            if (
+                area < settings.DASH_MIN_AREA_PX
+                or bw < settings.DASH_MIN_WIDTH_PX
+                or bh < settings.DASH_MIN_HEIGHT_PX
+            ):
                 continue
 
-            center_x = (float(s_idx) + float(e_idx - 1)) * 0.5
+            w_ratio = float(bw) / float(max(1, roi_w))
+            h_ratio = float(bh) / float(max(1, active_h))
+            area_ratio = float(area) / roi_area
 
-            # 1. Connected-component longitudinal vertical span ratio
-            run_labels = label_strip[:, int(s_idx) : int(e_idx)]
-            pos_labels = run_labels[run_labels > 0]
-            if pos_labels.size > 0:
-                unique_lbls = np.unique(pos_labels)
-                max_comp_h = max(int(comp_stats[int(lbl), cv2.CC_STAT_HEIGHT]) for lbl in unique_lbls)
-                span_ratio = float(max_comp_h) / denom_h
-            else:
-                span_ratio = 0.0
-
-            # 2. Left vs. right road-surface flank coverage
-            left_x0 = max(0, int(s_idx) - probe_out)
-            left_x1 = max(0, int(s_idx) - probe_in)
-            right_x0 = min(strip_w, int(e_idx) + probe_in)
-            right_x1 = min(strip_w, int(e_idx) + probe_out)
-
-            left_road = (
-                float(np.mean(road_col_frac[left_x0:left_x1]))
-                if left_x1 > left_x0
-                else 0.0
-            )
-            right_road = (
-                float(np.mean(road_col_frac[right_x0:right_x1]))
-                if right_x1 > right_x0
-                else 0.0
-            )
-            flank_diff = right_road - left_road
-
-            # Classify role strictly: solid borders can NEVER be mistaken for center dashes
-            if flank_diff >= settings.ROAD_FLANK_ASYMMETRY_THRESHOLD:
-                role = settings.RUN_ROLE_SOLID_LEFT
-            elif flank_diff <= -settings.ROAD_FLANK_ASYMMETRY_THRESHOLD:
-                role = settings.RUN_ROLE_SOLID_RIGHT
-            elif span_ratio >= settings.SOLID_COMPONENT_MIN_HEIGHT_RATIO:
-                role = settings.RUN_ROLE_SOLID_UNKNOWN
-            elif (
-                span_ratio <= settings.DASH_COMPONENT_MAX_HEIGHT_RATIO
-                and min(left_road, right_road) >= settings.ROAD_FLANK_BOTH_MIN_RATIO
+            # Reject long continuous solid borders, horizontal mat boundaries, and large shadows
+            if (
+                w_ratio > settings.DASH_MAX_WIDTH_RATIO
+                or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
+                or area_ratio > settings.DASH_MAX_AREA_RATIO
             ):
-                role = settings.RUN_ROLE_DASH
-            else:
-                role = settings.RUN_ROLE_SOLID_UNKNOWN
+                continue
 
-            runs.append((center_x, width, role))
-        return runs
+            by = by_rel + active_top_y
+            y0 = max(0, by)
+            y1 = min(roi_h, by + bh)
+            if y1 <= y0:
+                continue
 
-    @staticmethod
-    def _match_strip_features(
-        runs: List[ClassifiedRun],
-        pred_center: float,
-        expected_half_w: float,
-        frame_width: int,
-        is_bottom_zone: bool,
-    ) -> Optional[Tuple[Optional[float], Optional[float], Optional[float], float, float, float]]:
-        """Match classified horizontal runs strictly to dashed center and solid borders.
+            # Probe drivable road surface on BOTH left and right flanks of this blob
+            lx0 = max(0, bx - pad_out)
+            lx1 = max(0, bx - pad_in)
+            rx0 = min(roi_w, bx + bw + pad_in)
+            rx1 = min(roi_w, bx + bw + pad_out)
 
-        Description:
-            Enforces the strict edge-rejection rule: solid outer borders
-            (``SOLID_LEFT_BORDER``, ``SOLID_RIGHT_BORDER``, ``SOLID_BORDER``)
-            are NEVER assigned as the center dashed line. If the car sits right
-            on top of an outer border, that border is matched to its true side
-            (left or right) and the target center is shifted inward by half a
-            lane width so the car immediately steers back onto the dashed center.
+            has_left_probe = (lx1 - lx0) >= settings.DASH_MIN_WIDTH_PX
+            has_right_probe = (rx1 - rx0) >= settings.DASH_MIN_WIDTH_PX
+            left_road = float(np.mean(road_bool[y0:y1, lx0:lx1])) if has_left_probe else 0.0
+            right_road = float(np.mean(road_bool[y0:y1, rx0:rx1])) if has_right_probe else 0.0
 
-        Args:
-            runs (List[ClassifiedRun]): Candidate ``(cx, width, role)`` runs.
-            pred_center (float): Predicted lane center x for this strip.
-            expected_half_w (float): Expected perspective lane half-width.
-            frame_width (int): Working frame width in pixels.
-            is_bottom_zone (bool): Slightly wider initial lock tolerance near car.
-
-        Returns:
-            Optional[Tuple[Optional[float], Optional[float], Optional[float], float, float, float]]:
-                ``(left_x, dash_x, right_x, fused_center, half_w, confidence)``
-                or None if no runs fall inside the active lane corridor.
-        """
-        zone_boost = settings.BOTTOM_ZONE_TOLERANCE_BOOST if is_bottom_zone else 1.0
-        center_tol = float(frame_width) * settings.CENTER_SEARCH_TOLERANCE_RATIO * zone_boost
-        border_tol = float(frame_width) * settings.BORDER_SEARCH_TOLERANCE_RATIO * zone_boost
-        dash_priority_tol = center_tol * settings.DASH_PRIORITY_SEARCH_MULTIPLIER
-        min_lane_w = float(frame_width) * settings.MIN_LANE_WIDTH_RATIO
-        max_lane_w = float(frame_width) * settings.MAX_LANE_WIDTH_RATIO
-
-        # 0. Priority Check: symmetric (left_border, DASH, right_border) triplet!
-        if len(runs) >= settings.TRIPLET_MIN_RUNS:
-            best_triplet: Optional[Tuple[float, float, float, float]] = None
-            best_score = float("inf")
-            for i_l in range(len(runs) - 2):
-                lx_cand, _, l_role = runs[i_l]
-                if l_role == settings.RUN_ROLE_SOLID_RIGHT:
+            if has_left_probe and has_right_probe:
+                min_flank = min(left_road, right_road)
+                asymmetry = abs(left_road - right_road)
+                if (
+                    min_flank < settings.DASH_FLANK_MIN_ROAD_RATIO
+                    or asymmetry > settings.DASH_FLANK_MAX_ASYMMETRY
+                ):
                     continue
-                for i_r in range(i_l + 2, len(runs)):
-                    rx_cand, _, r_role = runs[i_r]
-                    if r_role == settings.RUN_ROLE_SOLID_LEFT:
-                        continue
-                    span = rx_cand - lx_cand
-                    if not (min_lane_w <= span <= max_lane_w):
-                        continue
-                    expected_full_w = 2.0 * expected_half_w
-                    if not (
-                        settings.TRIPLET_MIN_WIDTH_FACTOR * expected_full_w
-                        <= span
-                        <= settings.TRIPLET_MAX_WIDTH_FACTOR * expected_full_w
-                    ):
-                        continue
-                    mid = 0.5 * (lx_cand + rx_cand)
-                    if abs(mid - pred_center) > center_tol * settings.TRIPLET_MID_TOLERANCE_MULTIPLIER:
-                        continue
-                    for i_c in range(i_l + 1, i_r):
-                        cx_cand, _, c_role = runs[i_c]
-                        # Center member of triplet MUST be a genuine broken center dash
-                        if c_role != settings.RUN_ROLE_DASH:
-                            continue
-                        if abs(cx_cand - pred_center) > dash_priority_tol:
-                            continue
-                        sym_err = abs(cx_cand - mid) / span
-                        if sym_err > settings.TRIPLET_SYMMETRY_TOLERANCE:
-                            continue
-                        score = (
-                            abs(cx_cand - pred_center)
-                            + settings.TRIPLET_MID_SCORE_WEIGHT * abs(mid - pred_center)
-                        )
-                        if score < best_score:
-                            best_score = score
-                            best_triplet = (lx_cand, cx_cand, rx_cand, 0.5 * span)
+            else:
+                # Dash exiting extreme frame edge mid-90-deg turn: require strict dash size & inner road
+                inner_road = right_road if not has_left_probe else left_road
+                if (
+                    inner_road < settings.DASH_EDGE_EXEMPT_MIN_ROAD_RATIO
+                    or h_ratio > settings.DASH_EDGE_EXEMPT_MAX_HEIGHT_RATIO
+                    or w_ratio > settings.DASH_EDGE_EXEMPT_MAX_WIDTH_RATIO
+                ):
+                    continue
+                min_flank = inner_road
 
-            if best_triplet is not None:
-                lx_t, cx_t, rx_t, hw_t = best_triplet
-                border_mid = 0.5 * (lx_t + rx_t)
-                fused = (
-                    settings.CENTER_FUSION_WEIGHT * cx_t
-                    + (1.0 - settings.CENTER_FUSION_WEIGHT) * border_mid
+            cx = float(centroids[cid, 0])
+            cy = float(centroids[cid, 1]) + float(active_top_y)
+            blobs.append(
+                DashBlob(
+                    cx=cx,
+                    cy=cy,
+                    width=float(bw),
+                    height=float(bh),
+                    area=float(area),
+                    min_flank_road=min_flank,
                 )
-                return (lx_t, cx_t, rx_t, fused, hw_t, 1.0)
-
-        pred_left = pred_center - expected_half_w
-        pred_right = pred_center + expected_half_w
-        used_indices: set[int] = set()
-
-        def _pick_nearest_with_roles(
-            target_x: float,
-            tol: float,
-            allowed_roles: Tuple[str, ...],
-        ) -> Optional[Tuple[int, float]]:
-            """Select the closest unused run whose role is in ``allowed_roles``.
-
-            Description:
-                Enforces strict role gating so solid outer borders can never be
-                selected as the dashed center line and vice versa.
-
-            Args:
-                target_x (float): Predicted x-coordinate for the target feature.
-                tol (float): Maximum allowed horizontal distance in pixels.
-                allowed_roles (Tuple[str, ...]): Permitted run classification tags.
-
-            Returns:
-                Optional[Tuple[int, float]]: ``(run_index, center_x)`` or None.
-            """
-            best_idx: Optional[int] = None
-            best_dist = tol
-            best_x = 0.0
-            for idx, (cx, _, role) in enumerate(runs):
-                if idx in used_indices or role not in allowed_roles:
-                    continue
-                dist = abs(cx - target_x)
-                if dist <= best_dist:
-                    best_dist = dist
-                    best_idx = idx
-                    best_x = cx
-            if best_idx is None:
-                return None
-            return (best_idx, best_x)
-
-        # 1. STRICT DASH PRIORITY: only true DASH runs may match the center dashed line!
-        dash_match = _pick_nearest_with_roles(
-            pred_center,
-            dash_priority_tol,
-            (settings.RUN_ROLE_DASH,),
-        )
-        dash_x: Optional[float] = None
-        if dash_match is not None:
-            used_indices.add(dash_match[0])
-            dash_x = dash_match[1]
-            pred_left = dash_x - expected_half_w
-            pred_right = dash_x + expected_half_w
-
-        # 2. Match solid left & right borders strictly on their respective sides.
-        #    When no dash is visible and the car drifted onto a solid outer border,
-        #    explicitly detect SOLID_LEFT_BORDER or SOLID_RIGHT_BORDER even near center
-        #    and shift the target trajectory INWARD into the road!
-        min_dash_offset = expected_half_w * settings.BORDER_MIN_OFFSET_FROM_DASH_RATIO
-        left_roles = (settings.RUN_ROLE_SOLID_LEFT, settings.RUN_ROLE_SOLID_UNKNOWN)
-        right_roles = (settings.RUN_ROLE_SOLID_RIGHT, settings.RUN_ROLE_SOLID_UNKNOWN)
-
-        left_match = _pick_nearest_with_roles(pred_left, border_tol, left_roles)
-        if left_match is None and dash_x is None:
-            # Edge-rejection: car sitting near/on the LEFT solid border
-            left_match = _pick_nearest_with_roles(
-                pred_center,
-                dash_priority_tol,
-                (settings.RUN_ROLE_SOLID_LEFT,),
             )
 
-        left_x: Optional[float] = None
-        if left_match is not None:
-            candidate_left = left_match[1]
-            if dash_x is None or candidate_left < (dash_x - min_dash_offset):
-                used_indices.add(left_match[0])
-                left_x = candidate_left
+        # Sort bottom-to-top (largest y first = closest to car)
+        blobs.sort(key=lambda b: b.cy, reverse=True)
+        return blobs
 
-        right_match = _pick_nearest_with_roles(pred_right, border_tol, right_roles)
-        if right_match is None and dash_x is None:
-            # Edge-rejection: car sitting near/on the RIGHT solid border
-            right_match = _pick_nearest_with_roles(
-                pred_center,
-                dash_priority_tol,
-                (settings.RUN_ROLE_SOLID_RIGHT,),
+    @classmethod
+    def _chain_dashes_bottom_up(
+        cls,
+        blobs: List[DashBlob],
+        cal_center_work: float,
+        prev_anchor_work: Optional[Tuple[float, float]],
+        roi_h: int,
+        roi_w: int,
+        active_top_y: int,
+    ) -> List[DashBlob]:
+        """Select the closest active-lane anchor dash P_0 and chain upward dash-by-dash.
+
+        Description:
+            Evaluates candidate bottom-zone anchor dashes using proximity to the
+            calibrated camera center (plus temporal anchor continuity and
+            multi-dash chain support), then chains consecutive upward dashes
+            within a perspective-scaled step radius and forward cone angle so
+            neighboring track loops are never linked.
+
+        Args:
+            blobs (List[DashBlob]): Filtered dash blobs sorted bottom-to-top.
+            cal_center_work (float): Calibrated camera horizontal center in ROI px.
+            prev_anchor_work (Optional[Tuple[float, float]]): Previous frame anchor.
+            roi_h (int): Full working ROI height in pixels.
+            roi_w (int): Full working ROI width in pixels.
+            active_top_y (int): Top row of active band in pixels.
+
+        Returns:
+            List[DashBlob]: Ordered bottom-to-top chained center dashes.
+        """
+        if not blobs:
+            return []
+
+        max_temp_jump = float(roi_w) * settings.DASH_ANCHOR_TEMPORAL_MAX_JUMP_RATIO
+        best_chain: List[DashBlob] = []
+        best_score = float("inf")
+
+        for start_idx, start_blob in enumerate(blobs):
+            chain = cls._grow_chain_from_anchor(
+                blobs=blobs,
+                start_idx=start_idx,
+                roi_h=roi_h,
+                roi_w=roi_w,
+                active_top_y=active_top_y,
             )
 
-        right_x: Optional[float] = None
-        if right_match is not None:
-            candidate_right = right_match[1]
-            if dash_x is None or candidate_right > (dash_x + min_dash_offset):
-                used_indices.add(right_match[0])
-                right_x = candidate_right
+            # Anchor preference: close to bottom + near camera center (or previous anchor)
+            dist_from_bottom = max(0.0, float(roi_h) - start_blob.cy)
+            dist_from_center = abs(start_blob.cx - cal_center_work)
 
-        # Sanity check when both borders matched: enforce realistic lane width
-        if left_x is not None and right_x is not None:
-            span = right_x - left_x
-            if not (min_lane_w <= span <= max_lane_w):
-                # Keep whichever border is closer to its prediction
-                if abs(left_x - pred_left) <= abs(right_x - pred_right):
-                    right_x = None
+            if prev_anchor_work is not None:
+                temp_dist = math.hypot(
+                    start_blob.cx - prev_anchor_work[0],
+                    start_blob.cy - prev_anchor_work[1],
+                )
+                if temp_dist <= max_temp_jump:
+                    anchor_cost = (
+                        settings.DASH_ANCHOR_TEMPORAL_WEIGHT * temp_dist
+                        + settings.DASH_ANCHOR_MAX_Y_PENALTY * dist_from_bottom
+                    )
                 else:
-                    left_x = None
-
-        # 3. Fuse visible features into strip center + confidence
-        used_half_w = expected_half_w
-        if dash_x is not None and left_x is not None and right_x is not None:
-            border_mid = 0.5 * (left_x + right_x)
-            fused = (
-                settings.CENTER_FUSION_WEIGHT * dash_x
-                + (1.0 - settings.CENTER_FUSION_WEIGHT) * border_mid
-            )
-            used_half_w = 0.5 * (right_x - left_x)
-            return (left_x, dash_x, right_x, fused, used_half_w, 1.0)
-
-        if left_x is not None and right_x is not None:
-            fused = 0.5 * (left_x + right_x)
-            used_half_w = 0.5 * (right_x - left_x)
-            return (left_x, None, right_x, fused, used_half_w, settings.STRIP_CONF_TWO_BORDERS)
-
-        if dash_x is not None and left_x is not None:
-            inferred = left_x + expected_half_w
-            fused = (
-                settings.SINGLE_BORDER_CENTER_WEIGHT * dash_x
-                + (1.0 - settings.SINGLE_BORDER_CENTER_WEIGHT) * inferred
-            )
-            return (left_x, dash_x, None, fused, expected_half_w, settings.STRIP_CONF_DASH_AND_BORDER)
-
-        if dash_x is not None and right_x is not None:
-            inferred = right_x - expected_half_w
-            fused = (
-                settings.SINGLE_BORDER_CENTER_WEIGHT * dash_x
-                + (1.0 - settings.SINGLE_BORDER_CENTER_WEIGHT) * inferred
-            )
-            return (None, dash_x, right_x, fused, expected_half_w, settings.STRIP_CONF_DASH_AND_BORDER)
-
-        if dash_x is not None:
-            return (None, dash_x, None, dash_x, expected_half_w, settings.STRIP_CONF_DASH_ONLY)
-
-        if left_x is not None:
-            return (
-                left_x,
-                None,
-                None,
-                left_x + expected_half_w,
-                expected_half_w,
-                settings.STRIP_CONF_SINGLE_BORDER,
-            )
-
-        if right_x is not None:
-            return (
-                None,
-                None,
-                right_x,
-                right_x - expected_half_w,
-                expected_half_w,
-                settings.STRIP_CONF_SINGLE_BORDER,
-            )
-
-        return None
-
-    @staticmethod
-    def _advance_prediction(
-        current_x: float,
-        running_dx: float,
-        frame_width: int,
-    ) -> float:
-        """Advance predicted strip center x using damped trend within frame bounds.
-
-        Description:
-            Projects the corridor upward into the next strip while clamping so
-            predictions remain inside the image horizontal span.
-
-        Args:
-            current_x (float): Current strip center x-coordinate.
-            running_dx (float): Smoothed horizontal shift per strip.
-            frame_width (int): Full frame width in pixels.
-
-        Returns:
-            float: Clamped predicted x-coordinate for the next upper strip.
-        """
-        return float(np.clip(current_x + running_dx, 0.0, float(frame_width - 1)))
-
-    @staticmethod
-    def _fit_smooth_trajectories(
-        observations: List[StripObservation],
-        frame_width: int,
-    ) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]], List[Tuple[int, int]]]:
-        """Fit smooth center and left/right drivable boundary curves from strip observations.
-
-        Description:
-            Fits a weighted quadratic curve ``x(y)`` (or linear curve when fewer
-            than ``MIN_POINTS_FOR_QUADRATIC`` strips matched) and evaluates
-            ordered bottom-to-top centerline and left/right carpet boundaries.
-
-        Args:
-            observations (List[StripObservation]): Bottom-to-top strip matches.
-            frame_width (int): Full frame width in pixels.
-
-        Returns:
-            Tuple[List[Tuple[int, int]], List[Tuple[int, int]], List[Tuple[int, int]]]:
-                ``(center_points, left_boundary, right_boundary)``.
-        """
-        ys = np.array([float(o.y_full) for o in observations], dtype=np.float64)
-        xs = np.array([float(o.center_x) for o in observations], dtype=np.float64)
-        base_ws = np.array([float(o.confidence) for o in observations], dtype=np.float64)
-        # Proximity weighting: give bottom/near-field observations stronger fit authority
-        n_obs = len(observations)
-        prog = np.linspace(0.0, 1.0, num=n_obs, dtype=np.float64)
-        ws = base_ws * (1.0 + settings.NEAR_STRIP_FIT_WEIGHT_BOOST * (1.0 - prog))
-        half_ws = np.array([float(o.estimated_half_width) for o in observations], dtype=np.float64)
-
-        degree = (
-            settings.POLYFIT_DEGREE
-            if len(observations) >= settings.MIN_POINTS_FOR_QUADRATIC
-            else 1
-        )
-        # Center y around mean for numerical conditioning
-        y_mean = float(np.mean(ys))
-        y_shifted = ys - y_mean
-        coeffs = np.polyfit(y_shifted, xs, deg=degree, w=ws)
-
-        # One-step robust residual rejection to ignore isolated top-strip adjacent-lane pulls
-        if len(observations) >= settings.MIN_POINTS_FOR_QUADRATIC + 1:
-            residuals = np.abs(xs - np.polyval(coeffs, y_shifted))
-            max_res = float(frame_width) * settings.FIT_OUTLIER_RESIDUAL_RATIO
-            inliers = residuals <= max_res
-            if int(np.count_nonzero(inliers)) >= settings.MIN_POINTS_FOR_QUADRATIC:
-                y_mean = float(np.mean(ys[inliers]))
-                y_shifted = ys[inliers] - y_mean
-                coeffs = np.polyfit(y_shifted, xs[inliers], deg=degree, w=ws[inliers])
-                hw_coeffs = np.polyfit(y_shifted, half_ws[inliers], deg=1)
+                    anchor_cost = (
+                        dist_from_center
+                        + settings.DASH_ANCHOR_MAX_Y_PENALTY * dist_from_bottom
+                        + settings.DASH_ANCHOR_CHAIN_BONUS_PX
+                    )
             else:
-                hw_coeffs = np.polyfit(y_shifted, half_ws, deg=1)
-        else:
-            hw_coeffs = np.polyfit(y_shifted, half_ws, deg=1)
+                anchor_cost = (
+                    dist_from_center
+                    + settings.DASH_ANCHOR_MAX_Y_PENALTY * dist_from_bottom
+                )
 
-        sample_ys = np.linspace(float(ys[0]), float(ys[-1]), num=len(observations))
-        center_pts: List[Tuple[int, int]] = []
-        left_pts: List[Tuple[int, int]] = []
-        right_pts: List[Tuple[int, int]] = []
+            # Reward anchors that form a verified multi-dash chain over isolated dots
+            chain_bonus = settings.DASH_ANCHOR_CHAIN_BONUS_PX * float(
+                min(settings.WIDTH_LEARNING_STRIP_LIMIT, len(chain) - 1)
+            )
+            total_score = anchor_cost - chain_bonus
 
-        max_x = float(frame_width - 1)
-        for y_val in sample_ys:
-            dy = y_val - y_mean
-            cx = float(np.clip(np.polyval(coeffs, dy), 0.0, max_x))
-            hw = max(settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX, float(np.polyval(hw_coeffs, dy)))
-            lx = float(np.clip(cx - hw, 0.0, max_x))
-            rx = float(np.clip(cx + hw, 0.0, max_x))
-            y_int = int(round(y_val))
-            center_pts.append((int(round(cx)), y_int))
-            left_pts.append((int(round(lx)), y_int))
-            right_pts.append((int(round(rx)), y_int))
+            if total_score < best_score:
+                best_score = total_score
+                best_chain = chain
 
-        return (center_pts, left_pts, right_pts)
+        return best_chain
 
     @staticmethod
-    def _blend_points(
-        prev_pts: List[Tuple[int, int]],
-        curr_pts: List[Tuple[int, int]],
-    ) -> List[Tuple[int, int]]:
-        """Apply temporal exponential smoothing when point counts match.
+    def _grow_chain_from_anchor(
+        blobs: List[DashBlob],
+        start_idx: int,
+        roi_h: int,
+        roi_w: int,
+        active_top_y: int,
+    ) -> List[DashBlob]:
+        """Grow one greedy bottom-up nearest-neighbor chain starting at ``blobs[start_idx]``.
 
         Description:
-            Reduces frame-to-frame visual jitter in the yellow trajectory and
-            drivable carpet while remaining responsive through quick turns.
+            Iteratively links the nearest unused blob strictly above the current
+            dash (y_next < y_curr) inside the perspective-scaled step radius and
+            forward cone angle.
 
         Args:
-            prev_pts (List[Tuple[int, int]]): Previous frame polyline.
-            curr_pts (List[Tuple[int, int]]): Current frame polyline.
+            blobs (List[DashBlob]): All candidate dash blobs.
+            start_idx (int): Index of the starting anchor dash P_0.
+            roi_h (int): Working ROI height in pixels.
+            roi_w (int): Working ROI width in pixels.
+            active_top_y (int): Top row of active band in pixels.
 
         Returns:
-            List[Tuple[int, int]]: Temporally smoothed polyline.
+            List[DashBlob]: Chained dashes from P_0 upward.
         """
-        if not prev_pts or len(prev_pts) != len(curr_pts):
-            return curr_pts
-        alpha = settings.LANE_SMOOTHING_ALPHA
-        blended: List[Tuple[int, int]] = []
-        for (px, py), (cx, cy) in zip(prev_pts, curr_pts):
-            bx = int(round((1.0 - alpha) * px + alpha * cx))
-            by = int(round((1.0 - alpha) * py + alpha * cy))
-            blended.append((bx, by))
-        return blended
+        chain: List[DashBlob] = [blobs[start_idx]]
+        used: set[int] = {start_idx}
+        prev_angle_rad: Optional[float] = None
+        first_max_rad = math.radians(settings.DASH_CHAIN_FIRST_MAX_ANGLE_DEG)
+        turn_max_rad = math.radians(settings.DASH_CHAIN_MAX_TURN_DELTA_DEG)
+        active_span = float(max(1, roi_h - active_top_y))
+
+        while True:
+            curr = chain[-1]
+            # Perspective-scaled max step radius: wider near bottom, tighter near horizon
+            y_frac = float(np.clip((curr.cy - float(active_top_y)) / active_span, 0.0, 1.0))
+            step_ratio = (
+                settings.DASH_CHAIN_TOP_MAX_STEP_RATIO * (1.0 - y_frac)
+                + settings.DASH_CHAIN_BOTTOM_MAX_STEP_RATIO * y_frac
+            )
+            max_step_px = float(roi_w) * step_ratio
+
+            best_idx: Optional[int] = None
+            best_cost = float("inf")
+            best_angle = 0.0
+
+            for idx, cand in enumerate(blobs):
+                if idx in used:
+                    continue
+                dy = curr.cy - cand.cy
+                if dy < settings.DASH_CHAIN_MIN_DY_PX:
+                    continue
+                dx = cand.cx - curr.cx
+                dist = math.hypot(dx, dy)
+                if dist > max_step_px:
+                    continue
+
+                seg_angle = math.atan2(dx, dy)
+                if prev_angle_rad is None:
+                    angle_diff = abs(seg_angle)
+                    if angle_diff > first_max_rad:
+                        continue
+                else:
+                    angle_diff = abs(seg_angle - prev_angle_rad)
+                    if angle_diff > turn_max_rad:
+                        continue
+
+                cost = dist * (1.0 + settings.DASH_CHAIN_ANGLE_COST_WEIGHT * angle_diff)
+                if cost < best_cost:
+                    best_cost = cost
+                    best_idx = idx
+                    best_angle = seg_angle
+
+            if best_idx is None:
+                break
+
+            used.add(best_idx)
+            chain.append(blobs[best_idx])
+            prev_angle_rad = best_angle
+
+        return chain
 
     def _build_turn_memory_fallback(self, frame_width: int) -> LaneTrackingResult:
-        """Maintain decaying previous trajectory during momentary hairpin occlusion.
+        """Maintain brief decaying trajectory memory during momentary dash occlusion.
 
         Description:
-            Prevents steering from snapping back to 50% straight if a sharp
-            hairpin temporarily removes visible lane markings for up to
-            ``MAX_BLIND_FRAMES_MEMORY`` frames.
+            Prevents sudden zero-frame dropouts when a sharp corner momentarily
+            removes dashes for up to ``MAX_BLIND_FRAMES_MEMORY`` frames, while
+            never fabricating fake locks if no dashes were ever acquired (e.g.
+            bare tiled floor off-track).
 
         Args:
             frame_width (int): Full frame width in pixels.
 
         Returns:
-            LaneTrackingResult: Turn-memory fallback result with decayed confidence.
+            LaneTrackingResult: Turn-memory fallback or empty SEARCH result.
         """
         self._blind_frames += 1
         if (
@@ -796,14 +590,16 @@ class BottomUpLaneTracker:
                 using_turn_memory=True,
                 confidence=float(settings.TURN_MEMORY_BASE_CONFIDENCE * decay),
                 center_points=decayed_center,
-                left_boundary=self._last_left_boundary,
-                right_boundary=self._last_right_boundary,
+                left_boundary=[],
+                right_boundary=[],
                 dashed_points=[],
                 observations=[],
                 near_border_proximity=0.0,
                 last_known_lane_side=self._last_known_lane_side,
             )
 
+        self._last_anchor_full = None
+        self._last_center_points = []
         return LaneTrackingResult(
             detected=False,
             using_turn_memory=False,
@@ -813,6 +609,9 @@ class BottomUpLaneTracker:
             right_boundary=[],
             dashed_points=[],
             observations=[],
-            near_border_proximity=1.0,
+            near_border_proximity=0.0,
             last_known_lane_side=self._last_known_lane_side,
         )
+
+
+PureDashedLineTracker = BottomUpLaneTracker

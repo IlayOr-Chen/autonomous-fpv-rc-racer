@@ -16,6 +16,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -361,6 +362,32 @@ class TuningPanel(QFrame):
             lambda v: f"{v:.1f}",
             "Adjusts how strongly lane lines must stand out from the road surface to filter floor glare.",
         )
+        self._trim_slider, self._trim_lbl = self._add_slider(
+            layout,
+            "Steering Trim",
+            settings.SLIDER_TRIM_MIN,
+            settings.SLIDER_TRIM_MAX,
+            settings.SLIDER_TRIM_DEFAULT,
+            lambda v: f"{v:+d}",
+            "Shifts the physical RC car's center steering byte (-20 to +20) to eliminate straight-line mechanical pull.",
+        )
+        self._cam_offset_slider, self._cam_offset_lbl = self._add_slider(
+            layout,
+            "Camera Center Offset",
+            settings.SLIDER_CAM_OFFSET_MIN,
+            settings.SLIDER_CAM_OFFSET_MAX,
+            settings.SLIDER_CAM_OFFSET_DEFAULT,
+            lambda v: f"{v:+d}%",
+            "Compensates if the bumper camera is mounted slightly left or right of the chassis centerline (-15% to +15%).",
+        )
+        self._invert_steer_chk = QCheckBox("Invert Hardware Steering")
+        self._invert_steer_chk.setChecked(settings.DEFAULT_INVERT_STEERING)
+        self._invert_steer_chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._invert_steer_chk.setToolTip(
+            "Mirrors left/right UDP steering bytes if the physical RC car's steering servo is wired reversed."
+        )
+        self._invert_steer_chk.toggled.connect(self._on_any_control_changed)
+        layout.addWidget(self._invert_steer_chk)
 
         # Save / Load / Reset buttons
         btn_row = QHBoxLayout()
@@ -511,6 +538,9 @@ class TuningPanel(QFrame):
             self._max_spd_slider.setValue(int(round(profile.max_straight_speed_pct)))
             self._min_spd_slider.setValue(int(round(profile.min_curve_speed_pct)))
             self._contrast_slider.setValue(int(round(profile.adaptive_c_offset)))
+            self._trim_slider.setValue(int(profile.steering_trim))
+            self._cam_offset_slider.setValue(int(round(profile.camera_center_offset_pct)))
+            self._invert_steer_chk.setChecked(bool(profile.invert_steering))
         finally:
             self._suppress_emit = False
         self.profile_changed.emit(self.build_profile())
@@ -549,6 +579,9 @@ class TuningPanel(QFrame):
             stanley_heading_gain=self._stanley_heading_gain,
             stanley_cte_gain=self._stanley_cte_gain,
             pure_pursuit_gain=self._pure_pursuit_gain,
+            steering_trim=int(self._trim_slider.value()),
+            camera_center_offset_pct=float(self._cam_offset_slider.value()),
+            invert_steering=bool(self._invert_steer_chk.isChecked()),
         )
 
     def _on_any_control_changed(self) -> None:

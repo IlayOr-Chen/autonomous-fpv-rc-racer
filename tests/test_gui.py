@@ -236,8 +236,18 @@ class TestMissionControlGUI:
                 win._tuning_panel._max_spd_slider,
                 win._tuning_panel._min_spd_slider,
                 win._tuning_panel._contrast_slider,
+                win._tuning_panel._trim_slider,
+                win._tuning_panel._cam_offset_slider,
             ):
                 assert len(slider.toolTip().strip()) > 10
+            assert len(win._tuning_panel._invert_steer_chk.toolTip().strip()) > 10
+            win._tuning_panel._trim_slider.setValue(6)
+            win._tuning_panel._cam_offset_slider.setValue(-4)
+            win._tuning_panel._invert_steer_chk.setChecked(True)
+            cal_profile = win._tuning_panel.build_profile()
+            assert cal_profile.steering_trim == 6
+            assert cal_profile.camera_center_offset_pct == pytest.approx(-4.0)
+            assert cal_profile.invert_steering is True
 
             # Verify Master Drive Speed presets proportionally scale cruise, straight & curve speeds
             for _label, preset_pct in settings.MASTER_SPEED_PRESETS:

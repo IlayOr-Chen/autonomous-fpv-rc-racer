@@ -39,6 +39,9 @@ class TunableProfile:
         stanley_heading_gain (float): Stanley dashed-line heading angle gain ``k_psi``.
         stanley_cte_gain (float): Stanley cross-track error gain ``k_e``.
         pure_pursuit_gain (float): Pure Pursuit geometric lookahead curvature gain.
+        steering_trim (int): Hardware UDP steering center trim byte offset in [-20, +20].
+        camera_center_offset_pct (float): Camera horizontal mounting offset in [-15.0, +15.0]%.
+        invert_steering (bool): Invert hardware UDP left/right steering byte direction.
     """
 
     roi_top_ratio: float = settings.DEFAULT_ROI_TOP_RATIO
@@ -55,6 +58,9 @@ class TunableProfile:
     stanley_heading_gain: float = settings.DEFAULT_STANLEY_HEADING_GAIN
     stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
     pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
+    steering_trim: int = settings.DEFAULT_STEERING_TRIM
+    camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
+    invert_steering: bool = settings.DEFAULT_INVERT_STEERING
 
     def __post_init__(self) -> None:
         """Validate and sanitize all parameter bounds after initialization.
@@ -152,6 +158,23 @@ class TunableProfile:
             raise ValueError(
                 "min_curve_speed_pct cannot exceed max_straight_speed_pct "
                 f"({self.min_curve_speed_pct} > {self.max_straight_speed_pct})."
+            )
+
+        if not (settings.MIN_STEERING_TRIM <= self.steering_trim <= settings.MAX_STEERING_TRIM):
+            raise ValueError(
+                f"steering_trim must be in [{settings.MIN_STEERING_TRIM}, "
+                f"{settings.MAX_STEERING_TRIM}], got {self.steering_trim}."
+            )
+
+        if not (
+            settings.MIN_CAMERA_CENTER_OFFSET_PCT
+            <= self.camera_center_offset_pct
+            <= settings.MAX_CAMERA_CENTER_OFFSET_PCT
+        ):
+            raise ValueError(
+                f"camera_center_offset_pct must be in "
+                f"[{settings.MIN_CAMERA_CENTER_OFFSET_PCT}, "
+                f"{settings.MAX_CAMERA_CENTER_OFFSET_PCT}], got {self.camera_center_offset_pct}."
             )
 
     def to_dict(self) -> Dict[str, Any]:

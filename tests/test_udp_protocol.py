@@ -228,6 +228,56 @@ class TestUDPProtocol:
         pkt = UDPProtocol.build_packet(float("nan"), float("nan"))
         assert pkt == UDPProtocol.build_stop_packet()
 
+    def test_real_rc_deadzone_trim_and_invert_calibration(self) -> None:
+        """Verify motor deadzone jump, steering trim, and hardware steering inversion.
+
+        Description:
+            Confirms non-zero forward speed jumps immediately to >=
+            ``THROTTLE_BYTE_MIN_FWD`` (overcoming real RC motor stall), 0% sends
+            exact 0x80, steering trim shifts neutral center byte, steering
+            deadzone jump overcomes mechanical slack, and ``invert_steering``
+            mirrors left/right bytes with valid XOR checksums.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        # Throttle deadzone compensation
+        assert UDPProtocol.speed_pct_to_byte(0.0) == settings.THROTTLE_BYTE_STOP
+        assert UDPProtocol.speed_pct_to_byte(5.0) >= settings.THROTTLE_BYTE_MIN_FWD
+        assert UDPProtocol.speed_pct_to_byte(-5.0, allow_reverse=True) <= settings.THROTTLE_BYTE_MIN_REV
+
+        # Steering trim & mechanical slack jump
+        assert UDPProtocol.wheel_pct_to_byte(50.0, steering_trim=8) == settings.STEERING_BYTE_CENTER + 8
+        assert UDPProtocol.wheel_pct_to_byte(50.0, steering_trim=-6) == settings.STEERING_BYTE_CENTER - 6
+        slight_right = UDPProtocol.wheel_pct_to_byte(55.0)
+        assert slight_right >= settings.STEERING_BYTE_CENTER + settings.STEERING_HARDWARE_DEADZONE_JUMP
+
+        # Hardware steering inversion with valid XOR checksum
+        pkt_norm = UDPProtocol.build_packet(80.0, 40.0, steering_trim=0, invert_steering=False)
+        pkt_inv = UDPProtocol.build_packet(80.0, 40.0, steering_trim=0, invert_steering=True)
+        assert UDPProtocol.validate_packet(pkt_norm)
+        assert UDPProtocol.validate_packet(pkt_inv)
+        steer_norm, _, _, _ = UDPProtocol.decode_bytes(pkt_norm)
+        steer_inv, _, _, _ = UDPProtocol.decode_bytes(pkt_inv)
+        assert steer_norm > settings.STEERING_BYTE_CENTER
+        assert steer_inv < settings.STEERING_BYTE_CENTER
+
+        # RCCarDriver propagates live calibration into outgoing UDP packets
+        sock = MockUDPSocket()
+        driver = RCCarDriver(heartbeat_interval_sec=1.0, safety_stop_interval_sec=0.0, sock=sock)
+        driver.update_calibration(steering_trim=5, invert_steering=True)
+        driver.connect()
+        try:
+            sock.sent.clear()
+            driver.send_control(50.0, 0.0)
+            s_byte, _, _, _ = UDPProtocol.decode_bytes(sock.sent[-1][0])
+            assert s_byte == settings.STEERING_BYTE_CENTER + 5
+        finally:
+            driver.disconnect()
+
 
 class TestRCCarDriver:
     """Verifies RCCarDriver heartbeat, immediate control, and 10x stop safety.

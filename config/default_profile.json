@@ -12,5 +12,8 @@
   "min_curve_speed_pct": 42.0,
   "stanley_heading_gain": 0.44,
   "stanley_cte_gain": 6.6,
-  "pure_pursuit_gain": 2.15
+  "pure_pursuit_gain": 2.15,
+  "steering_trim": 0,
+  "camera_center_offset_pct": 0.0,
+  "invert_steering": false
 }

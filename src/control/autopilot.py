@@ -66,6 +66,11 @@ class AutopilotController:
         self._emergency_stopped: bool = initial_mode == settings.MODE_STOPPED
         self._prev_curvature: Optional[float] = None
         self._last_speed_pct: float = settings.SPEED_PERCENT_MIN
+        self._committed_turn_dir: int = 0
+        self._turn_commit_frames: int = 0
+        self._turn_clear_streak: int = 0
+        self._smooth_near_slope: Optional[float] = None
+        self._smooth_far_slope: Optional[float] = None
 
     @property
     def mode(self) -> str:
@@ -114,6 +119,22 @@ class AutopilotController:
             str: Active driving state identifier.
         """
         return self._fsm.state
+
+    @property
+    def committed_turn_dir(self) -> int:
+        """Return active hard turn commitment direction (-1 LEFT, +1 RIGHT, 0 NONE).
+
+        Description:
+            Latched during sharp 90-degree corners and hairpins so momentary
+            dash loss mid-turn holds strong committed steering and never flips.
+
+        Args:
+            None.
+
+        Returns:
+            int: ``-1`` (left), ``+1`` (right), or ``0`` (uncommitted).
+        """
+        return self._committed_turn_dir
 
     @property
     def auto_recovery_enabled(self) -> bool:
@@ -193,6 +214,11 @@ class AutopilotController:
         self._fsm.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._committed_turn_dir = 0
+        self._turn_commit_frames = 0
+        self._turn_clear_streak = 0
+        self._smooth_near_slope = None
+        self._smooth_far_slope = None
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -237,6 +263,11 @@ class AutopilotController:
         self._fsm.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._committed_turn_dir = 0
+        self._turn_commit_frames = 0
+        self._turn_clear_streak = 0
+        self._smooth_near_slope = None
+        self._smooth_far_slope = None
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -268,6 +299,11 @@ class AutopilotController:
         self._fsm.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._committed_turn_dir = 0
+        self._turn_commit_frames = 0
+        self._turn_clear_streak = 0
+        self._smooth_near_slope = None
+        self._smooth_far_slope = None
 
     def compute_command(
         self,
@@ -337,6 +373,27 @@ class AutopilotController:
         )
         self._prev_curvature = curv
 
+        # Temporal EMA filtering on dash slopes prevents 1-frame spikes when bottom dash exits FOV
+        ema_a = settings.SLOPE_EMA_ALPHA
+        if vision.tracking.detected and len(vision.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE:
+            if self._smooth_near_slope is None:
+                self._smooth_near_slope = float(vision.near_slope)
+                self._smooth_far_slope = float(vision.far_slope)
+            else:
+                self._smooth_near_slope = (
+                    (1.0 - ema_a) * self._smooth_near_slope + ema_a * float(vision.near_slope)
+                )
+                self._smooth_far_slope = (
+                    (1.0 - ema_a) * self._smooth_far_slope + ema_a * float(vision.far_slope)
+                )
+        elif self._smooth_near_slope is None:
+            self._smooth_near_slope = float(vision.near_slope)
+            self._smooth_far_slope = float(vision.far_slope)
+
+        filt_near = float(self._smooth_near_slope)
+        filt_far = float(self._smooth_far_slope)
+        filt_delta = filt_far - filt_near
+
         # 1. Slow-In, Fast-Out 3-phase speed scheduler
         raw_speed_pct, speed_phase = self._speed.compute_with_phase(
             lateral_error=vision.cross_track_error,
@@ -344,9 +401,9 @@ class AutopilotController:
             lane_detected=vision.tracking.detected,
             using_turn_memory=vision.tracking.using_turn_memory,
             slope_rate=slope_rate,
-            near_slope=vision.near_slope,
-            far_slope=vision.far_slope,
-            curvature_delta=vision.curvature_delta,
+            near_slope=filt_near,
+            far_slope=filt_far,
+            curvature_delta=filt_delta,
         )
 
         # Estimate forward speed in m/s for speed-adaptive Stanley & Pure Pursuit
@@ -357,35 +414,51 @@ class AutopilotController:
             * settings.SIM_CAR_MAX_SPEED_MPS
         )
 
-        # 2. Light integral/derivative trim via PID + primary Hybrid Stanley + Pure Pursuit
+        # 2. Light integral/derivative trim via PID + primary Near-Slope Hybrid Controller
         _, p_term, i_term, d_term, ff_term = self._pid.compute(
             lateral_error=vision.cross_track_error,
             curvature=curv,
             dt=dt,
         )
         hybrid_out = self._hybrid.compute(
-            near_slope=vision.near_slope,
-            far_slope=vision.far_slope,
-            curvature_delta=vision.curvature_delta,
+            near_slope=filt_near,
+            far_slope=filt_far,
+            curvature_delta=filt_delta,
             cross_track_error_m=vision.slope.cross_track_error_m,
             speed_mps=est_speed_mps,
             ground_points=vision.slope.ground_points,
             pid_trim_pct=i_term + d_term,
+            lateral_error=vision.cross_track_error,
         )
 
-        # 3. Adaptive steering authority, anti-oscillation & counter-steer reverse recovery
+        # 3. Hard Turn-Commitment Supervisor (NEVER flip steering mid-90-deg turn!)
+        raw_wheel_pct, raw_speed_pct, commit_holding, effective_lane_side = (
+            self._apply_turn_commitment(
+                vision=vision,
+                wheel_pct=hybrid_out.wheel_pct,
+                speed_pct=raw_speed_pct,
+                near_slope=filt_near,
+            )
+        )
+
+        # 4. Adaptive steering authority, anti-oscillation & counter-steer reverse recovery
+        effective_near = (
+            float(self._committed_turn_dir) * settings.TURN_COMMIT_SLOPE_RAD
+            if commit_holding
+            else filt_near
+        )
         fsm_out = self._fsm.step(
-            raw_wheel_pct=hybrid_out.wheel_pct,
+            raw_wheel_pct=raw_wheel_pct,
             raw_speed_pct=raw_speed_pct,
             lateral_error=vision.cross_track_error,
             lane_detected=vision.tracking.detected,
-            using_turn_memory=vision.tracking.using_turn_memory,
+            using_turn_memory=vision.tracking.using_turn_memory or commit_holding,
             near_border_proximity=vision.tracking.near_border_proximity,
-            last_known_lane_side=vision.tracking.last_known_lane_side,
+            last_known_lane_side=effective_lane_side,
             is_off_track=is_off_track,
             off_track_side=off_track_side,
-            near_slope=vision.near_slope,
-            far_slope=vision.far_slope,
+            near_slope=effective_near,
+            far_slope=filt_far,
             curvature=curv,
         )
         self._last_speed_pct = max(0.0, fsm_out.speed_pct)
@@ -409,6 +482,129 @@ class AutopilotController:
             drive_state=fsm_out.drive_state,
             corner_phase=active_phase,
         )
+
+    def _apply_turn_commitment(
+        self,
+        vision: VisionResult,
+        wheel_pct: float,
+        speed_pct: float,
+        near_slope: float,
+    ) -> tuple[float, float, bool, float]:
+        """Latch and enforce hard turn commitment so sharp corners NEVER flip direction.
+
+        Description:
+            When near-field dashes angle sharply left/right (or exit the side of
+            the frame mid-corner), latches ``_committed_turn_dir`` (-1 LEFT or
+            +1 RIGHT). If dashes temporarily disappear mid-turn (0–1 dashes),
+            holds strong committed steering lock at controlled cornering speed
+            until >= 2 aligned dashes reappear in the center corridor — never
+            flipping to the opposite side.
+
+        Args:
+            vision (VisionResult): Current frame vision output.
+            wheel_pct (float): Uncommitted steering command in [0, 100]%.
+            speed_pct (float): Uncommitted speed command in [0, 100]%.
+            near_slope (float): Temporally smoothed near-field dash slope (rad).
+
+        Returns:
+            tuple[float, float, bool, float]:
+                ``(wheel_pct, speed_pct, commit_holding, effective_lane_side)``.
+        """
+        num_dashes = len(vision.tracking.dashed_points)
+        detected = vision.tracking.detected
+        near_slp = near_slope
+        lat_err = vision.cross_track_error
+
+        # 1. Detect sharp corner entry -> latch committed turn direction
+        sharp_right = detected and (
+            near_slp >= settings.TURN_COMMIT_SLOPE_RAD
+            or (
+                near_slp >= settings.TURN_COMMIT_EDGE_SLOPE_RAD
+                and lat_err >= settings.TURN_COMMIT_EDGE_LATERAL_ERR
+            )
+        )
+        sharp_left = detected and (
+            near_slp <= -settings.TURN_COMMIT_SLOPE_RAD
+            or (
+                near_slp <= -settings.TURN_COMMIT_EDGE_SLOPE_RAD
+                and lat_err <= -settings.TURN_COMMIT_EDGE_LATERAL_ERR
+            )
+        )
+
+        if sharp_right:
+            self._committed_turn_dir = 1
+            self._turn_commit_frames = settings.TURN_COMMIT_HOLD_FRAMES
+            self._turn_clear_streak = 0
+        elif sharp_left:
+            self._committed_turn_dir = -1
+            self._turn_commit_frames = settings.TURN_COMMIT_HOLD_FRAMES
+            self._turn_clear_streak = 0
+        elif self._committed_turn_dir != 0:
+            # 2. Clear commitment ONLY when >=2 aligned dashes reappear in center corridor
+            aligned_center = (
+                detected
+                and num_dashes >= settings.TURN_COMMIT_CLEAR_MIN_DASHES
+                and abs(lat_err) <= settings.TURN_COMMIT_CLEAR_LATERAL_ERR
+                and abs(near_slp) <= settings.TURN_COMMIT_CLEAR_SLOPE_RAD
+            )
+            verified_opposite = (
+                detected
+                and num_dashes >= settings.TURN_COMMIT_OPPOSITE_MIN_DASHES
+                and (near_slp * float(self._committed_turn_dir))
+                <= -settings.TURN_COMMIT_OPPOSITE_SLOPE_RAD
+            )
+            if aligned_center:
+                self._turn_clear_streak += 1
+                if self._turn_clear_streak >= settings.TURN_COMMIT_CLEAR_STREAK:
+                    self._committed_turn_dir = 0
+                    self._turn_commit_frames = 0
+                    self._turn_clear_streak = 0
+            elif verified_opposite:
+                self._committed_turn_dir = -self._committed_turn_dir
+                self._turn_commit_frames = settings.TURN_COMMIT_HOLD_FRAMES
+                self._turn_clear_streak = 0
+            else:
+                self._turn_clear_streak = 0
+
+        effective_lane_side = (
+            float(self._committed_turn_dir)
+            if self._committed_turn_dir != 0
+            else vision.tracking.last_known_lane_side
+        )
+
+        if self._committed_turn_dir == 0:
+            return (wheel_pct, speed_pct, False, effective_lane_side)
+
+        # 3. Active commitment: hold full lock on dash dropout (0-1 dashes) and block
+        #    noisy opposite flips while allowing smooth continuous steering on 2+ dashes!
+        sparse_or_lost = (not detected) or (num_dashes < settings.TURN_COMMIT_CLEAR_MIN_DASHES)
+        if sparse_or_lost:
+            if self._turn_commit_frames > 0:
+                self._turn_commit_frames -= 1
+                lock_wheel = (
+                    settings.TURN_COMMIT_LOCK_WHEEL_RIGHT_PCT
+                    if self._committed_turn_dir > 0
+                    else settings.TURN_COMMIT_LOCK_WHEEL_LEFT_PCT
+                )
+                hold_speed = max(
+                    speed_pct,
+                    self._profile.min_curve_speed_pct * settings.TURN_COMMIT_SPEED_FACTOR,
+                )
+                return (lock_wheel, hold_speed, True, effective_lane_side)
+            return (wheel_pct, speed_pct, False, effective_lane_side)
+
+        # Guard against sudden noisy opposite flip when only 2 dashes flicker mid-turn
+        if num_dashes == settings.TURN_COMMIT_CLEAR_MIN_DASHES:
+            if self._committed_turn_dir > 0 and wheel_pct < (
+                settings.WHEEL_PERCENT_CENTER - settings.TURN_COMMIT_MIN_WHEEL_OFFSET_PCT
+            ):
+                return (settings.WHEEL_PERCENT_CENTER, speed_pct, False, effective_lane_side)
+            if self._committed_turn_dir < 0 and wheel_pct > (
+                settings.WHEEL_PERCENT_CENTER + settings.TURN_COMMIT_MIN_WHEEL_OFFSET_PCT
+            ):
+                return (settings.WHEEL_PERCENT_CENTER, speed_pct, False, effective_lane_side)
+
+        return (wheel_pct, speed_pct, False, effective_lane_side)
 
     @staticmethod
     def _compute_manual_command(

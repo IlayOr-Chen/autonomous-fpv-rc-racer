@@ -1,12 +1,13 @@
 """Dashed-line segment-by-segment slope, heading angle, and curvature analyzer.
 
 Description:
-    Extracts consecutive bottom-to-top dashed center-line segments and smoothed
-    trajectory segments, projects them through a pinhole flat-ground model to
-    remove pure perspective vanishing-point convergence, and computes exact
-    ``near_slope`` (``psi_near``), ``far_slope`` (``psi_far``),
-    ``curvature_delta`` (``far_slope - near_slope``), metric cross-track error,
-    and lookahead coordinates for Hybrid Stanley + Pure Pursuit racing control.
+    Computes exact consecutive bottom-up dash segment slopes
+    ``theta_i = atan2(dx, dy)`` (with strictly positive upward ``dy = y_i - y_{i+1}``
+    so 0 = straight, >0 = right, <0 = left), prioritizes the closest 1–3 dash
+    segments as ``near_slope`` for primary steering, isolates upper dash segments
+    as ``far_slope`` for pre-turn braking, computes ``curvature_delta``,
+    ``lateral_error`` from the calibrated camera center, and ground-plane
+    projected coordinates for Pure Pursuit geometry.
 """
 
 import math
@@ -19,12 +20,12 @@ from src.vision.models import LaneSegment, LaneTrackingResult, SlopeAnalysis
 
 
 class SlopeAnalyzer:
-    """Computes dashed-line segment slopes, ground headings, curvature, and offset.
+    """Computes dashed-line segment slopes, near/far angles, curvature, and offset.
 
     Description:
-        Transforms bottom-to-top pixel dashed-line and centerline coordinates
-        into perspective-corrected ground-plane heading angles and normalized
-        lateral/curvature signals consumed by the autonomous racing controller.
+        Transforms bottom-to-top chained center dashes into verified segment
+        slope angles, near-dominant lateral error relative to calibrated camera
+        center, and ground-plane projected lookahead coordinates.
     """
 
     @classmethod
@@ -34,36 +35,45 @@ class SlopeAnalyzer:
         frame_width: int,
         frame_height: int,
         roi_y_start: int,
+        camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
     ) -> SlopeAnalysis:
-        """Analyze tracked dashes and lane center points into slopes and curvature.
+        """Analyze chained center dashes into near/far slopes, delta, and lateral offset.
 
         Description:
-            Builds consecutive bottom-to-top image segments for both the
-            smoothed centerline and detected center dashes, projects them onto
-            a flat ground plane to compute true ``near_slope`` (``psi_near``),
-            ``far_slope`` (``psi_far``), and ``curvature_delta``
-            (``psi_far - psi_near``) without vanishing-point artifacts, and
-            computes normalized plus metric cross-track error and lookahead.
+            Builds consecutive bottom-to-top segments for ``center_points`` and
+            ``dashed_points``. Uses ground-plane projected headings to separate
+            true road heading from pinhole lateral convergence, heavily weighting
+            the closest 1–3 dash segments for ``near_slope`` (primary steering)
+            and upper dash segments for ``far_slope`` (pre-turn braking), and
+            computes ``lateral_error`` from the closest anchor dashes relative
+            to the calibrated camera center.
 
         Args:
-            tracking (LaneTrackingResult): Tracked lane and dash geometry.
+            tracking (LaneTrackingResult): Tracked dashed-line geometry.
             frame_width (int): Full frame width in pixels.
             frame_height (int): Full frame height in pixels.
             roi_y_start (int): Top row index of the ROI in full-frame pixels.
+            camera_center_offset_pct (float): Calibrated camera center offset (%).
 
         Returns:
-            SlopeAnalysis: Image/dash segments, near/far heading angles,
-                curvature delta, normalized curvature, lateral error, ground
-                trajectory points, and lookahead target coordinates.
+            SlopeAnalysis: Segments, near/far heading angles, curvature delta,
+                normalized curvature, lateral error, ground points, and lookahead.
         """
         center_pts = tracking.center_points
         dash_pts = sorted(tracking.dashed_points, key=lambda pt: pt[1], reverse=True)
+        center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
+        cal_center_x = float(frame_width) * float(
+            np.clip(
+                center_frac,
+                settings.CAMERA_CENTER_FRACTION_MIN,
+                settings.CAMERA_CENTER_FRACTION_MAX,
+            )
+        )
         default_target = (
-            frame_width // 2,
+            int(round(cal_center_x)),
             roi_y_start + (frame_height - roi_y_start) // 2,
         )
 
-        # Fallback cleanly to dashed points if centerline polyline is absent
         primary_pts = center_pts if len(center_pts) >= settings.MIN_POINTS_FOR_SLOPE else dash_pts
         if len(primary_pts) < settings.MIN_POINTS_FOR_SLOPE:
             return SlopeAnalysis(
@@ -88,48 +98,16 @@ class SlopeAnalyzer:
             else []
         )
 
-        # Ground-plane perspective projection removes straight-lane vanishing-point bias
+        # Project chained trajectory onto flat ground plane to remove vanishing-point bias
+        active_pts = dash_pts if len(dash_pts) >= settings.MIN_DASH_POINTS_FOR_SLOPE else primary_pts
         center_ground = cls._project_to_ground_plane(
-            points=primary_pts,
+            points=active_pts,
             frame_width=frame_width,
             frame_height=frame_height,
             roi_y_start=roi_y_start,
+            cal_center_x=cal_center_x,
         )
-        poly_near, poly_far = cls._compute_ground_headings(center_ground)
-
-        # Prioritize direct consecutive dashed-line heading angles when enough dashes lock
-        if len(dash_pts) >= settings.MIN_DASH_POINTS_FOR_SLOPE:
-            dash_ground = cls._project_to_ground_plane(
-                points=dash_pts,
-                frame_width=frame_width,
-                frame_height=frame_height,
-                roi_y_start=roi_y_start,
-            )
-            dash_near, dash_far = cls._compute_ground_headings(dash_ground)
-            w_dash = settings.DASH_SLOPE_BLEND_WEIGHT
-
-            near_slope = w_dash * dash_near + (1.0 - w_dash) * poly_near
-            # Use dash far_slope when dashes reach into upper half of active trajectory
-            roi_span = max(1.0, float(primary_pts[0][1] - primary_pts[-1][1]))
-            dash_reach = float(primary_pts[0][1] - dash_pts[-1][1]) / roi_span
-            if dash_reach >= settings.DASH_UPPER_SPAN_THRESHOLD:
-                far_slope = w_dash * dash_far + (1.0 - w_dash) * poly_far
-            else:
-                far_slope = poly_far
-        elif len(dash_pts) >= settings.MIN_POINTS_FOR_SLOPE:
-            dash_ground = cls._project_to_ground_plane(
-                points=dash_pts,
-                frame_width=frame_width,
-                frame_height=frame_height,
-                roi_y_start=roi_y_start,
-            )
-            dash_near, _ = cls._compute_ground_headings(dash_ground)
-            w_dash = settings.DASH_SLOPE_BLEND_WEIGHT
-            near_slope = w_dash * dash_near + (1.0 - w_dash) * poly_near
-            far_slope = poly_far
-        else:
-            near_slope = poly_near
-            far_slope = poly_far
+        near_slope, far_slope = cls._compute_weighted_near_far_headings(center_ground)
 
         curvature_delta = far_slope - near_slope
         raw_curvature = (
@@ -144,12 +122,24 @@ class SlopeAnalyzer:
             )
         )
 
-        # Proximity-weighted fusion: ~70% near-field anchor + ~30% mid-near curve lookahead
-        max_idx = len(primary_pts) - 1
-        near_idx = max(
-            0,
-            min(max_idx, int(round(max_idx * settings.NEAR_ANCHOR_POINT_FRACTION))),
+        # Near-anchor lateral error from closest dash P_0 (75%) + P_1 (25%) vs calibrated center
+        half_width = max(1.0, float(frame_width) * 0.5)
+        p0_err = float(np.clip((float(active_pts[0][0]) - cal_center_x) / half_width, -1.0, 1.0))
+        p1_err = (
+            float(np.clip((float(active_pts[1][0]) - cal_center_x) / half_width, -1.0, 1.0))
+            if len(active_pts) >= 2
+            else p0_err
         )
+        near_lateral_error = float(
+            np.clip(
+                settings.ANCHOR_LATERAL_PRIMARY_WEIGHT * p0_err
+                + settings.ANCHOR_LATERAL_SECOND_WEIGHT * p1_err,
+                -1.0,
+                1.0,
+            )
+        )
+
+        max_idx = len(active_pts) - 1
         mid_idx = max(
             0,
             min(max_idx, int(round(max_idx * settings.MID_LOOKAHEAD_POINT_FRACTION))),
@@ -158,29 +148,15 @@ class SlopeAnalyzer:
             0,
             min(max_idx, int(round(max_idx * settings.LOOKAHEAD_POINT_FRACTION))),
         )
-
-        near_pt = primary_pts[near_idx]
-        mid_pt = primary_pts[mid_idx]
-        target_point: Tuple[int, int] = primary_pts[focus_idx]
-
-        half_width = max(1.0, float(frame_width) * 0.5)
-        near_lateral_error = float(
-            np.clip((float(near_pt[0]) - half_width) / half_width, -1.0, 1.0)
-        )
         mid_lateral_error = float(
-            np.clip((float(mid_pt[0]) - half_width) / half_width, -1.0, 1.0)
+            np.clip((float(active_pts[mid_idx][0]) - cal_center_x) / half_width, -1.0, 1.0)
         )
-        lateral_error = float(
-            np.clip(
-                settings.NEAR_FIELD_ERROR_WEIGHT * near_lateral_error
-                + settings.MID_FIELD_ERROR_WEIGHT * mid_lateral_error,
-                -1.0,
-                1.0,
-            )
-        )
+        target_point: Tuple[int, int] = active_pts[focus_idx]
 
+        # Primary lateral_error stays strictly anchored to closest near dashes (no far-curve pull!)
+        lateral_error = near_lateral_error
         cross_track_error_m = (
-            float(center_ground[near_idx][1])
+            float(center_ground[0][1])
             if center_ground
             else lateral_error * settings.SIM_TRACK_LANE_WIDTH_M * 0.5
         )
@@ -206,8 +182,8 @@ class SlopeAnalyzer:
 
         Description:
             Constructs a ``LaneSegment`` for each adjacent pair ``(p0, p1)``
-            with upward positive ``dy`` so angle 0° points straight ahead,
-            <0° points left, and >0° points right.
+            with strictly positive upward ``dy = p0[1] - p1[1]`` so angle 0 deg
+            points straight ahead, <0 deg left, and >0 deg right.
 
         Args:
             points (List[Tuple[int, int]]): Bottom-to-top pixel points ``(x, y)``.
@@ -239,20 +215,21 @@ class SlopeAnalyzer:
         frame_width: int,
         frame_height: int,
         roi_y_start: int,
+        cal_center_x: float,
     ) -> List[Tuple[float, float]]:
         """Project pixel points onto flat metric ground ``(z_fwd_m, y_lat_m)``.
 
         Description:
-            Applies the pinhole ground-plane projection using the virtual
-            horizon row and horizontal FOV so parallel straight lanes maintain
-            constant lateral coordinate ``y_lat_m`` (zero false vanishing-point
-            slope) while real corners produce accurate radian headings.
+            Applies pinhole ground-plane projection centered at ``cal_center_x``
+            so parallel straight lanes have zero false perspective slope while
+            curving dashes produce accurate radian heading angles.
 
         Args:
             points (List[Tuple[int, int]]): Bottom-to-top image pixel coordinates.
             frame_width (int): Full frame width in pixels.
             frame_height (int): Full frame height in pixels.
             roi_y_start (int): Top pixel row of the active ROI.
+            cal_center_x (float): Calibrated horizontal center in pixels.
 
         Returns:
             List[Tuple[float, float]]: Ordered ``(z_forward_m, y_lateral_m)`` points.
@@ -270,27 +247,27 @@ class SlopeAnalyzer:
         for px, py in points:
             dv = max(settings.GROUND_MIN_HORIZON_DELTA_PX, float(py) - virtual_horizon)
             z_m = (cam_h * focal_px) / dv
-            y_m = z_m * (float(px) - half_w) / focal_px
+            y_m = z_m * (float(px) - cal_center_x) / focal_px
             ground.append((z_m, y_m))
         return ground
 
     @staticmethod
-    def _compute_ground_headings(
+    def _compute_weighted_near_far_headings(
         ground_points: List[Tuple[float, float]],
     ) -> Tuple[float, float]:
-        """Compute near-field and far-field heading angles in radians on ground plane.
+        """Compute exponentially near-weighted ``near_slope`` and upper ``far_slope``.
 
         Description:
-            Calculates ``atan2(dy, dz)`` for every consecutive ground-plane
-            segment and splits the list at ``NEAR_SLOPE_SPLIT_FRACTION`` into
-            immediate near heading (``psi_near``) and upcoming lookahead
-            heading (``psi_far``).
+            Calculates ``atan2(dy, dz)`` for every consecutive dash segment,
+            heavily weights the closest 1–3 segments for ``near_slope`` (so the
+            closest dashes directly ahead dominate steering), and averages the
+            upper segments for ``far_slope`` (upcoming corner preview).
 
         Args:
             ground_points (List[Tuple[float, float]]): Bottom-to-top ``(z_m, y_m)`` points.
 
         Returns:
-            Tuple[float, float]: ``(near_heading_rad, far_heading_rad)``.
+            Tuple[float, float]: ``(near_slope_rad, far_slope_rad)``.
         """
         if len(ground_points) < settings.MIN_POINTS_FOR_SLOPE:
             return (0.0, 0.0)
@@ -303,7 +280,22 @@ class SlopeAnalyzer:
             dy = y1 - y0
             headings.append(math.atan2(dy, dz))
 
-        split_idx = max(1, int(round(len(headings) * settings.NEAR_SLOPE_SPLIT_FRACTION)))
+        n_seg = len(headings)
+        split_idx = max(
+            1,
+            min(
+                settings.NEAR_SLOPE_MAX_SEGMENTS,
+                int(round(float(n_seg) * settings.NEAR_SLOPE_SPLIT_FRACTION)),
+            ),
+        )
         near_list = headings[:split_idx]
         far_list = headings[split_idx:] or near_list
-        return (float(np.mean(near_list)), float(np.mean(far_list)))
+
+        # Exponential proximity weighting: closest segment P0->P1 gets highest authority
+        weights = [settings.NEAR_SLOPE_DECAY_WEIGHT ** i for i in range(len(near_list))]
+        near_slope = float(
+            sum(w * h for w, h in zip(weights, near_list))
+            / max(settings.EPSILON_SAFE_DIV, sum(weights))
+        )
+        far_slope = float(np.mean(far_list))
+        return (near_slope, far_slope)

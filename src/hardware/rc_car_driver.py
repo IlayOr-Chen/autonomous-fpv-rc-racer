@@ -76,6 +76,8 @@ class RCCarDriver(CarInterface):
         self._connected: bool = False
         self._wheel_pct: float = settings.WHEEL_PERCENT_CENTER
         self._speed_pct: float = settings.SPEED_PERCENT_MIN
+        self._steering_trim: int = settings.DEFAULT_STEERING_TRIM
+        self._invert_steering: bool = settings.DEFAULT_INVERT_STEERING
         self._current_packet: bytes = UDPProtocol.build_stop_packet()
         self._packets_sent: int = 0
         self._last_error: Optional[str] = None
@@ -190,6 +192,32 @@ class RCCarDriver(CarInterface):
             self._atexit_callback = _atexit_safety_stop
             atexit.register(_atexit_safety_stop)
 
+    def update_calibration(
+        self,
+        steering_trim: int = settings.DEFAULT_STEERING_TRIM,
+        invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
+    ) -> None:
+        """Update real RC hardware steering trim and direction inversion live.
+
+        Description:
+            Thread-safely applies GUI ``Advanced Tuning`` hardware calibration
+            to all subsequent outgoing UDP control packets.
+
+        Args:
+            steering_trim (int): Hardware center trim byte offset in [-20, +20].
+            invert_steering (bool): Invert left/right hardware steering output.
+
+        Returns:
+            None.
+        """
+        with self._lock:
+            self._steering_trim = UDPProtocol.clamp_int(
+                steering_trim,
+                settings.MIN_STEERING_TRIM,
+                settings.MAX_STEERING_TRIM,
+            )
+            self._invert_steering = bool(invert_steering)
+
     def send_control(
         self,
         wheel_pct: float,
@@ -229,10 +257,15 @@ class RCCarDriver(CarInterface):
             settings.SPEED_PERCENT_MAX,
             nan_default=settings.SPEED_PERCENT_MIN,
         )
+        with self._lock:
+            trim = self._steering_trim
+            invert = self._invert_steering
         packet = UDPProtocol.build_packet(
             clamped_wheel,
             clamped_speed,
             allow_reverse=allow_reverse,
+            steering_trim=trim,
+            invert_steering=invert,
         )
 
         with self._lock:
