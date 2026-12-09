@@ -110,6 +110,8 @@ class MissionControlWindow(QMainWindow):
         # Runtime loop & UI state
         self._active_source: str = settings.SOURCE_SIMULATION
         self._sim_paused: bool = False
+        self._tick_in_progress: bool = False
+        self._timer_running: bool = False
         self._manual_keys: ManualInputState = ManualInputState()
         self._last_tick_mono: float = time.monotonic()
         self._last_ui_paint_mono: float = 0.0
@@ -138,10 +140,11 @@ class MissionControlWindow(QMainWindow):
             app.installEventFilter(self)
 
         self._timer: QTimer = QTimer(self)
-        self._timer.setInterval(settings.GUI_REFRESH_INTERVAL_MS)
+        self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.tick)
         if auto_start_timer:
-            self._timer.start()
+            self._timer_running = True
+            self._timer.start(settings.GUI_REFRESH_INTERVAL_MS)
 
     @property
     def active_source(self) -> str:
@@ -704,43 +707,56 @@ class MissionControlWindow(QMainWindow):
     # ==========================================================================
 
     def tick(self) -> None:
-        """Execute one real-time frame acquisition, vision, control, and UI update tick.
+        """Execute one non-reentrant real-time tick and reschedule with guaranteed event-loop yield.
 
-        Description:
-            Called periodically by ``QTimer`` (and callable directly in headless
-            automated tests for deterministic stepping).
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: none
+        output: None
         """
-        now = time.monotonic()
-        wall_dt = max(
-            settings.GUI_TICK_MIN_DT_SEC,
-            min(settings.GUI_TICK_MAX_DT_SEC, now - self._last_tick_mono),
-        )
-        self._last_tick_mono = now
-        inst_fps = 1.0 / wall_dt
-        fps_alpha = settings.GUI_FPS_SMOOTH_ALPHA
-        self._smoothed_fps = (1.0 - fps_alpha) * self._smoothed_fps + fps_alpha * inst_fps
+        if self._tick_in_progress:
+            return
+        self._tick_in_progress = True
+        tick_start = time.monotonic()
+        try:
+            wall_dt = max(
+                settings.GUI_TICK_MIN_DT_SEC,
+                min(settings.GUI_TICK_MAX_DT_SEC, tick_start - self._last_tick_mono),
+            )
+            self._last_tick_mono = tick_start
+            inst_fps = 1.0 / wall_dt
+            fps_alpha = settings.GUI_FPS_SMOOTH_ALPHA
+            self._smoothed_fps = (
+                (1.0 - fps_alpha) * self._smoothed_fps + fps_alpha * inst_fps
+            )
 
-        if self._active_source == settings.SOURCE_SIMULATION:
-            self._render_current_sim_frame(step_sim=not self._sim_paused)
-        elif self._active_source == settings.SOURCE_VIDEO_FILE:
-            if self._video_player is not None and self._video_player.is_opened:
-                if not self._video_player.is_paused:
-                    pkt = self._video_player.next_frame()
-                    if pkt is not None:
-                        self._last_source_fps = pkt.source_fps
-                        self._process_external_frame(pkt.frame, dt=1.0 / max(1.0, pkt.source_fps))
-                    else:
-                        self._video_player.pause()
-                        self._play_pause_btn.setText("Play")
-                        self._set_status("Video playback finished — click Replay or enable Loop")
-        elif self._active_source == settings.SOURCE_LIVE_RC_CAR:
-            self._tick_live_rc_source(now=now, wall_dt=wall_dt)
+            if self._active_source == settings.SOURCE_SIMULATION:
+                self._render_current_sim_frame(step_sim=not self._sim_paused)
+            elif self._active_source == settings.SOURCE_VIDEO_FILE:
+                if self._video_player is not None and self._video_player.is_opened:
+                    if not self._video_player.is_paused:
+                        pkt = self._video_player.next_frame()
+                        if pkt is not None:
+                            self._last_source_fps = pkt.source_fps
+                            self._process_external_frame(
+                                pkt.frame,
+                                dt=1.0 / max(1.0, pkt.source_fps),
+                            )
+                        else:
+                            self._video_player.pause()
+                            self._play_pause_btn.setText("Play")
+                            self._set_status(
+                                "Video playback finished — click Replay or enable Loop"
+                            )
+            elif self._active_source == settings.SOURCE_LIVE_RC_CAR:
+                self._tick_live_rc_source(now=tick_start, wall_dt=wall_dt)
+        finally:
+            self._tick_in_progress = False
+            if self._timer_running:
+                elapsed_ms = (time.monotonic() - tick_start) * settings.MS_PER_SECOND
+                next_delay = max(
+                    settings.GUI_TIMER_MIN_IDLE_MS,
+                    int(round(float(settings.GUI_REFRESH_INTERVAL_MS) - elapsed_ms)),
+                )
+                self._timer.start(next_delay)
 
     def _tick_live_rc_source(self, now: float, wall_dt: float) -> None:
         """Process fresh live RTSP frames or enforce manual/watchdog safety.
@@ -841,7 +857,13 @@ class MissionControlWindow(QMainWindow):
         raw_fpv = current_snap.fpv_frame
         state = current_snap.state
 
-        vision = self._vision.process(raw_fpv, dt=settings.SIM_DT_SEC)
+        paint_due = self._is_ui_paint_due(force_paint=not step_sim)
+        want_debug = self._debug_chk.isChecked() and (paint_due or self._recorder.is_recording)
+        vision = self._vision.process(
+            raw_fpv,
+            dt=settings.SIM_DT_SEC,
+            build_debug_mask=want_debug,
+        )
         cmd = self._autopilot.compute_command(
             vision=vision,
             dt=settings.SIM_DT_SEC,
@@ -852,7 +874,6 @@ class MissionControlWindow(QMainWindow):
         )
         self._last_command = cmd
 
-        paint_due = self._is_ui_paint_due(force_paint=not step_sim)
         if paint_due or self._recorder.is_recording:
             overlay = self._renderer.render(
                 frame_bgr=raw_fpv,
@@ -906,25 +927,53 @@ class MissionControlWindow(QMainWindow):
         input: raw_frame (np.ndarray), dt (float), drive_live_car (bool), force_paint (bool), frame_age_ms (Optional[float])
         output: None
         """
-        vision = self._vision.process(raw_frame, dt=dt)
-        if drive_live_car and frame_age_ms is not None and self._profile.system_latency_ms <= 0.0:
-            measured_ms = min(
-                settings.MAX_SYSTEM_LATENCY_MS,
-                max(0.0, float(frame_age_ms) + vision.processing_ms),
-            )
-            self._autopilot.latency_compensator.set_latency_ms(measured_ms)
-        cmd = self._autopilot.compute_command(
-            vision=vision,
-            dt=dt,
-            manual_input=self._manual_keys,
-        )
-        self._last_command = cmd
-
-        if drive_live_car and self._rc_driver is not None and self._rc_driver.is_connected:
-            self._autopilot.apply_to_car(self._rc_driver, cmd)
-
         paint_due = self._is_ui_paint_due(force_paint=force_paint)
-        if paint_due or self._recorder.is_recording:
+        need_overlay = paint_due or self._recorder.is_recording
+        is_manual_live = (
+            drive_live_car and self._autopilot.mode == settings.MODE_MANUAL
+        )
+
+        # In live MANUAL mode, transmit UDP immediately before any CV or GUI work
+        if is_manual_live:
+            cmd = self._autopilot.compute_command(
+                vision=None,
+                dt=dt,
+                manual_input=self._manual_keys,
+            )
+            self._last_command = cmd
+            if self._rc_driver is not None and self._rc_driver.is_connected:
+                self._autopilot.apply_to_car(self._rc_driver, cmd)
+            if not need_overlay:
+                self._last_raw_frame = raw_frame
+                return
+
+        want_debug = self._debug_chk.isChecked() and need_overlay
+        vision = self._vision.process(
+            raw_frame,
+            dt=dt,
+            build_debug_mask=want_debug,
+        )
+        if not is_manual_live:
+            if (
+                drive_live_car
+                and frame_age_ms is not None
+                and self._profile.system_latency_ms <= 0.0
+            ):
+                measured_ms = min(
+                    settings.MAX_SYSTEM_LATENCY_MS,
+                    max(0.0, float(frame_age_ms) + vision.processing_ms),
+                )
+                self._autopilot.latency_compensator.set_latency_ms(measured_ms)
+            cmd = self._autopilot.compute_command(
+                vision=vision,
+                dt=dt,
+                manual_input=self._manual_keys,
+            )
+            self._last_command = cmd
+            if drive_live_car and self._rc_driver is not None and self._rc_driver.is_connected:
+                self._autopilot.apply_to_car(self._rc_driver, cmd)
+
+        if need_overlay:
             overlay = self._renderer.render(
                 frame_bgr=raw_frame,
                 vision=vision,
@@ -1372,23 +1421,36 @@ class MissionControlWindow(QMainWindow):
         """
         self._status_bar_lbl.setText(message)
 
+    def _dispatch_manual_live_udp_immediately(self) -> None:
+        """Send manual UDP drive command immediately on keypress without waiting for video ticks.
+
+        input: none
+        output: None
+        """
+        if (
+            self._active_source != settings.SOURCE_LIVE_RC_CAR
+            or self._autopilot.mode != settings.MODE_MANUAL
+        ):
+            return
+        cmd = self._autopilot.compute_command(
+            vision=None,
+            dt=settings.MANUAL_UDP_IMMEDIATE_DT_SEC,
+            manual_input=self._manual_keys,
+        )
+        self._last_command = cmd
+        if self._rc_driver is not None and self._rc_driver.is_connected:
+            self._autopilot.apply_to_car(self._rc_driver, cmd)
+        self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Capture global WASD/Arrow, Mode (M), and Emergency Stop (SPACE/ESC) keys.
 
-        Description:
-            Intercepts key press/release events across the entire window so
-            Emergency Stop and Manual Driving work reliably even if another
-            widget holds focus (ignores typing inside the RTSP URL box).
-
-        Args:
-            watched (QObject): Qt object receiving the event.
-            event (QEvent): Incoming Qt event.
-
-        Returns:
-            bool: True if event was consumed, False to propagate normally.
+        input: watched (QObject) target Qt object, event (QEvent) incoming Qt event
+        output: True if the event was consumed, False to propagate normally
         """
         if event.type() == QEvent.Type.WindowDeactivate:
             self._manual_keys = ManualInputState()
+            self._dispatch_manual_live_udp_immediately()
             return super().eventFilter(watched, event)
 
         if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
@@ -1413,22 +1475,28 @@ class MissionControlWindow(QMainWindow):
 
         if is_press and not event.isAutoRepeat() and key == Qt.Key.Key_M:
             self.toggle_driving_mode()
+            self._dispatch_manual_live_udp_immediately()
             return True
 
+        changed = False
         if key in (Qt.Key.Key_W, Qt.Key.Key_Up):
+            changed = self._manual_keys.forward != is_press
             self._manual_keys.forward = is_press
-            return True
-        if key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+        elif key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+            changed = self._manual_keys.backward != is_press
             self._manual_keys.backward = is_press
-            return True
-        if key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+        elif key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+            changed = self._manual_keys.left != is_press
             self._manual_keys.left = is_press
-            return True
-        if key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+        elif key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+            changed = self._manual_keys.right != is_press
             self._manual_keys.right = is_press
-            return True
+        else:
+            return super().eventFilter(watched, event)
 
-        return super().eventFilter(watched, event)
+        if changed:
+            self._dispatch_manual_live_udp_immediately()
+        return True
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         """Rescale active FPV frame cleanly whenever the user resizes or maximizes.
@@ -1460,6 +1528,7 @@ class MissionControlWindow(QMainWindow):
         Returns:
             None.
         """
+        self._timer_running = False
         self._timer.stop()
         app = QApplication.instance()
         if app is not None:

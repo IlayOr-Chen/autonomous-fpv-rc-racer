@@ -71,24 +71,19 @@ class LatestFrameGrabber:
         capture_factory: Optional[CaptureFactory] = None,
         poll_sleep_sec: float = settings.FRAME_GRABBER_POLL_SLEEP_SEC,
         reconnect_delay_sec: float = settings.FRAME_GRABBER_RECONNECT_DELAY_SEC,
+        rtsp_transport: str = settings.RTSP_DEFAULT_TRANSPORT,
     ) -> None:
         """Initialize grabber state without opening the video stream yet.
 
-        Description:
-            Configures stream target, thread locks, and telemetry counters.
-
-        Args:
-            source (Union[str, int]): RTSP URL or camera index.
-            capture_factory (Optional[CaptureFactory]): Custom capture factory.
-            poll_sleep_sec (float): Sleep interval on transient read miss.
-            reconnect_delay_sec (float): Sleep interval before reconnect retry.
-
-        Returns:
-            None.
+        input: source (Union[str, int]), capture_factory (Optional[CaptureFactory]), poll_sleep_sec (float), reconnect_delay_sec (float), rtsp_transport (str)
+        output: None
         """
         self._source: Union[str, int] = source
+        self._rtsp_transport: str = rtsp_transport.lower().strip()
         self._capture_factory: CaptureFactory = (
-            capture_factory if capture_factory is not None else self._default_capture_factory
+            capture_factory
+            if capture_factory is not None
+            else (lambda src: self._default_capture_factory(src, transport=self._rtsp_transport))
         )
         self._poll_sleep_sec: float = poll_sleep_sec
         self._reconnect_delay_sec: float = reconnect_delay_sec
@@ -112,11 +107,28 @@ class LatestFrameGrabber:
         self._auto_reconnect: bool = True
 
     @staticmethod
-    def _default_capture_factory(source: Union[str, int]) -> cv2.VideoCapture:
-        """Create an ultra-low-latency OpenCV VideoCapture with UDP-first RTSP FFmpeg options.
+    def _resolve_rtsp_option_candidates(transport: str) -> tuple[str, ...]:
+        """Return ordered FFmpeg capture option strings for the configured RTSP transport mode.
 
-        input: source (Union[str, int]) RTSP URL or camera index
-        output: configured cv2.VideoCapture with zero-buffer low-delay options and buffer size 1
+        input: transport (str) one of auto, tcp, or udp
+        output: ordered tuple of OPENCV_FFMPEG_CAPTURE_OPTIONS strings to try
+        """
+        mode = transport.lower().strip()
+        if mode == settings.RTSP_TRANSPORT_TCP:
+            return (settings.RTSP_FFMPEG_TCP_OPTIONS, settings.RTSP_FFMPEG_AUTO_OPTIONS)
+        if mode == settings.RTSP_TRANSPORT_UDP:
+            return (settings.RTSP_FFMPEG_UDP_OPTIONS, settings.RTSP_FFMPEG_TCP_OPTIONS)
+        return (settings.RTSP_FFMPEG_AUTO_OPTIONS, settings.RTSP_FFMPEG_TCP_OPTIONS)
+
+    @staticmethod
+    def _default_capture_factory(
+        source: Union[str, int],
+        transport: str = settings.RTSP_DEFAULT_TRANSPORT,
+    ) -> cv2.VideoCapture:
+        """Create a low-latency OpenCV VideoCapture without forcing stalled UDP RTSP transport.
+
+        input: source (Union[str, int]) RTSP URL or camera index, transport (str) RTSP transport preference
+        output: configured cv2.VideoCapture with low-delay FFmpeg options and buffer size 1
         """
         is_rtsp = isinstance(source, str) and source.lower().startswith("rtsp://")
         params: list[int] = []
@@ -131,11 +143,8 @@ class LatestFrameGrabber:
             ]
 
         if is_rtsp:
-            # Set OPENCV_FFMPEG_CAPTURE_OPTIONS strictly BEFORE creating VideoCapture (UDP -> TCP fallback)
-            for ffmpeg_opts in (
-                settings.RTSP_FFMPEG_UDP_OPTIONS,
-                settings.RTSP_FFMPEG_TCP_OPTIONS,
-            ):
+            # Configure OPENCV_FFMPEG_CAPTURE_OPTIONS strictly BEFORE creating VideoCapture
+            for ffmpeg_opts in LatestFrameGrabber._resolve_rtsp_option_candidates(transport):
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ffmpeg_opts
                 try:
                     cap = (
@@ -309,13 +318,29 @@ class LatestFrameGrabber:
             self._last_error = None
             self._stop_event.clear()
 
-            if blocking:
-                cap, fps, err_msg = self._open_capture_unlocked()
-                if cap is None:
+        # Never hold self._lock while opening a potentially slow RTSP network stream
+        opened_cap: Optional[Any] = None
+        opened_fps: float = settings.DEFAULT_VIDEO_FPS
+        err_msg: Optional[str] = None
+        if blocking:
+            opened_cap, opened_fps, err_msg = self._open_capture_unlocked()
+            if opened_cap is None:
+                with self._lock:
                     self._last_error = err_msg
-                    return False
-                self._capture = cap
-                self._source_fps = fps
+                return False
+
+        with self._lock:
+            if self._is_running:
+                if opened_cap is not None:
+                    try:
+                        opened_cap.release()
+                    except Exception:
+                        pass
+                return self._is_opened if blocking else True
+
+            if blocking:
+                self._capture = opened_cap
+                self._source_fps = opened_fps
                 self._last_error = None
                 self._is_opened = True
             else:
@@ -398,6 +423,14 @@ class LatestFrameGrabber:
             source_fps=packet.source_fps,
             frame_age_ms=age_ms,
         )
+
+    def get_latest_frame(self, copy: bool = True) -> Optional[FramePacket]:
+        """Return the newest buffered frame packet without blocking on capture I/O.
+
+        input: copy (bool) whether to return an independent NumPy buffer copy
+        output: latest FramePacket or None if no frame has been captured yet
+        """
+        return self.read_latest(copy=copy)
 
     def stop(self) -> None:
         """Stop the background grabber thread and release capture resources safely.

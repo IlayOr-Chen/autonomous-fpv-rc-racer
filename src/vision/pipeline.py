@@ -98,11 +98,12 @@ class ColorAgnosticVisionPipeline:
         self,
         frame_bgr: np.ndarray,
         dt: Optional[float] = None,
+        build_debug_mask: bool = True,
     ) -> VisionResult:
         """Process one BGR camera frame through preprocessing, multi-zone tracking, and temporal filtering.
 
-        input: frame_bgr (np.ndarray), dt (Optional[float]) elapsed seconds since previous frame
-        output: VisionResult with filtered multi-zone geometry, confidence, and debug mask
+        input: frame_bgr (np.ndarray), dt (Optional[float]) elapsed seconds, build_debug_mask (bool) whether to build BGR debug visualization
+        output: VisionResult with filtered multi-zone geometry, confidence, and optional debug mask
         """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame must be a non-empty NumPy image array.")
@@ -111,7 +112,7 @@ class ColorAgnosticVisionPipeline:
         height, width = frame_bgr.shape[:2]
         step_dt = float(dt) if dt is not None else settings.SIM_DT_SEC
 
-        pre = self._preprocessor.process(frame_bgr)
+        pre = self._preprocessor.process(frame_bgr, compute_edges=build_debug_mask)
         # 1. Detect solid outer road borders FIRST and build opaque-wall occlusion mask
         boundary = RoadBoundaryObserver.observe(
             pre=pre,
@@ -137,7 +138,11 @@ class ColorAgnosticVisionPipeline:
             slope=raw_slope,
             dt=step_dt,
         )
-        debug_mask = self._build_debug_mask(pre, boundary.drivable_corridor_mask)
+        debug_mask = (
+            self._build_debug_mask(pre, boundary.drivable_corridor_mask)
+            if build_debug_mask
+            else np.zeros((1, 1, settings.BGR_CHANNEL_COUNT), dtype=np.uint8)
+        )
         elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
 
         return VisionResult(

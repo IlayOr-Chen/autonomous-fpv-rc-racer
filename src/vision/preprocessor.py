@@ -97,19 +97,11 @@ class ColorAgnosticPreprocessor:
         """
         self._last_polarity = None
 
-    def process(self, frame_bgr: np.ndarray) -> PreprocessOutput:
+    def process(self, frame_bgr: np.ndarray, compute_edges: bool = True) -> PreprocessOutput:
         """Run full color-agnostic ROI preprocessing on a single BGR frame.
 
-        Description:
-            Executes horizon cropping, grayscale conversion, Gaussian blur,
-            CLAHE normalization, automatic polarity detection, connected road
-            isolation, and fused adaptive + gradient marking extraction.
-
-        Args:
-            frame_bgr (np.ndarray): Input BGR image (H x W x 3, uint8).
-
-        Returns:
-            PreprocessOutput: Structured masks, ROI geometry, and polarity metadata.
+        input: frame_bgr (np.ndarray BGR uint8 image), compute_edges (bool) whether to compute Sobel/Canny debug edges
+        output: PreprocessOutput containing structured masks, ROI geometry, and polarity metadata
         """
         height, width = frame_bgr.shape[:2]
         roi_y_start = int(round(height * self._profile.roi_top_ratio))
@@ -149,7 +141,11 @@ class ColorAgnosticPreprocessor:
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
-        edge_mask = self._compute_edge_mask(roi_clahe)
+        edge_mask = (
+            self._compute_edge_mask(roi_clahe)
+            if compute_edges
+            else np.zeros_like(roi_clahe)
+        )
         marking_mask = self._extract_markings(
             roi_gray=roi_gray,
             roi_clahe=roi_clahe,
@@ -188,10 +184,18 @@ class ColorAgnosticPreprocessor:
         x0 = int(roi_w * settings.ROAD_PATCH_X_START_RATIO)
         x1 = max(x0 + 1, int(roi_w * settings.ROAD_PATCH_X_END_RATIO))
         patch = roi_gray[y0:y1, x0:x1]
-        median_luma = float(np.median(patch))
+        low_p, median_luma, high_p = (
+            float(val)
+            for val in np.percentile(
+                patch,
+                (
+                    settings.POLARITY_TAIL_LOW_PERCENTILE,
+                    settings.WHEEL_PERCENT_CENTER,
+                    settings.POLARITY_TAIL_HIGH_PERCENTILE,
+                ),
+            )
+        )
         mad = float(np.median(np.abs(patch.astype(np.float32) - median_luma)))
-        low_p = float(np.percentile(patch, settings.POLARITY_TAIL_LOW_PERCENTILE))
-        high_p = float(np.percentile(patch, settings.POLARITY_TAIL_HIGH_PERCENTILE))
         dark_tail = max(0.0, median_luma - low_p)
         bright_tail = max(0.0, high_p - median_luma)
         return (median_luma, mad, dark_tail, bright_tail)

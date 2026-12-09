@@ -783,3 +783,31 @@ class TestTeslaOverlayRenderer:
         assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
         assert cmd.allow_reverse is False
         assert cmd.speed_pct > 0.0
+
+    def test_full_vision_with_wall_occlusion_runs_under_20ms_on_640x360(self) -> None:
+        """Verify full vision pipeline including wall occlusion mask runs under 20 ms on 640x360 frames.
+
+        input: none
+        output: None
+        """
+        import time
+
+        frame = np.full((360, 640, 3), (225, 225, 225), dtype=np.uint8)
+        frame[:185, :] = (110, 108, 106)
+        cv2.line(frame, (125, 359), (210, 195), (20, 20, 20), 8)
+        cv2.line(frame, (515, 359), (430, 195), (20, 20, 20), 8)
+        for dy in (220, 265, 315):
+            cv2.rectangle(frame, (313, dy), (327, dy + 22), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        # Warmup frame
+        pipeline.process(frame, dt=settings.SIM_DT_SEC)
+
+        t0 = time.perf_counter()
+        n_frames = 25
+        for _ in range(n_frames):
+            res = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+            assert res.boundary_visible is True
+            assert res.near_dashed_valid is True
+        mean_ms = ((time.perf_counter() - t0) * settings.MS_PER_SECOND) / float(n_frames)
+        assert mean_ms < 20.0

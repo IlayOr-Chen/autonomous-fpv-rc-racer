@@ -87,9 +87,14 @@ SAFETY_STOP_PACKET_COUNT: int = 10
 SAFETY_STOP_INTERVAL_SEC: float = 0.02
 UDP_SOCKET_TIMEOUT_SEC: float = 0.25
 
-# Threaded latest-frame grabber settings (ultra-low-latency RTSP UDP/TCP)
-RTSP_FFMPEG_UDP_OPTIONS: str = "rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0"
-RTSP_FFMPEG_TCP_OPTIONS: str = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
+# Threaded latest-frame grabber settings (low-latency RTSP with safe transport fallback)
+RTSP_TRANSPORT_AUTO: str = "auto"
+RTSP_TRANSPORT_TCP: str = "tcp"
+RTSP_TRANSPORT_UDP: str = "udp"
+RTSP_DEFAULT_TRANSPORT: str = RTSP_TRANSPORT_AUTO
+RTSP_FFMPEG_AUTO_OPTIONS: str = "fflags;nobuffer|flags;low_delay"
+RTSP_FFMPEG_TCP_OPTIONS: str = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
+RTSP_FFMPEG_UDP_OPTIONS: str = "rtsp_transport;udp|fflags;nobuffer|flags;low_delay"
 RTSP_MAX_DRAIN_GRABS: int = 2
 LIVE_LATENCY_EMA_ALPHA: float = 0.25
 FRAME_GRABBER_POLL_SLEEP_SEC: float = 0.002
@@ -847,6 +852,8 @@ GUI_SIDEBAR_WIDTH: int = 340
 GUI_MINIMAP_DISPLAY_SIZE_PX: int = 176
 GUI_REFRESH_INTERVAL_MS: int = 16     # ~60 Hz control/frame poll timer
 GUI_DISPLAY_INTERVAL_MS: int = 40     # ~25 Hz throttled UI pixmap repaint
+GUI_TIMER_MIN_IDLE_MS: int = 2        # Minimum event-loop yield preventing QTimer pile-up
+MANUAL_UDP_IMMEDIATE_DT_SEC: float = 0.016
 GUI_TICK_MIN_DT_SEC: float = 1e-3
 GUI_TICK_MAX_DT_SEC: float = 0.1
 GUI_FPS_SMOOTH_ALPHA: float = 0.15

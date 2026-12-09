@@ -250,9 +250,9 @@ class RCCarDriver(CarInterface):
         )
         with self._lock:
             self._current_packet = packet
-            if not self._connected:
-                return
-            self._transmit_locked(packet)
+            sock = self._socket if self._connected else None
+        if sock is not None:
+            self._transmit_packet(sock, packet)
 
     def send_control(
         self,
@@ -314,9 +314,9 @@ class RCCarDriver(CarInterface):
             self._wheel_pct = clamped_wheel
             self._speed_pct = clamped_speed
             self._current_packet = packet
-            if not self._connected:
-                return
-            self._transmit_locked(packet)
+            sock = self._socket if self._connected else None
+        if sock is not None:
+            self._transmit_packet(sock, packet)
 
     def emergency_stop(self) -> None:
         """Reset command to stop+center and send 10 consecutive safety packets.
@@ -342,9 +342,10 @@ class RCCarDriver(CarInterface):
 
         for idx in range(settings.SAFETY_STOP_PACKET_COUNT):
             with self._lock:
-                if self._socket is None:
-                    break
-                self._transmit_locked(stop_packet)
+                sock = self._socket
+            if sock is None:
+                break
+            self._transmit_packet(sock, stop_packet)
             if (
                 idx < settings.SAFETY_STOP_PACKET_COUNT - 1
                 and self._safety_stop_interval_sec > 0.0
@@ -421,28 +422,23 @@ class RCCarDriver(CarInterface):
         """
         while not self._stop_event.is_set():
             with self._lock:
-                if self._connected and self._socket is not None:
-                    self._transmit_locked(self._current_packet)
+                sock = self._socket if self._connected else None
+                packet = self._current_packet
+            if sock is not None:
+                self._transmit_packet(sock, packet)
             self._stop_event.wait(timeout=self._heartbeat_interval_sec)
 
-    def _transmit_locked(self, packet: bytes) -> None:
-        """Send a single UDP packet while holding ``self._lock``.
+    def _transmit_packet(self, sock: Any, packet: bytes) -> None:
+        """Send a single UDP packet outside the state lock so network I/O never stalls callers.
 
-        Description:
-            Wraps ``socket.sendto`` with OSError resilience so temporary WiFi
-            glitches are recorded in ``last_error`` instead of crashing threads.
-
-        Args:
-            packet (bytes): Validated 16-byte UDP packet.
-
-        Returns:
-            None.
+        input: sock (Any) UDP socket handle, packet (bytes) validated 16-byte UDP packet
+        output: None
         """
-        if self._socket is None:
-            return
         try:
-            self._socket.sendto(packet, (self._ip, self._port))
-            self._packets_sent += 1
-            self._last_error = None
+            sock.sendto(packet, (self._ip, self._port))
+            with self._lock:
+                self._packets_sent += 1
+                self._last_error = None
         except OSError as exc:
-            self._last_error = str(exc)
+            with self._lock:
+                self._last_error = str(exc)

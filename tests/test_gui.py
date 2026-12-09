@@ -319,3 +319,81 @@ class TestMissionControlGUI:
         finally:
             win.close()
             qapp.processEvents()
+
+    def test_manual_keypress_dispatches_udp_immediately_under_10ms_with_blocked_camera(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify manual WASD keypress sends UDP in <10 ms immediately without waiting for video ticks.
+
+        input: qapp (QApplication), tmp_path (Path)
+        output: None
+        """
+        from src.hardware import RCCarDriver
+
+        class _CaptureSocket:
+            """In-memory UDP socket capturing transmitted packets and timestamps.
+
+            input: none
+            output: initialized socket stub
+            """
+
+            def __init__(self) -> None:
+                """Initialize packet log list.
+
+                input: none
+                output: None
+                """
+                self.packets: list[bytes] = []
+
+            def sendto(self, data: bytes, _addr: object) -> int:
+                """Record outgoing UDP packet bytes immediately.
+
+                input: data (bytes), _addr (object)
+                output: length of transmitted payload in bytes
+                """
+                self.packets.append(bytes(data))
+                return len(data)
+
+        win = MissionControlWindow(
+            data_dir=tmp_path / "empty_data",
+            recordings_dir=tmp_path / "rec",
+            auto_start_timer=False,
+        )
+        sock = _CaptureSocket()
+        driver = RCCarDriver(sock=sock, heartbeat_interval_sec=0.5)
+        driver.connect()
+        try:
+            # Verify single-shot timer prevents Qt event-loop pile-up
+            assert win._timer.isSingleShot() is True
+
+            # Put window in Live RC Car MANUAL mode with no camera frames arriving
+            win._active_source = settings.SOURCE_LIVE_RC_CAR
+            win._rc_driver = driver
+            win._autopilot.set_mode(settings.MODE_MANUAL)
+            sock.packets.clear()
+
+            # Press W without calling tick() -> UDP packet must dispatch immediately in < 10 ms
+            w_down = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier)
+            t0 = time.perf_counter()
+            win.eventFilter(win, w_down)
+            press_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
+            assert press_ms < 10.0
+            assert len(sock.packets) >= 1
+            assert sock.packets[-1][settings.UDP_THROTTLE_BYTE_INDEX] > settings.THROTTLE_BYTE_STOP
+
+            # Release W -> neutral stop packet must also dispatch immediately in < 10 ms
+            sock.packets.clear()
+            w_up = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier)
+            t1 = time.perf_counter()
+            win.eventFilter(win, w_up)
+            release_ms = (time.perf_counter() - t1) * settings.MS_PER_SECOND
+            assert release_ms < 10.0
+            assert len(sock.packets) >= 1
+            assert sock.packets[-1][settings.UDP_THROTTLE_BYTE_INDEX] == settings.THROTTLE_BYTE_STOP
+        finally:
+            win._rc_driver = None
+            driver.disconnect()
+            win.close()
+            qapp.processEvents()

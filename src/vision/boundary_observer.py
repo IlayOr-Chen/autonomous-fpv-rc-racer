@@ -21,6 +21,14 @@ class RoadBoundaryObserver:
     output: initialized stateless RoadBoundaryObserver
     """
 
+    _WALL_DILATE_KERNEL: np.ndarray = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (
+            settings.WALL_OCCLUSION_DILATE_KERNEL_SIZE,
+            settings.WALL_OCCLUSION_DILATE_KERNEL_SIZE,
+        ),
+    )
+
     @classmethod
     def observe(
         cls,
@@ -113,8 +121,19 @@ class RoadBoundaryObserver:
             lx1 = max(0, bx)
             rx0 = min(roi_w, bx + bw)
             rx1 = min(roi_w, bx + bw + probe_px)
-            left_road = float(np.mean(road_bool[y0:y1, lx0:lx1])) if lx1 > lx0 else 0.0
-            right_road = float(np.mean(road_bool[y0:y1, rx0:rx1])) if rx1 > rx0 else 0.0
+            band_h = max(1, y1 - y0)
+            left_road = (
+                float(np.count_nonzero(road_bool[y0:y1, lx0:lx1]))
+                / float(band_h * (lx1 - lx0))
+                if lx1 > lx0
+                else 0.0
+            )
+            right_road = (
+                float(np.count_nonzero(road_bool[y0:y1, rx0:rx1]))
+                / float(band_h * (rx1 - rx0))
+                if rx1 > rx0
+                else 0.0
+            )
             cx = float(centroids[cid, 0])
 
             if (right_road - left_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
@@ -185,8 +204,9 @@ class RoadBoundaryObserver:
             right_border_x_norm=right_border_x_norm,
         )
 
-    @staticmethod
+    @classmethod
     def _build_wall_occlusion_mask(
+        cls,
         solid_wall_mask: np.ndarray,
         cal_center_work: float,
     ) -> Tuple[np.ndarray, float, float]:
@@ -196,14 +216,12 @@ class RoadBoundaryObserver:
         output: tuple of (drivable_corridor_mask, front_wall_distance_norm, open_corridor_bias)
         """
         roi_h, roi_w = solid_wall_mask.shape[:2]
-        ksize = settings.WALL_OCCLUSION_DILATE_KERNEL_SIZE
-        dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        dilated_wall = cv2.dilate(solid_wall_mask, dilate_kernel)
+        dilated_wall = cv2.dilate(solid_wall_mask, cls._WALL_DILATE_KERNEL)
         wall_bool = dilated_wall > 0
 
-        # 1. Vectorized upward column ray-cast: stops immediately at the first solid wall pixel
-        hits_from_bottom = np.cumsum(wall_bool[::-1, :].astype(np.int32), axis=0)[::-1, :]
-        ray_visible = hits_from_bottom == 0
+        # 1. Pure vectorized boolean bottom-up ray-cast: stops immediately at the first solid wall pixel
+        blocked_from_bottom = np.maximum.accumulate(wall_bool[::-1, :], axis=0)[::-1, :]
+        ray_visible = ~blocked_from_bottom
 
         # 2. Bumper-anchored flood-fill connectivity: blocks lateral outside regions behind angled walls
         free_u8 = (~wall_bool).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
@@ -219,11 +237,9 @@ class RoadBoundaryObserver:
         anchor_patch = cc_labels[anchor_y0:roi_h, ax0:ax1]
         nonzero_labels = anchor_patch[anchor_patch > 0]
         if num_cc > 1 and nonzero_labels.size > 0:
-            # Pick the dominant connected region touching the bumper anchor
-            vals, counts = np.unique(nonzero_labels, return_counts=True)
-            bumper_cid = int(vals[int(np.argmax(counts))])
-            flood_visible = cc_labels == bumper_cid
-            visible_bool = ray_visible & flood_visible
+            # Pick the dominant connected region touching the bumper anchor via O(N) bincount
+            bumper_cid = int(np.argmax(np.bincount(nonzero_labels)))
+            visible_bool = ray_visible & (cc_labels == bumper_cid)
         else:
             visible_bool = ray_visible
 
@@ -232,13 +248,17 @@ class RoadBoundaryObserver:
         # 3. Front-wall distance inside central forward cone [35%, 65%] of ROI width
         cx0 = max(0, int(round(float(roi_w) * settings.FRONT_WALL_CONE_X_MIN_RATIO)))
         cx1 = min(roi_w, max(cx0 + 1, int(round(float(roi_w) * settings.FRONT_WALL_CONE_X_MAX_RATIO))))
-        cone_hits = hits_from_bottom[:, cx0:cx1] > 0
-        # Number of clear unblocked rows from bottom upward in each central column
-        clear_rows_per_col = np.sum(~cone_hits, axis=0).astype(np.float32)
-        col_dists = clear_rows_per_col / float(max(1, roi_h))
+        clear_rows_per_col = np.sum(ray_visible[:, cx0:cx1], axis=0, dtype=np.int32)
+        sorted_clear = np.sort(clear_rows_per_col)
+        pct_idx = int(
+            round(
+                (settings.FRONT_WALL_DIST_PERCENTILE / settings.PERCENT_SCALE)
+                * float(max(0, sorted_clear.size - 1))
+            )
+        )
         front_wall_dist = float(
             np.clip(
-                np.percentile(col_dists, settings.FRONT_WALL_DIST_PERCENTILE),
+                float(sorted_clear[pct_idx]) / float(max(1, roi_h)),
                 0.0,
                 1.0,
             )
@@ -270,19 +290,32 @@ class RoadBoundaryObserver:
         if bh >= bw:
             n_samples = min(bh, settings.BOUNDARY_MAX_GUARDRAIL_POINTS)
             rows = np.linspace(bh - 1, 0, n_samples, dtype=np.int32)
-            pts: List[Tuple[float, float]] = []
-            for r in rows:
-                xs = np.flatnonzero(comp_sub[r])
-                if xs.size > 0:
-                    pts.append((float(bx) + float(np.mean(xs)), float(by + int(r))))
-            return pts
+            sampled = comp_sub[rows]
+            counts = sampled.sum(axis=1)
+            valid = counts > 0
+            if not np.any(valid):
+                return []
+            x_coords = np.arange(bw, dtype=np.float32)
+            mean_xs = (sampled[valid].astype(np.float32) @ x_coords) / counts[valid]
+            valid_rows = rows[valid]
+            return [
+                (float(bx) + float(mx), float(by + int(r)))
+                for mx, r in zip(mean_xs.tolist(), valid_rows.tolist())
+            ]
 
         n_samples = min(bw, settings.BOUNDARY_MAX_GUARDRAIL_POINTS)
         cols = np.linspace(0, bw - 1, n_samples, dtype=np.int32)
-        pts_h: List[Tuple[float, float]] = []
-        for c in cols:
-            ys = np.flatnonzero(comp_sub[:, c])
-            if ys.size > 0:
-                pts_h.append((float(bx + int(c)), float(by) + float(np.mean(ys))))
+        sampled_cols = comp_sub[:, cols]
+        counts_c = sampled_cols.sum(axis=0)
+        valid_c = counts_c > 0
+        if not np.any(valid_c):
+            return []
+        y_coords = np.arange(bh, dtype=np.float32)
+        mean_ys = (y_coords @ sampled_cols[:, valid_c].astype(np.float32)) / counts_c[valid_c]
+        valid_cols = cols[valid_c]
+        pts_h: List[Tuple[float, float]] = [
+            (float(bx + int(c)), float(by) + float(my))
+            for c, my in zip(valid_cols.tolist(), mean_ys.tolist())
+        ]
         pts_h.sort(key=lambda pt: pt[1], reverse=True)
         return pts_h

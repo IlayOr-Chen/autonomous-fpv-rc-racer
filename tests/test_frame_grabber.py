@@ -413,6 +413,80 @@ class TestLatestFrameGrabber:
         finally:
             grabber.stop()
 
+    def test_get_latest_frame_never_blocks_during_slow_cap_grab(self) -> None:
+        """Verify get_latest_frame never contends on locks while cap.grab blocks on network I/O.
+
+        input: none
+        output: None
+        """
+        import threading
+
+        grab_entered = threading.Event()
+        release_grab = threading.Event()
+
+        class _SlowGrabCapture(MockFastCapture):
+            """Mock capture that yields one frame quickly, then blocks inside grab().
+
+            input: none
+            output: initialized slow-grab capture mock
+            """
+
+            def __init__(self) -> None:
+                """Initialize frame counter and cached image slot.
+
+                input: none
+                output: None
+                """
+                super().__init__(opened=True, frame_delay_sec=0.0)
+                self._cached: Optional[np.ndarray] = None
+
+            def grab(self) -> bool:
+                """Yield frame 1 immediately, then stall inside grab() until released.
+
+                input: none
+                output: True when a frame was grabbed
+                """
+                if self._counter >= 1:
+                    grab_entered.set()
+                    release_grab.wait(timeout=0.5)
+                    return False
+                ok, frame = super().read()
+                self._cached = frame if ok else None
+                return ok
+
+            def retrieve(self) -> Tuple[bool, Optional[np.ndarray]]:
+                """Return cached frame from the latest grab().
+
+                input: none
+                output: tuple of (success, frame)
+                """
+                return (self._cached is not None, self._cached)
+
+        # Confirm default RTSP options do not force stalled UDP transport
+        default_opts = LatestFrameGrabber._resolve_rtsp_option_candidates(
+            settings.RTSP_DEFAULT_TRANSPORT
+        )
+        assert "rtsp_transport;udp" not in default_opts[0]
+
+        cap = _SlowGrabCapture()
+        grabber = LatestFrameGrabber(
+            source="rtsp://slow-grab-test",
+            capture_factory=lambda _s: cap,
+            poll_sleep_sec=0.001,
+        )
+        assert grabber.start(blocking=True) is True
+        try:
+            assert grab_entered.wait(timeout=1.0) is True
+            t0 = time.perf_counter()
+            pkt = grabber.get_latest_frame(copy=True)
+            elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
+            assert pkt is not None
+            assert pkt.frame_id == 1
+            assert elapsed_ms < 10.0
+        finally:
+            release_grab.set()
+            grabber.stop()
+
 
 class TestVideoFilePlayer:
     """Tests local video playback controls (Play, Pause, Step, Replay, Loop).
