@@ -143,4 +143,90 @@ class TestSlopeAnalyzer:
         assert analysis.segments == []
         assert analysis.curvature == 0.0
         assert analysis.lateral_error == 0.0
+        assert analysis.curvature_delta == 0.0
         assert analysis.target_point == (320, 372)
+
+    def test_dashed_line_near_far_slope_and_curvature_delta_on_entry_and_apex(self) -> None:
+        """Verify consecutive dashed-line segments compute exact entry & apex slopes.
+
+        Description:
+            Tests three physical scenarios directly from bottom-to-top
+            ``dashed_points``:
+              1. Corner entry (tightening right curve) -> ``far_slope > near_slope > 0``
+                 and ``curvature_delta > 0``.
+              2. Apex exit (straightening right curve) -> ``|far_slope| < |near_slope|``
+                 and ``curvature_delta < 0``.
+              3. Straight lane shifted right (pinhole perspective convergence) ->
+                 ground-plane projection removes vanishing-point slope bias while
+                 preserving positive ``cross_track_error_m``.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        # 1. Corner entry: dashes curve sharply right in upper ROI
+        entry_dashes = [(320, 455), (328, 420), (344, 385), (382, 350), (442, 315)]
+        entry_tracking = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.95,
+            center_points=entry_dashes,
+            dashed_points=entry_dashes,
+        )
+        entry = SlopeAnalyzer.analyze(
+            tracking=entry_tracking,
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+        )
+        assert len(entry.dash_segments) == len(entry_dashes) - 1
+        assert entry.far_slope > entry.near_slope > 0.0
+        assert entry.curvature_delta == pytest.approx(entry.far_slope - entry.near_slope)
+        assert entry.curvature_delta > 0.0
+        assert len(entry.ground_points) == len(entry_dashes)
+
+        # 2. Apex exit: near dashes still angle right while upper dashes straighten out
+        apex_dashes = [(240, 455), (310, 420), (355, 385), (355, 350), (345, 315)]
+        apex_tracking = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.95,
+            center_points=apex_dashes,
+            dashed_points=apex_dashes,
+        )
+        apex = SlopeAnalyzer.analyze(
+            tracking=apex_tracking,
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+        )
+        assert apex.near_slope > 0.0
+        assert abs(apex.far_slope) < abs(apex.near_slope)
+        assert apex.curvature_delta < 0.0
+
+        # 3. Straight dashed line at constant +0.25m right offset (converging to vanishing point)
+        #    u(v) = 320 + (0.25 / 0.48) * (v - 230.4) -> constant ground Y = +0.25m
+        vh = 480.0 * 0.48
+        straight_offset_dashes = [
+            (int(round(320.0 + (0.25 / 0.48) * (y - vh))), y)
+            for y in (455, 420, 385, 350, 315)
+        ]
+        straight_tracking = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.95,
+            center_points=straight_offset_dashes,
+            dashed_points=straight_offset_dashes,
+        )
+        straight_off = SlopeAnalyzer.analyze(
+            tracking=straight_tracking,
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+        )
+        assert abs(straight_off.near_slope) < 0.05
+        assert abs(straight_off.far_slope) < 0.05
+        assert abs(straight_off.curvature_delta) < 0.05
+        assert straight_off.cross_track_error_m > 0.20

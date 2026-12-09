@@ -251,6 +251,9 @@ class TuningPanel(QFrame):
         self._suppress_emit: bool = False
         self._adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
         self._target_cruise_speed_pct: float = settings.DEFAULT_TARGET_CRUISE_SPEED_PCT
+        self._stanley_heading_gain: float = settings.DEFAULT_STANLEY_HEADING_GAIN
+        self._stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
+        self._pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
@@ -488,6 +491,9 @@ class TuningPanel(QFrame):
         try:
             self._adaptive_block_size = profile.adaptive_block_size
             self._target_cruise_speed_pct = profile.target_cruise_speed_pct
+            self._stanley_heading_gain = profile.stanley_heading_gain
+            self._stanley_cte_gain = profile.stanley_cte_gain
+            self._pure_pursuit_gain = profile.pure_pursuit_gain
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
@@ -540,6 +546,9 @@ class TuningPanel(QFrame):
             target_cruise_speed_pct=cruise_spd,
             max_straight_speed_pct=max_spd,
             min_curve_speed_pct=min_spd,
+            stanley_heading_gain=self._stanley_heading_gain,
+            stanley_cte_gain=self._stanley_cte_gain,
+            pure_pursuit_gain=self._pure_pursuit_gain,
         )
 
     def _on_any_control_changed(self) -> None:

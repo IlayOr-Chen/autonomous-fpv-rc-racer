@@ -36,6 +36,9 @@ class TunableProfile:
         target_cruise_speed_pct (float): Desired average/target cruise speed percentage.
         max_straight_speed_pct (float): Target speed percentage on straightaways.
         min_curve_speed_pct (float): Minimum speed percentage in sharp hairpins.
+        stanley_heading_gain (float): Stanley dashed-line heading angle gain ``k_psi``.
+        stanley_cte_gain (float): Stanley cross-track error gain ``k_e``.
+        pure_pursuit_gain (float): Pure Pursuit geometric lookahead curvature gain.
     """
 
     roi_top_ratio: float = settings.DEFAULT_ROI_TOP_RATIO
@@ -49,6 +52,9 @@ class TunableProfile:
     target_cruise_speed_pct: float = settings.DEFAULT_TARGET_CRUISE_SPEED_PCT
     max_straight_speed_pct: float = settings.DEFAULT_MAX_STRAIGHT_SPEED_PCT
     min_curve_speed_pct: float = settings.DEFAULT_MIN_CURVE_SPEED_PCT
+    stanley_heading_gain: float = settings.DEFAULT_STANLEY_HEADING_GAIN
+    stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
+    pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
 
     def __post_init__(self) -> None:
         """Validate and sanitize all parameter bounds after initialization.
@@ -113,6 +119,9 @@ class TunableProfile:
             ("pid_ki", self.pid_ki),
             ("pid_kd", self.pid_kd),
             ("curvature_ff_gain", self.curvature_ff_gain),
+            ("stanley_heading_gain", self.stanley_heading_gain),
+            ("stanley_cte_gain", self.stanley_cte_gain),
+            ("pure_pursuit_gain", self.pure_pursuit_gain),
         ):
             if value < 0.0:
                 raise ValueError(f"{name} must be non-negative, got {value}.")

@@ -17,11 +17,11 @@ And if you don't have the physical car on your desk right now? No problem! You c
 
 ## Key Highlights
 
-- **Color-Agnostic Near-Field Vision & Dashed Center-Line Lock**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* without changing a single line of code. Runs at an optimized `320px` working width (**9.2–9.7 ms latency, 103–109 FPS** on CPU), focuses strictly on the near-to-mid road directly ahead of the car (masking distant curves/loops), classifies broken **center dashed lines** vs. **solid outer borders** via vertical span + road-flank symmetry (never riding an outer border), and uses 70/30 proximity-weighted segment slope fusion to stay locked onto the lane center.
+- **Color-Agnostic Near-Field Vision & Dashed-Line Slope Extraction**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* without changing a single line of code. Runs at an optimized `320px` working width (**6.18–7.25 ms latency, 137.9–161.8 FPS** on CPU), classifies broken **center dashed lines** vs. **solid outer borders** via vertical span + road-flank symmetry (never riding an outer border), and projects consecutive bottom-up dashes onto the ground plane to compute exact `near_slope` ($\psi_{\text{near}}$), `far_slope` ($\psi_{\text{far}}$), and `curvature_delta` ($\Delta\psi = \psi_{\text{far}} - \psi_{\text{near}}$).
 - **Zero-Lag Live Video Pipeline**: Dedicated background `LatestFrameGrabber` thread with non-blocking async RTSP open, auto-reconnect, and continuous buffer draining so the car reacts to *right now*, not 1 second ago.
-- **Master Drive Speed, Anti-Oscillation & Off-Track Recovery**: Single intuitive **DRIVE SPEED** slider (`20%–100%`) with 4 one-click presets (`Slow 40%` | `Normal 65%` | `Fast 85%` | `Turbo 100%`) that automatically scales straight, cruise, and cornering speeds, paired with PID/feedforward steering + slew-rate limiting, an automatic oscillation detector (`STABILIZE` crawl & smooth re-centering), and a deterministic 4-state **Driving State Machine** (`NORMAL_DRIVE` → `STABILIZE` → `RECOVERY_REVERSE` → `REACQUIRE`).
-- **Dual Control Modes + Emergency Stop**: Instant toggle between **AUTONOMOUS** (hands-free AI) and **MANUAL** (`WASD` / Arrow keys) for both the Simulator and the Real RC Car, an explicit **Auto-Recovery Reverse** safety toggle, plus instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) that sends 10x stop-and-center UDP safety packets.
-- **Responsive Tesla-Style Mission Control GUI**: Zero-clipping full-screen layout engineered for standard laptops (including Windows 125%–150% DPI scaling) with a 72% FPV AR viewport (cyan lane carpet, neon diamond dashed-line beacons, bright **YELLOW** center trajectory, slope vectors, toggleable CV debug mask) and a clean **2-tab sidebar**: **`Control`** (2D mini-map, telemetry, rotating steering wheel, speedometer, and Master `DRIVE SPEED`) + **`Advanced Tuning`** (hover-tooltip engineering PID/vision sliders & profile Save/Load).
+- **Hybrid Stanley + Pure Pursuit & "Slow In, Fast Out" Racing Control**: Combines industry-standard **Stanley steering** ($k_\psi \psi_{\text{err}} + \arctan(k_e e_{\text{ct}} / (v + k_{\text{soft}}))$) with **speed-adaptive Pure Pursuit** ($\arctan(2 L \sin\alpha / L_d)$) and adaptive full-lock corner slew authority to eliminate understeer in tight 90° turns and hairpins. A 3-phase speed scheduler (`STRAIGHT` → `BRAKE_ENTRY` before corners → `APEX_ACCEL` out of the apex) scales proportionally from the single **DRIVE SPEED** slider (`Slow 40%` | `Normal 65%` | `Fast 85%` | `Turbo 100%`).
+- **Brisk Reverse, Smart Counter-Steer Recovery & Emergency Stop**: Upgraded responsive reverse speed for **both** Manual mode (`S`/Down) and the deterministic 4-state **Driving State Machine** (`NORMAL_DRIVE` → `STABILIZE` → `RECOVERY_REVERSE` → `REACQUIRE`) with brisk counter-steer nose alignment, an explicit **Auto-Recovery Reverse** safety toggle, plus instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) sending 10x stop-and-center UDP safety packets.
+- **Responsive Tesla-Style Mission Control GUI**: Zero-clipping full-screen layout engineered for standard laptops (including Windows 125%–150% DPI scaling) with a 72% FPV AR viewport (cyan lane carpet, neon diamond dashed-line beacons, near/far color-coded slope vectors, bright **YELLOW** center trajectory, `PHASE:` HUD badge, toggleable CV debug mask) and a clean **2-tab sidebar**: **`Control`** (2D mini-map, telemetry, rotating steering wheel, speedometer, and Master `DRIVE SPEED`) + **`Advanced Tuning`** (hover-tooltip engineering sliders & profile Save/Load).
 - **Full Race Recorder**: Captures raw video (`original_<ts>.mp4`), annotated AI overlay video (`overlay_<ts>.mp4`), and frame-accurate CSV telemetry (`telemetry_<ts>.csv` with `time,frame,wheel,speed`).
 
 ---
@@ -43,8 +43,8 @@ flowchart LR
     end
 
     subgraph Control["Autopilot Control (src/control)"]
-        PID["PID + Curvature<br/>Feedforward (Wheel 0-100%)"]
-        SPD["Adaptive Speed<br/>Scheduler (Speed 0-100%)"]
+        PID["Hybrid Stanley + Pure Pursuit<br/>Steering (Wheel 0-100%)"]
+        SPD["Slow-In / Fast-Out 3-Phase<br/>Speed & Recovery FSM"]
     end
 
     subgraph Actuators["CarInterface (Strategy Pattern)"]
@@ -162,7 +162,7 @@ python scripts/verify_sim_laps.py
 ```
 
 ### 6. Automated Test Suite (`pytest`)
-Runs all 111 unit, vision, hardware protocol, control state-machine, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all 121 unit, vision, hardware protocol, Hybrid Stanley + Pure Pursuit, Slow-In/Fast-Out, recovery state-machine, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -199,7 +199,7 @@ autonomous-fpv-rc-racer/
 │   ├── config/                   # Centralized settings (ZERO magic numbers) & JSON profiles
 │   ├── hardware/                 # CarInterface, 16-byte UDP protocol, LatestFrameGrabber
 │   ├── vision/                   # Color-agnostic preprocessing, strip tracker, slope & AR HUD
-│   ├── control/                  # PID + feedforward steering & adaptive speed controller
+│   ├── control/                  # Hybrid Stanley + Pure Pursuit, Slow-In/Fast-Out & Recovery FSM
 │   ├── simulation/               # Multi-theme FPV track simulator + 2D mini-map
 │   ├── recorder/                 # Synchronized raw/overlay MP4 + CSV race recorder
 │   └── gui/                      # PyQt6 Tesla-style Mission Control Dashboard
@@ -222,25 +222,25 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**111/111 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 53 Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**121/121 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 54 Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Identical Code)
 | Track Theme | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.50 s** | **0.074 m** | **0** | **59.0** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **13.53 s** | **0.073 m** | **0** | **62.3** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.50 s** | **0.072 m** | **0** | **64.7** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **12.50 s** | **0.099 m** | **0** | **136.2** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **12.40 s** | **0.098 m** | **0** | **104.3** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **12.37 s** | **0.098 m** | **0** | **107.4** |
 
-- **Off-Track Autonomous Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified in `scripts/verify_sim_laps.py` and `tests/test_simulation.py`).
-- **Outer-Border Rejection & Center-Dash Return**: **PASS** (car placed directly atop left or right solid border pulls back cleanly to the dashed center on both White Mat and Dark Asphalt with `0` off-track violations).
+- **Brisk Counter-Steer Off-Track Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified from both left and right off-track exits in `scripts/verify_sim_laps.py` and `tests/test_simulation.py`).
+- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (car placed on left/right solid border returns cleanly to dashed center; **Turbo 100%** preset completes full laps with `0` off-track violations and all 3 racing phases active).
 
 ### Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames)
 | Metric | Measured Range Across All 5 Real Videos |
 | :--- | :--- |
 | **Direct Lane Lock Rate** | **99.5% – 99.9%** |
 | **Effective Tracking Rate** | **100.0%** (every video) |
-| **Mean Per-Frame Latency** | **9.20 ms – 9.69 ms** |
-| **Throughput** | **103.2 – 108.7 FPS** (`848x478` on laptop CPU via `320px` working width) |
-| **Steering Stability (Mean Delta %)** | **1.98% – 3.04%** |
+| **Mean Per-Frame Latency** | **6.18 ms – 7.25 ms** |
+| **Throughput** | **137.9 – 161.8 FPS** (`848x478` on laptop CPU via `320px` working width) |
+| **Steering Stability (Mean Delta %)** | **3.45% – 5.73%** (high-authority Hybrid Stanley + Pure Pursuit response) |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

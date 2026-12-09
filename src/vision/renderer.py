@@ -52,25 +52,28 @@ class TeslaOverlayRenderer:
         show_horizon: bool = True,
         show_debug_mask: bool = True,
         drive_state: str = settings.DRIVE_STATE_NORMAL,
+        corner_phase: str = settings.CORNER_PHASE_STRAIGHT,
     ) -> np.ndarray:
         """Draw full Tesla-style AR overlay and telemetry HUD onto a copy of the frame.
 
         Description:
-            Composites the glowing cyan lane carpet, lane edges, slope vectors,
-            bright YELLOW centerline, lookahead reticle, optional horizon line,
-            optional CV debug mask PiP, and live telemetry HUD panel including
-            the active autonomous driving state.
+            Composites the glowing cyan lane carpet, lane edges, near/far
+            dashed-line slope vectors, bright YELLOW centerline, lookahead
+            reticle, optional horizon line, optional CV debug mask PiP, and
+            live telemetry HUD panel including corner phase and drive state.
 
         Args:
             frame_bgr (np.ndarray): Original raw BGR camera frame.
             vision (VisionResult): Output of ``ColorAgnosticVisionPipeline``.
             wheel_pct (float): Current steering command in [0.0, 100.0]%.
-            speed_pct (float): Current speed command in [0.0, 100.0]%.
+            speed_pct (float): Current speed command in [-100.0, 100.0]%.
             fps (float): Measured processing/display FPS.
             mode (str): Active mode badge (``AUTONOMOUS``, ``MANUAL``, ``STOPPED``).
             show_horizon (bool): Draw the configurable ROI horizon crop line.
             show_debug_mask (bool): Overlay Picture-in-Picture CV debug mask.
             drive_state (str): Active autonomous state machine label.
+            corner_phase (str): Active Slow-In/Fast-Out cornering phase label
+                (``STRAIGHT``, ``BRAKE_ENTRY``, ``APEX_ACCEL``, or ``REVERSE_RECOVERY``).
 
         Returns:
             np.ndarray: Annotated BGR image with full AR HUD overlay.
@@ -106,6 +109,7 @@ class TeslaOverlayRenderer:
             fps=fps,
             mode=mode,
             drive_state=drive_state,
+            corner_phase=corner_phase,
         )
         return canvas
 
@@ -259,27 +263,42 @@ class TeslaOverlayRenderer:
 
     @staticmethod
     def _draw_slope_vectors(canvas: np.ndarray, vision: VisionResult) -> None:
-        """Draw neon-green segment slope arrows along the tracked lane trajectory.
+        """Draw color-coded near-field and far-field dashed-line slope vectors.
 
         Description:
-            Visualizes the segment-by-segment ``dx/dy`` heading vectors computed
-            by ``SlopeAnalyzer``.
+            Visualizes bottom-up segment heading vectors computed by
+            ``SlopeAnalyzer``, prioritizing direct consecutive dashed segments
+            and distinguishing immediate near-field vectors (neon green) from
+            upcoming lookahead curve vectors (amber-orange).
 
         Args:
             canvas (np.ndarray): Mutable BGR image buffer.
-            vision (VisionResult): Vision output containing ``slope.segments``.
+            vision (VisionResult): Vision output containing slope segments.
 
         Returns:
             None.
         """
-        segments = vision.slope.segments
+        segments = (
+            vision.slope.dash_segments
+            if len(vision.slope.dash_segments) >= settings.MIN_POINTS_FOR_SLOPE
+            else vision.slope.segments
+        )
+        if not segments:
+            return
+        split_idx = max(1, int(round(len(segments) * settings.NEAR_SLOPE_SPLIT_FRACTION)))
         step = max(1, len(segments) // settings.SLOPE_ARROW_DIVISOR)
-        for seg in segments[::step]:
+        for seg_idx in range(0, len(segments), step):
+            seg = segments[seg_idx]
+            vec_color = (
+                settings.COLOR_SLOPE_VECTOR_BGR
+                if seg_idx < split_idx
+                else settings.COLOR_FAR_SLOPE_VECTOR_BGR
+            )
             cv2.arrowedLine(
                 canvas,
                 seg.start,
                 seg.end,
-                settings.COLOR_SLOPE_VECTOR_BGR,
+                vec_color,
                 2,
                 cv2.LINE_AA,
                 tipLength=settings.SLOPE_ARROW_TIP_LENGTH,
@@ -433,22 +452,26 @@ class TeslaOverlayRenderer:
         fps: float,
         mode: str,
         drive_state: str = settings.DRIVE_STATE_NORMAL,
+        corner_phase: str = settings.CORNER_PHASE_STRAIGHT,
     ) -> None:
         """Draw sleek translucent dark telemetry HUD in the top-left corner.
 
         Description:
             Displays exact required control percentages (`Wheel: XX%`,
             `Speed: XX%`), FPS, latency in ms, active polarity label, mode,
-            and autonomous state machine label (`STATE: ...`).
+            near/far dashed-line slopes (`N/F/d`), and color-coded racing
+            corner phase (`STRAIGHT`, `BRAKE_ENTRY`, `APEX_ACCEL`,
+            `REVERSE_RECOVERY`).
 
         Args:
             canvas (np.ndarray): Mutable BGR image buffer.
-            vision (VisionResult): Vision metadata (polarity, latency, confidence).
+            vision (VisionResult): Vision metadata (polarity, latency, slopes).
             wheel_pct (float): Current steering command in [0, 100]%.
-            speed_pct (float): Current speed command in [0, 100]%.
+            speed_pct (float): Current speed command in [-100, 100]%.
             fps (float): Current FPS measurement.
             mode (str): Active mode string.
             drive_state (str): Active driving state machine label.
+            corner_phase (str): Active Slow-In/Fast-Out racing phase label.
 
         Returns:
             None.
@@ -465,13 +488,46 @@ class TeslaOverlayRenderer:
             else ("MEMORY" if vision.tracking.using_turn_memory else "SEARCH")
         )
 
+        phase_color_map = {
+            settings.CORNER_PHASE_STRAIGHT: settings.COLOR_PHASE_STRAIGHT_BGR,
+            settings.CORNER_PHASE_BRAKE_ENTRY: settings.COLOR_PHASE_BRAKE_BGR,
+            settings.CORNER_PHASE_APEX_ACCEL: settings.COLOR_PHASE_APEX_BGR,
+            settings.CORNER_PHASE_REVERSE_RECOVERY: settings.COLOR_PHASE_RECOVERY_BGR,
+        }
+        phase_color = phase_color_map.get(corner_phase, settings.COLOR_HUD_TEXT_BGR)
+
         conf_pct = vision.tracking.confidence * settings.PERCENT_SCALE
         lines = [
-            f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
-            f"FPS: {fps:4.1f}   Latency: {vision.processing_ms:4.1f} ms",
-            f"Polarity: {pol_prefix} ({pol_short})",
-            f"Mode: {mode}   Lane: {lock_status} ({conf_pct:3.0f}%)",
-            f"STATE: {drive_state}",
+            (
+                f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
+                settings.COLOR_YELLOW_CENTER_BGR,
+                settings.HUD_PRIMARY_FONT_SCALE,
+            ),
+            (
+                f"FPS: {fps:4.1f}   Latency: {vision.processing_ms:4.1f} ms",
+                settings.COLOR_HUD_TEXT_BGR,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"Polarity: {pol_prefix} ({pol_short})",
+                settings.COLOR_HUD_TEXT_BGR,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"Mode: {mode}   Lane: {lock_status} ({conf_pct:3.0f}%)",
+                settings.COLOR_HUD_TEXT_BGR,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"Slope N:{vision.near_slope:+.2f}  F:{vision.far_slope:+.2f}  d:{vision.curvature_delta:+.2f}",
+                settings.COLOR_SLOPE_VECTOR_BGR,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"PHASE: {corner_phase}  |  {drive_state}",
+                phase_color,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
         ]
 
         panel_x = settings.HUD_PANEL_X_PX
@@ -504,27 +560,18 @@ class TeslaOverlayRenderer:
                 cv2.LINE_AA,
             )
 
-        for idx, text in enumerate(lines):
+        for idx, (text, color, font_scale) in enumerate(lines):
             y_pos = (
                 panel_y
                 + settings.HUD_TEXT_START_Y_PX
                 + idx * settings.HUD_TEXT_LINE_STEP_PX
-            )
-            color = (
-                settings.COLOR_YELLOW_CENTER_BGR
-                if idx == 0
-                else settings.COLOR_HUD_TEXT_BGR
             )
             cv2.putText(
                 canvas,
                 text,
                 (panel_x + settings.HUD_TEXT_OFFSET_X_PX, y_pos),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                (
-                    settings.HUD_PRIMARY_FONT_SCALE
-                    if idx == 0
-                    else settings.HUD_SECONDARY_FONT_SCALE
-                ),
+                font_scale,
                 color,
                 1,
                 cv2.LINE_AA,

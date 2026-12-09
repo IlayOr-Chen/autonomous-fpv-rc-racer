@@ -838,6 +838,7 @@ class MissionControlWindow(QMainWindow):
             manual_input=self._manual_keys,
             is_off_track=state.is_off_track,
             off_track_side=state.cross_track_error_m,
+            current_speed_mps=state.speed_mps,
         )
         self._last_command = cmd
 
@@ -851,6 +852,7 @@ class MissionControlWindow(QMainWindow):
             show_horizon=self._horizon_chk.isChecked(),
             show_debug_mask=self._debug_chk.isChecked(),
             drive_state=cmd.drive_state,
+            corner_phase=cmd.corner_phase,
         )
         self._display_and_record(
             raw_frame=raw_fpv,
@@ -912,6 +914,7 @@ class MissionControlWindow(QMainWindow):
             show_horizon=self._horizon_chk.isChecked(),
             show_debug_mask=self._debug_chk.isChecked(),
             drive_state=cmd.drive_state,
+            corner_phase=cmd.corner_phase,
         )
         self._display_and_record(
             raw_frame=raw_frame,
