@@ -16,10 +16,12 @@ from src.control import (
     AdaptiveSpeedController,
     AutopilotController,
     DrivingStateMachine,
+    HybridStanleyPurePursuitController,
     ManualInputState,
     PIDSteeringController,
 )
-from src.hardware import CarInterface
+from src.gui.widgets import compute_master_scaled_speeds
+from src.hardware import CarInterface, UDPProtocol
 from src.vision import ColorAgnosticVisionPipeline
 
 
@@ -605,3 +607,177 @@ class TestAutopilotController:
         autopilot = AutopilotController()
         with pytest.raises(ValueError, match="Unsupported mode"):
             autopilot.set_mode("HYPERDRIVE")
+
+
+class TestHybridStanleyPurePursuitAndRacingSpeed:
+    """Verifies Hybrid Stanley + Pure Pursuit steering, Slow-In/Fast-Out, and fast reverse.
+
+    Description:
+        Validates DARPA/F1TENTH hybrid lateral steering lock authority,
+        3-phase corner speed profiling (STRAIGHT -> BRAKE_ENTRY -> APEX_ACCEL),
+        adaptive corner slew-rate unlocking, and upgraded reverse speed across
+        manual mode, autonomous recovery, and UDP hardware encoding.
+    """
+
+    def test_hybrid_controller_reaches_full_steering_lock_on_sharp_turns(self) -> None:
+        """Verify Hybrid Stanley + Pure Pursuit centers cleanly and reaches full lock on hairpins.
+
+        Description:
+            Confirms zero heading/CTE outputs exact 50.0%, speed-adaptive Pure
+            Pursuit lookahead ``L_d(v)`` grows with velocity, and tight left/right
+            hairpins command full steering authority (<=5% left, >=95% right)
+            to eliminate understeering.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        ctrl = HybridStanleyPurePursuitController()
+
+        # Straight centered equilibrium
+        neutral = ctrl.compute(
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature_delta=0.0,
+            cross_track_error_m=0.0,
+            speed_mps=1.5,
+            ground_points=[(0.6, 0.0), (1.0, 0.0), (1.5, 0.0)],
+        )
+        assert neutral.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+        assert neutral.stanley_rad == pytest.approx(0.0)
+        assert neutral.pure_pursuit_rad == pytest.approx(0.0)
+
+        # Speed-adaptive lookahead grows cleanly with velocity
+        slow_out = ctrl.compute(0.1, 0.2, 0.1, 0.05, speed_mps=0.4, ground_points=[(0.5, 0.05), (1.4, 0.20)])
+        fast_out = ctrl.compute(0.1, 0.2, 0.1, 0.05, speed_mps=2.2, ground_points=[(0.5, 0.05), (1.4, 0.20)])
+        assert fast_out.lookahead_dist_m > slow_out.lookahead_dist_m
+
+        # Sharp right hairpin reaches full steering lock (>=95%)
+        sharp_right = ctrl.compute(
+            near_slope=0.75,
+            far_slope=1.15,
+            curvature_delta=0.40,
+            cross_track_error_m=0.35,
+            speed_mps=1.1,
+            ground_points=[(0.55, 0.35), (0.85, 0.70), (1.10, 1.15)],
+        )
+        assert sharp_right.wheel_pct >= 95.0
+
+        # Sharp left hairpin reaches full left lock (<=5%)
+        sharp_left = ctrl.compute(
+            near_slope=-0.75,
+            far_slope=-1.15,
+            curvature_delta=-0.40,
+            cross_track_error_m=-0.35,
+            speed_mps=1.1,
+            ground_points=[(0.55, -0.35), (0.85, -0.70), (1.10, -1.15)],
+        )
+        assert sharp_left.wheel_pct <= 5.0
+
+    def test_slow_in_fast_out_phases_and_master_speed_scaling(self) -> None:
+        """Verify STRAIGHT -> BRAKE_ENTRY -> APEX_ACCEL transitions and Master Speed scaling.
+
+        Description:
+            Confirms proactive pre-turn braking slows speed BEFORE corner entry
+            when ``far_slope`` / ``curvature_delta`` spikes, apex straightening
+            switches to ``APEX_ACCEL`` accelerating cleanly back up, and all 4
+            Master Drive Speed presets scale all phases proportionally.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        ctrl = AdaptiveSpeedController()
+
+        # 1. Straightaway cruise
+        spd_straight, ph_straight = ctrl.compute_with_phase(
+            lateral_error=0.04,
+            curvature=0.05,
+            lane_detected=True,
+            near_slope=0.04,
+            far_slope=0.05,
+            curvature_delta=0.01,
+        )
+        assert ph_straight == settings.CORNER_PHASE_STRAIGHT
+
+        # 2. Pre-turn braking (far_slope spikes while car is still straight!)
+        spd_brake, ph_brake = ctrl.compute_with_phase(
+            lateral_error=0.08,
+            curvature=0.75,
+            lane_detected=True,
+            near_slope=0.12,
+            far_slope=0.95,
+            curvature_delta=0.83,
+        )
+        assert ph_brake == settings.CORNER_PHASE_BRAKE_ENTRY
+        assert spd_brake < spd_straight
+
+        # 3. Apex acceleration (lookahead straightening out + safe CTE -> power out!)
+        spd_apex, ph_apex = ctrl.compute_with_phase(
+            lateral_error=0.12,
+            curvature=0.25,
+            lane_detected=True,
+            near_slope=0.72,
+            far_slope=0.18,
+            curvature_delta=-0.54,
+        )
+        assert ph_apex == settings.CORNER_PHASE_APEX_ACCEL
+        assert spd_brake < spd_apex <= spd_straight
+
+        # 4. Master Speed presets monotonically scale straight, brake, and apex speeds
+        prev_straight = 0.0
+        for _label, preset_pct in settings.MASTER_SPEED_PRESETS:
+            c, ms, mc = compute_master_scaled_speeds(preset_pct)
+            preset_ctrl = AdaptiveSpeedController(
+                TunableProfile(
+                    target_cruise_speed_pct=c,
+                    max_straight_speed_pct=ms,
+                    min_curve_speed_pct=mc,
+                )
+            )
+            p_straight, _ = preset_ctrl.compute_with_phase(0.0, 0.0, True, near_slope=0.02, far_slope=0.02)
+            assert p_straight > prev_straight
+            prev_straight = p_straight
+
+    def test_adaptive_corner_slew_and_upgraded_fast_reverse_speed(self) -> None:
+        """Verify sharp turns unlock full steering slew and reverse speed is brisk.
+
+        Description:
+            Confirms ``DrivingStateMachine`` allows immediate high-authority
+            steering changes during sharp corners (preventing understeer), and
+            verifies upgraded brisk reverse constants across Manual mode,
+            Autonomous ``RECOVERY_REVERSE``, simulator kinematics, and UDP
+            reverse throttle mapping.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        # Sharp corner (large far_slope) unlocks full corner slew rate
+        out = fsm.step(
+            raw_wheel_pct=100.0,
+            raw_speed_pct=45.0,
+            lateral_error=0.55,
+            lane_detected=True,
+            using_turn_memory=False,
+            near_slope=0.40,
+            far_slope=0.90,
+            curvature=0.80,
+        )
+        assert out.wheel_pct >= settings.WHEEL_PERCENT_CENTER + settings.STEERING_CORNER_SLEW_PER_STEP_PCT - 0.1
+
+        # Upgraded fast reverse constants & hardware deadband overcome
+        assert settings.MANUAL_REVERSE_SPEED_PCT <= -70.0
+        assert settings.RECOVERY_REVERSE_SPEED_PCT <= -65.0
+        assert settings.SIM_CAR_MAX_REVERSE_MPS >= 1.8
+        rev_low = UDPProtocol.speed_pct_to_byte(-10.0, allow_reverse=True)
+        rev_full = UDPProtocol.speed_pct_to_byte(-100.0, allow_reverse=True)
+        assert rev_full == settings.THROTTLE_BYTE_MAX_REV
+        assert rev_full < rev_low <= settings.THROTTLE_BYTE_MIN_REV < settings.THROTTLE_BYTE_STOP

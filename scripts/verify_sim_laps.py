@@ -110,6 +110,7 @@ def run_theme_race(
             dt=dt,
             is_off_track=snap.state.is_off_track,
             off_track_side=snap.state.cross_track_error_m,
+            current_speed_mps=snap.state.speed_mps,
         )
         autopilot.apply_to_car(sim, cmd)
         snap = sim.step(dt=dt)
@@ -129,6 +130,7 @@ def run_theme_race(
                 show_horizon=True,
                 show_debug_mask=True,
                 drive_state=cmd.drive_state,
+                corner_phase=cmd.corner_phase,
             )
             # Paste mini-map into bottom-right corner of diagnostic snapshot
             mm = snap.minimap_frame
@@ -199,6 +201,7 @@ def verify_off_track_recovery(profile: TunableProfile) -> bool:
             dt=dt,
             is_off_track=snap.state.is_off_track,
             off_track_side=snap.state.cross_track_error_m,
+            current_speed_mps=snap.state.speed_mps,
         )
         if cmd.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE and cmd.speed_pct < 0.0:
             saw_reverse = True

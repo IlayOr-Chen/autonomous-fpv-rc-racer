@@ -66,6 +66,7 @@ class TestSettingsInvariants:
         assert settings.HEARTBEAT_INTERVAL_SEC == pytest.approx(0.05)
         assert settings.SAFETY_STOP_PACKET_COUNT == 10
         assert settings.STEERING_BYTE_MIN < settings.STEERING_BYTE_CENTER < settings.STEERING_BYTE_MAX
+        assert settings.THROTTLE_BYTE_MAX_REV < settings.THROTTLE_BYTE_MIN_REV < settings.THROTTLE_BYTE_STOP
         assert settings.THROTTLE_BYTE_STOP < settings.THROTTLE_BYTE_MIN_FWD < settings.THROTTLE_BYTE_MAX_FWD
 
     def test_recorder_csv_schema_exact_columns(self) -> None:
@@ -166,6 +167,9 @@ class TestTunableProfileAndManager:
             {"pid_ki": -0.1},
             {"pid_kd": -2.0},
             {"curvature_ff_gain": -5.0},
+            {"stanley_heading_gain": -0.5},
+            {"stanley_cte_gain": -1.0},
+            {"pure_pursuit_gain": -0.2},
             {"target_cruise_speed_pct": 5.0},
             {"target_cruise_speed_pct": 120.0},
             {"max_straight_speed_pct": 120.0},

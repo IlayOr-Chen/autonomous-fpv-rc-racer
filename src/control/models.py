@@ -33,6 +33,8 @@ class ControlCommand:
         ff_term (float): Curvature/slope feedforward steering contribution.
         drive_state (str): Active autonomous driving state machine state
             (``NORMAL_DRIVE``, ``STABILIZE``, ``RECOVERY_REVERSE``, or ``REACQUIRE``).
+        corner_phase (str): Active Slow-In/Fast-Out cornering phase
+            (``STRAIGHT``, ``BRAKE_ENTRY``, ``APEX_ACCEL``, or ``REVERSE_RECOVERY``).
     """
 
     wheel_pct: float
@@ -45,6 +47,7 @@ class ControlCommand:
     d_term: float = 0.0
     ff_term: float = 0.0
     drive_state: str = settings.DRIVE_STATE_NORMAL
+    corner_phase: str = settings.CORNER_PHASE_STRAIGHT
 
 
 @dataclass

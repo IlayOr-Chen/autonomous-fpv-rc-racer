@@ -142,14 +142,24 @@ class SlopeAnalysis:
 
     Args:
         segments (List[LaneSegment]): Ordered bottom-to-top lane segments.
-        near_slope (float): Mean ``dx/dy`` slope in the lower near-field zone.
-        far_slope (float): Mean ``dx/dy`` slope in the upper lookahead zone.
+        near_slope (float): Ground-plane heading angle ``psi_near`` (rad) in the
+            lower near-field zone between the closest visible dashes.
+        far_slope (float): Ground-plane heading angle ``psi_far`` (rad) in the
+            upper lookahead zone before entering an upcoming corner.
         curvature (float): Signed normalized curvature in [-1.0, 1.0]
             (<0 curves left, >0 curves right).
         lateral_error (float): Proximity-weighted horizontal offset in [-1.0, 1.0].
         target_point (Tuple[int, int]): Full-frame ``(x, y)`` focus reticle point.
         near_lateral_error (float): Near-field horizontal offset right ahead of the car.
         mid_lateral_error (float): Mid-near lookahead horizontal offset for curve preview.
+        curvature_delta (float): Heading change ``far_slope - near_slope`` (rad)
+            measuring whether the turn is tightening or straightening out.
+        dash_segments (List[LaneSegment]): Consecutive bottom-to-top dashed
+            center-line segments extracted directly from detected dashes.
+        ground_points (List[Tuple[float, float]]): Ground-plane projected
+            ``(z_forward_m, y_lateral_m)`` trajectory points for Pure Pursuit.
+        cross_track_error_m (float): Estimated near-field metric cross-track
+            error in meters (>0 lane center right of car, <0 left).
     """
 
     segments: List[LaneSegment]
@@ -160,6 +170,10 @@ class SlopeAnalysis:
     target_point: Tuple[int, int]
     near_lateral_error: float = 0.0
     mid_lateral_error: float = 0.0
+    curvature_delta: float = 0.0
+    dash_segments: List[LaneSegment] = field(default_factory=list)
+    ground_points: List[Tuple[float, float]] = field(default_factory=list)
+    cross_track_error_m: float = 0.0
 
 
 @dataclass
@@ -193,3 +207,81 @@ class VisionResult:
     slope: SlopeAnalysis
     debug_mask: np.ndarray
     processing_ms: float
+
+    @property
+    def near_slope(self) -> float:
+        """Return immediate near-field dashed-line heading angle in radians.
+
+        Description:
+            Direct convenience accessor forwarding ``self.slope.near_slope``
+            for lateral and speed controllers.
+
+        Args:
+            None.
+
+        Returns:
+            float: Near-field heading angle ``psi_near`` in radians.
+        """
+        return self.slope.near_slope
+
+    @property
+    def far_slope(self) -> float:
+        """Return upcoming lookahead dashed-line heading angle in radians.
+
+        Description:
+            Direct convenience accessor forwarding ``self.slope.far_slope``
+            for proactive corner entry braking and steering anticipation.
+
+        Args:
+            None.
+
+        Returns:
+            float: Far-field heading angle ``psi_far`` in radians.
+        """
+        return self.slope.far_slope
+
+    @property
+    def curvature_delta(self) -> float:
+        """Return heading change ``far_slope - near_slope`` in radians.
+
+        Description:
+            Measures whether an upcoming corner is tightening (same sign spike)
+            or straightening out past an apex.
+
+        Args:
+            None.
+
+        Returns:
+            float: Signed heading delta ``Delta psi`` in radians.
+        """
+        return self.slope.curvature_delta
+
+    @property
+    def cross_track_error(self) -> float:
+        """Return proximity-weighted normalized cross-track offset in [-1.0, 1.0].
+
+        Description:
+            Direct convenience accessor forwarding ``self.slope.lateral_error``.
+
+        Args:
+            None.
+
+        Returns:
+            float: Normalized cross-track error (>0 lane center right of car).
+        """
+        return self.slope.lateral_error
+
+    @property
+    def lookahead_point(self) -> Tuple[int, int]:
+        """Return the full-frame ``(x, y)`` lookahead reticle pixel coordinates.
+
+        Description:
+            Direct convenience accessor forwarding ``self.slope.target_point``.
+
+        Args:
+            None.
+
+        Returns:
+            Tuple[int, int]: Full-frame lookahead pixel ``(x, y)``.
+        """
+        return self.slope.target_point

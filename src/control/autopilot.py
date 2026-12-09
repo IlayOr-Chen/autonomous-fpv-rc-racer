@@ -9,6 +9,7 @@ Description:
 from typing import Optional
 
 from src.config import TunableProfile, settings
+from src.control.hybrid_controller import HybridStanleyPurePursuitController
 from src.control.models import ControlCommand, ManualInputState
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
@@ -53,6 +54,9 @@ class AutopilotController:
             None.
         """
         self._profile: TunableProfile = profile if profile is not None else TunableProfile()
+        self._hybrid: HybridStanleyPurePursuitController = HybridStanleyPurePursuitController(
+            self._profile
+        )
         self._pid: PIDSteeringController = PIDSteeringController(self._profile)
         self._speed: AdaptiveSpeedController = AdaptiveSpeedController(self._profile)
         self._fsm: DrivingStateMachine = DrivingStateMachine(
@@ -61,6 +65,7 @@ class AutopilotController:
         self._mode: str = initial_mode
         self._emergency_stopped: bool = initial_mode == settings.MODE_STOPPED
         self._prev_curvature: Optional[float] = None
+        self._last_speed_pct: float = settings.SPEED_PERCENT_MIN
 
     @property
     def mode(self) -> str:
@@ -153,6 +158,7 @@ class AutopilotController:
             None.
         """
         self._profile = profile
+        self._hybrid.update_profile(profile)
         self._pid.update_profile(profile)
         self._speed.update_profile(profile)
 
@@ -186,6 +192,7 @@ class AutopilotController:
         self._pid.reset()
         self._fsm.reset()
         self._prev_curvature = None
+        self._last_speed_pct = settings.SPEED_PERCENT_MIN
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -229,6 +236,7 @@ class AutopilotController:
         self._pid.reset()
         self._fsm.reset()
         self._prev_curvature = None
+        self._last_speed_pct = settings.SPEED_PERCENT_MIN
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -259,6 +267,7 @@ class AutopilotController:
         self._pid.reset()
         self._fsm.reset()
         self._prev_curvature = None
+        self._last_speed_pct = settings.SPEED_PERCENT_MIN
 
     def compute_command(
         self,
@@ -267,16 +276,18 @@ class AutopilotController:
         manual_input: Optional[ManualInputState] = None,
         is_off_track: bool = False,
         off_track_side: float = 0.0,
+        current_speed_mps: Optional[float] = None,
     ) -> ControlCommand:
         """Compute the active ``ControlCommand`` for the current frame tick.
 
         Description:
             Highest priority is Emergency Stop (returns neutral stop+center).
             In MANUAL mode, maps keyboard state (`WASD`/Arrows) to wheel and
-            speed. In AUTONOMOUS mode, runs PID + feedforward steering,
-            cruise-scaled adaptive speed with slope-rate braking, steering
-            slew-rate limiting, anti-oscillation stabilization, and bounded
-            off-track reverse recovery via ``DrivingStateMachine``.
+            speed (with upgraded brisk reverse). In AUTONOMOUS mode, runs
+            Hybrid Stanley + Pure Pursuit steering fused with dashed-line
+            slopes, 3-phase Slow-In/Fast-Out speed scheduling, adaptive
+            steering authority, anti-oscillation guard, and brisk bounded
+            counter-steer reverse recovery via ``DrivingStateMachine``.
 
         Args:
             vision (Optional[VisionResult]): Latest vision pipeline result.
@@ -285,9 +296,11 @@ class AutopilotController:
             is_off_track (bool): Optional simulator off-track violation flag.
             off_track_side (float): Optional signed simulator CTE in meters
                 (>0 right of track center, <0 left of track center).
+            current_speed_mps (Optional[float]): Optional measured longitudinal
+                speed in m/s for Stanley/Pure-Pursuit velocity adaptation.
 
         Returns:
-            ControlCommand: Clamped wheel/speed command with state & diagnostics.
+            ControlCommand: Clamped wheel/speed command with state, phase & diagnostics.
         """
         if self._emergency_stopped:
             return ControlCommand(
@@ -297,6 +310,7 @@ class AutopilotController:
                 emergency_stop=True,
                 allow_reverse=False,
                 drive_state=settings.MODE_STOPPED,
+                corner_phase=settings.CORNER_PHASE_STRAIGHT,
             )
 
         if self._mode == settings.MODE_MANUAL:
@@ -311,6 +325,7 @@ class AutopilotController:
                 emergency_stop=False,
                 allow_reverse=False,
                 drive_state=self._fsm.state,
+                corner_phase=settings.CORNER_PHASE_STRAIGHT,
             )
 
         safe_dt = max(settings.PID_MIN_DT_SEC, min(settings.PID_MAX_DT_SEC, float(dt)))
@@ -322,29 +337,65 @@ class AutopilotController:
         )
         self._prev_curvature = curv
 
-        raw_wheel_pct, p_term, i_term, d_term, ff_term = self._pid.compute(
-            lateral_error=vision.slope.lateral_error,
-            curvature=curv,
-            dt=dt,
-        )
-        raw_speed_pct = self._speed.compute(
-            lateral_error=vision.slope.lateral_error,
+        # 1. Slow-In, Fast-Out 3-phase speed scheduler
+        raw_speed_pct, speed_phase = self._speed.compute_with_phase(
+            lateral_error=vision.cross_track_error,
             curvature=curv,
             lane_detected=vision.tracking.detected,
             using_turn_memory=vision.tracking.using_turn_memory,
             slope_rate=slope_rate,
+            near_slope=vision.near_slope,
+            far_slope=vision.far_slope,
+            curvature_delta=vision.curvature_delta,
         )
+
+        # Estimate forward speed in m/s for speed-adaptive Stanley & Pure Pursuit
+        est_speed_mps = (
+            max(0.0, float(current_speed_mps))
+            if current_speed_mps is not None
+            else max(0.0, self._last_speed_pct / settings.SPEED_PERCENT_MAX)
+            * settings.SIM_CAR_MAX_SPEED_MPS
+        )
+
+        # 2. Light integral/derivative trim via PID + primary Hybrid Stanley + Pure Pursuit
+        _, p_term, i_term, d_term, ff_term = self._pid.compute(
+            lateral_error=vision.cross_track_error,
+            curvature=curv,
+            dt=dt,
+        )
+        hybrid_out = self._hybrid.compute(
+            near_slope=vision.near_slope,
+            far_slope=vision.far_slope,
+            curvature_delta=vision.curvature_delta,
+            cross_track_error_m=vision.slope.cross_track_error_m,
+            speed_mps=est_speed_mps,
+            ground_points=vision.slope.ground_points,
+            pid_trim_pct=i_term + d_term,
+        )
+
+        # 3. Adaptive steering authority, anti-oscillation & counter-steer reverse recovery
         fsm_out = self._fsm.step(
-            raw_wheel_pct=raw_wheel_pct,
+            raw_wheel_pct=hybrid_out.wheel_pct,
             raw_speed_pct=raw_speed_pct,
-            lateral_error=vision.slope.lateral_error,
+            lateral_error=vision.cross_track_error,
             lane_detected=vision.tracking.detected,
             using_turn_memory=vision.tracking.using_turn_memory,
             near_border_proximity=vision.tracking.near_border_proximity,
             last_known_lane_side=vision.tracking.last_known_lane_side,
             is_off_track=is_off_track,
             off_track_side=off_track_side,
+            near_slope=vision.near_slope,
+            far_slope=vision.far_slope,
+            curvature=curv,
         )
+        self._last_speed_pct = max(0.0, fsm_out.speed_pct)
+
+        active_phase = (
+            settings.CORNER_PHASE_REVERSE_RECOVERY
+            if fsm_out.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE
+            else speed_phase
+        )
+
         return ControlCommand(
             wheel_pct=fsm_out.wheel_pct,
             speed_pct=fsm_out.speed_pct,
@@ -356,6 +407,7 @@ class AutopilotController:
             d_term=d_term,
             ff_term=ff_term,
             drive_state=fsm_out.drive_state,
+            corner_phase=active_phase,
         )
 
     @staticmethod

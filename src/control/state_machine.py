@@ -168,17 +168,21 @@ class DrivingStateMachine:
         last_known_lane_side: float = 0.0,
         is_off_track: bool = False,
         off_track_side: float = 0.0,
+        near_slope: float = 0.0,
+        far_slope: float = 0.0,
+        curvature: float = 0.0,
     ) -> StateMachineOutput:
         """Evaluate stability/recovery transitions and produce filtered controls.
 
         Description:
             Tracks steering oscillation, near-field border proximity, off-track
             streaks, and lost-lane streaks; updates the 4-state FSM; applies
-            slew-rate limiting and stabilization damping; and enforces bounded
-            reverse recovery with retry limits.
+            adaptive steering authority (light straightaway slew damping vs.
+            full lock slew on sharp turns so the car never understeers); and
+            enforces brisk bounded counter-steer reverse recovery.
 
         Args:
-            raw_wheel_pct (float): Unfiltered PID steering percentage [0, 100].
+            raw_wheel_pct (float): Unfiltered steering percentage [0, 100].
             raw_speed_pct (float): Unfiltered adaptive speed percentage [0, 100].
             lateral_error (float): Proximity-weighted lateral error in [-1, 1].
             lane_detected (bool): True if near-field lane markings locked this frame.
@@ -187,6 +191,9 @@ class DrivingStateMachine:
             last_known_lane_side (float): Last known road direction (-1 left, +1 right).
             is_off_track (bool): True when simulator reports car outside lane borders.
             off_track_side (float): Signed simulator CTE (>0 right of lane, <0 left).
+            near_slope (float): Near-field dashed-line heading angle ``psi_near`` (rad).
+            far_slope (float): Far-field dashed-line heading angle ``psi_far`` (rad).
+            curvature (float): Normalized signed road curvature in [-1, 1].
 
         Returns:
             StateMachineOutput: Safe, filtered steering, speed, reverse flag, and state.
@@ -221,6 +228,12 @@ class DrivingStateMachine:
             abs(lateral_error) >= settings.STABILIZE_LATERAL_ERROR_THRESHOLD
             or near_border_proximity >= settings.STABILIZE_BORDER_PROXIMITY_THRESHOLD
         )
+        needs_corner_authority = (
+            abs(far_slope) >= settings.CORNER_FULL_AUTHORITY_SLOPE_RAD
+            or abs(near_slope) >= settings.CORNER_FULL_AUTHORITY_SLOPE_RAD
+            or abs(curvature) >= settings.CORNER_FULL_AUTHORITY_CURVATURE
+            or abs(lateral_error) >= settings.CORNER_FULL_AUTHORITY_ERROR
+        )
 
         # Update off-track & lost-lane streaks
         if is_off_track:
@@ -251,6 +264,8 @@ class DrivingStateMachine:
             return self._step_recovery_reverse(
                 lane_detected=lane_detected,
                 is_off_track=is_off_track,
+                lateral_error=lateral_error,
+                near_slope=near_slope,
             )
 
         if self._state == settings.DRIVE_STATE_REACQUIRE:
@@ -272,7 +287,7 @@ class DrivingStateMachine:
                 is_off_track=is_off_track,
             )
 
-        # NORMAL_DRIVE: check oscillation/border guard before normal slew-limited driving
+        # NORMAL_DRIVE: check oscillation/border guard before normal driving
         if oscillating or border_critical:
             self._state = settings.DRIVE_STATE_STABILIZE
             self._steady_frames = 0
@@ -302,10 +317,13 @@ class DrivingStateMachine:
         if lane_detected and not is_off_track:
             self._recovery_retries = 0
 
-        wheel = self._apply_slew_limit(
-            clamped_raw_wheel,
-            settings.STEERING_MAX_SLEW_PER_STEP_PCT,
+        # Full steering slew authority on tight turns, light damping on straightaways
+        active_slew = (
+            settings.STEERING_CORNER_SLEW_PER_STEP_PCT
+            if needs_corner_authority
+            else settings.STEERING_MAX_SLEW_PER_STEP_PCT
         )
+        wheel = self._apply_slew_limit(clamped_raw_wheel, active_slew)
         speed = clamped_raw_speed
         if self._ramp_frames_remaining > 0:
             progress = 1.0 - (
@@ -353,12 +371,21 @@ class DrivingStateMachine:
         Returns:
             StateMachineOutput: Damped crawl steering and speed command.
         """
-        alpha = settings.STEERING_STABILIZE_EMA_ALPHA
-        ema_wheel = (1.0 - alpha) * self._last_wheel_pct + alpha * raw_wheel_pct
-        wheel = self._apply_slew_limit(
-            ema_wheel,
-            settings.STEERING_STABILIZE_SLEW_PER_STEP_PCT,
-        )
+        # Only apply heavy steering EMA/slew damping when actively oscillating;
+        # if near a road border without oscillation, keep full inward steering authority
+        # so the car never understeers off the outside of a corner!
+        if oscillating:
+            alpha = settings.STEERING_STABILIZE_EMA_ALPHA
+            ema_wheel = (1.0 - alpha) * self._last_wheel_pct + alpha * raw_wheel_pct
+            wheel = self._apply_slew_limit(
+                ema_wheel,
+                settings.STEERING_STABILIZE_SLEW_PER_STEP_PCT,
+            )
+        else:
+            wheel = self._apply_slew_limit(
+                raw_wheel_pct,
+                settings.STEERING_CORNER_SLEW_PER_STEP_PCT,
+            )
         speed = min(raw_speed_pct, settings.STABILIZE_SPEED_PCT)
 
         is_steady = (
@@ -389,21 +416,26 @@ class DrivingStateMachine:
         self,
         lane_detected: bool,
         is_off_track: bool,
+        lateral_error: float = 0.0,
+        near_slope: float = 0.0,
     ) -> StateMachineOutput:
-        """Execute bounded, low-speed counter-steering reverse to re-enter the road.
+        """Execute brisk bounded counter-steering reverse to swing nose back onto road.
 
         Description:
-            Counter-steers opposite to the last known road side so Ackermann
-            reverse kinematics rotate the car's nose back toward the lane center.
-            Transitions to ``REACQUIRE`` once back on-track with lane lock or
-            when ``RECOVERY_MAX_REVERSE_FRAMES`` expires.
+            Turns steering strongly toward the side the car drifted off so
+            Ackermann reverse kinematics briskly rotate the front nose BACK
+            toward the dashed center line. Transitions to ``REACQUIRE`` once
+            back on-track with lane lock and aligned heading (preventing
+            reverse/forward loops) or when ``RECOVERY_MAX_REVERSE_FRAMES`` expires.
 
         Args:
             lane_detected (bool): True if near-field lane markings are visible.
             is_off_track (bool): True if simulator reports car still off-track.
+            lateral_error (float): Normalized cross-track error in [-1, 1].
+            near_slope (float): Immediate near-field heading angle in radians.
 
         Returns:
-            StateMachineOutput: Low-speed reverse command with ``allow_reverse=True``.
+            StateMachineOutput: Brisk counter-steer reverse command with ``allow_reverse=True``.
         """
         self._reverse_frames += 1
 
@@ -417,13 +449,18 @@ class DrivingStateMachine:
 
         wheel = self._apply_slew_limit(
             target_wheel,
-            settings.STEERING_MAX_SLEW_PER_STEP_PCT,
+            settings.STEERING_CORNER_SLEW_PER_STEP_PCT,
         )
 
+        heading_aligned = (
+            abs(lateral_error) <= settings.RECOVERY_EXIT_MAX_LATERAL_ERROR
+            and abs(near_slope) <= settings.RECOVERY_EXIT_MAX_HEADING_RAD
+        )
         reentered = (
             self._reverse_frames >= settings.RECOVERY_MIN_REVERSE_FRAMES
             and not is_off_track
             and lane_detected
+            and heading_aligned
         )
         timed_out = self._reverse_frames >= settings.RECOVERY_MAX_REVERSE_FRAMES
 
@@ -486,7 +523,7 @@ class DrivingStateMachine:
 
         wheel = self._apply_slew_limit(
             desired_wheel,
-            settings.STEERING_MAX_SLEW_PER_STEP_PCT,
+            settings.STEERING_CORNER_SLEW_PER_STEP_PCT,
         )
 
         # Arrest reverse velocity cleanly before creeping forward

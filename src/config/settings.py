@@ -61,9 +61,10 @@ STEERING_BYTE_CENTER: int = 0x80      # 128 = straight
 STEERING_BYTE_MIN: int = 0x40         # 64  = safe max left
 STEERING_BYTE_MAX: int = 0xC0         # 192 = safe max right
 THROTTLE_BYTE_STOP: int = 0x80        # 128 = stop
-THROTTLE_BYTE_MIN_FWD: int = 0x84     # 132 = overcome static motor friction
-THROTTLE_BYTE_MAX_FWD: int = 0xB8     # 184 = safe max forward speed
-THROTTLE_BYTE_MAX_REV: int = 0x60     # 96  = safe reverse (manual mode only)
+THROTTLE_BYTE_MIN_FWD: int = 0x84     # 132 = overcome static motor friction (forward)
+THROTTLE_BYTE_MAX_FWD: int = 0xB8     # 184 = safe max forward speed (+56)
+THROTTLE_BYTE_MIN_REV: int = 0x7A     # 122 = overcome static motor friction (reverse)
+THROTTLE_BYTE_MAX_REV: int = 0x48     # 72  = brisk safe max reverse (-56, symmetric)
 
 # Heartbeat & safety shutdown timing
 HEARTBEAT_FREQUENCY_HZ: float = 20.0
@@ -208,8 +209,16 @@ MAX_BLIND_FRAMES_MEMORY: int = 16
 POLYFIT_DEGREE: int = 2
 MIN_POINTS_FOR_QUADRATIC: int = 4
 
-# Segment-by-segment slope & proximity-weighted curvature estimation
+# Segment-by-segment dashed-line slope & ground-plane curvature estimation
 MIN_POINTS_FOR_SLOPE: int = 2
+MIN_DASH_POINTS_FOR_SLOPE: int = 3
+DASH_SLOPE_BLEND_WEIGHT: float = 0.75
+DASH_UPPER_SPAN_THRESHOLD: float = 0.55
+GROUND_HORIZON_RATIO: float = 0.48
+GROUND_HORIZON_MIN_GAP_PX: float = 12.0
+GROUND_MIN_HORIZON_DELTA_PX: float = 12.0
+GROUND_MIN_DZ_M: float = 0.05
+GROUND_HEADING_CURVATURE_NORMALIZER: float = 1.05
 LOOKAHEAD_POINT_FRACTION: float = 0.42
 NEAR_ANCHOR_POINT_FRACTION: float = 0.22
 MID_LOOKAHEAD_POINT_FRACTION: float = 0.65
@@ -229,6 +238,11 @@ COLOR_LEFT_BORDER_BGR: Tuple[int, int, int] = (255, 160, 40)
 COLOR_RIGHT_BORDER_BGR: Tuple[int, int, int] = (255, 160, 40)
 COLOR_DASHED_MARKING_BGR: Tuple[int, int, int] = (40, 255, 160)
 COLOR_SLOPE_VECTOR_BGR: Tuple[int, int, int] = (80, 255, 140)
+COLOR_FAR_SLOPE_VECTOR_BGR: Tuple[int, int, int] = (0, 175, 255)
+COLOR_PHASE_STRAIGHT_BGR: Tuple[int, int, int] = (90, 255, 130)
+COLOR_PHASE_BRAKE_BGR: Tuple[int, int, int] = (60, 155, 255)
+COLOR_PHASE_APEX_BGR: Tuple[int, int, int] = (255, 225, 70)
+COLOR_PHASE_RECOVERY_BGR: Tuple[int, int, int] = (75, 80, 255)
 COLOR_TARGET_RETICLE_BGR: Tuple[int, int, int] = (60, 220, 255)
 COLOR_HORIZON_LINE_BGR: Tuple[int, int, int] = (120, 120, 255)
 COLOR_HUD_TEXT_BGR: Tuple[int, int, int] = (245, 248, 255)
@@ -266,8 +280,8 @@ HUD_PIP_LABEL_OFFSET_Y_PX: int = 15
 HUD_PIP_FONT_SCALE: float = 0.42
 HUD_PANEL_X_PX: int = 12
 HUD_PANEL_Y_PX: int = 12
-HUD_PANEL_WIDTH_PX: int = 360
-HUD_PANEL_HEIGHT_PX: int = 116
+HUD_PANEL_WIDTH_PX: int = 385
+HUD_PANEL_HEIGHT_PX: int = 136
 HUD_PANEL_ALPHA: float = 0.72
 HUD_TEXT_OFFSET_X_PX: int = 10
 HUD_TEXT_START_Y_PX: int = 22
@@ -294,14 +308,52 @@ PID_DERIVATIVE_FILTER_ALPHA: float = 0.35
 PID_MIN_DT_SEC: float = 1e-4
 PID_MAX_DT_SEC: float = 0.25
 
-# Adaptive speed controller & target cruise speed defaults
-DEFAULT_TARGET_CRUISE_SPEED_PCT: float = 82.0
+# Hybrid Stanley + Pure Pursuit racing steering defaults
+DEFAULT_STANLEY_HEADING_GAIN: float = 0.44
+DEFAULT_STANLEY_CTE_GAIN: float = 6.60
+DEFAULT_PURE_PURSUIT_GAIN: float = 2.15
+STANLEY_SOFTENING_MPS: float = 0.55
+STANLEY_NEAR_SLOPE_WEIGHT: float = 0.85
+STANLEY_FAR_SLOPE_WEIGHT: float = 0.15
+STANLEY_CURVATURE_DELTA_GAIN: float = 0.10
+PURE_PURSUIT_MIN_LOOKAHEAD_M: float = 0.50
+PURE_PURSUIT_MAX_LOOKAHEAD_M: float = 1.05
+PURE_PURSUIT_LOOKAHEAD_GAIN_SEC: float = 0.28
+PURE_PURSUIT_MIN_DIST_M: float = 0.15
+HYBRID_STANLEY_WEIGHT: float = 0.55
+HYBRID_PURE_PURSUIT_WEIGHT: float = 0.45
+HYBRID_PID_TRIM_SCALE: float = 0.15
+HYBRID_GAIN_SCALE_MIN: float = 0.40
+HYBRID_GAIN_SCALE_MAX: float = 1.80
+
+# Slow-In, Fast-Out 3-phase racing speed scheduler & target cruise speed defaults
+CORNER_PHASE_STRAIGHT: str = "STRAIGHT"
+CORNER_PHASE_BRAKE_ENTRY: str = "BRAKE_ENTRY"
+CORNER_PHASE_APEX_ACCEL: str = "APEX_ACCEL"
+CORNER_PHASE_REVERSE_RECOVERY: str = "REVERSE_RECOVERY"
+
+BRAKE_ENTRY_FAR_SLOPE_RAD: float = 0.76
+BRAKE_ENTRY_CURV_DELTA_RAD: float = 0.48
+BRAKE_ENTRY_CURVATURE_THRESHOLD: float = 0.66
+BRAKE_ENTRY_MAX_SLOPE_RAD: float = 1.25
+BRAKE_ENTRY_MAX_DELTA_RAD: float = 0.90
+BRAKE_ENTRY_DEMAND_FLOOR: float = 0.30
+APEX_MIN_NEAR_SLOPE_RAD: float = 0.18
+APEX_STRAIGHTENING_RATIO: float = 0.94
+APEX_MAX_LATERAL_ERROR: float = 0.45
+APEX_ACCEL_MIN_FRACTION: float = 0.76
+APEX_ACCEL_MAX_FRACTION: float = 1.00
+APEX_ERROR_TRIM_WEIGHT: float = 0.25
+STRAIGHT_MAX_SLOPE_RAD: float = 0.24
+STRAIGHT_MAX_CURVATURE: float = 0.25
+
+DEFAULT_TARGET_CRUISE_SPEED_PCT: float = 88.0
 MIN_TARGET_CRUISE_SPEED_PCT: float = 20.0
 MAX_TARGET_CRUISE_SPEED_PCT: float = 100.0
-MASTER_SPEED_STRAIGHT_RATIO: float = 1.07
-MASTER_SPEED_CURVE_RATIO: float = 0.40
-MASTER_SPEED_MIN_CURVE_FLOOR_PCT: float = 15.0
-MASTER_SPEED_MIN_CURVE_CAP_PCT: float = 50.0
+MASTER_SPEED_STRAIGHT_RATIO: float = 1.08
+MASTER_SPEED_CURVE_RATIO: float = 0.48
+MASTER_SPEED_MIN_CURVE_FLOOR_PCT: float = 18.0
+MASTER_SPEED_MIN_CURVE_CAP_PCT: float = 55.0
 MASTER_SPEED_PRESETS: Tuple[Tuple[str, int], ...] = (
     ("Slow", 40),
     ("Normal", 65),
@@ -309,27 +361,31 @@ MASTER_SPEED_PRESETS: Tuple[Tuple[str, int], ...] = (
     ("Turbo", 100),
 )
 CRUISE_STRAIGHT_BOOST_FACTOR: float = 1.08
-DEFAULT_MAX_STRAIGHT_SPEED_PCT: float = 88.0
-DEFAULT_MIN_CURVE_SPEED_PCT: float = 32.0
+DEFAULT_MAX_STRAIGHT_SPEED_PCT: float = 95.0
+DEFAULT_MIN_CURVE_SPEED_PCT: float = 42.0
 SPEED_ERROR_WEIGHT: float = 0.48
 SPEED_CURVATURE_WEIGHT: float = 0.40
 SPEED_SLOPE_RATE_WEIGHT: float = 0.12
 SPEED_SLOPE_RATE_NORMALIZER: float = 3.0
 LOW_CONFIDENCE_SPEED_FACTOR: float = 0.75
 LOST_LANE_SPEED_PCT: float = 0.0
-MANUAL_STEER_STEP_PCT: float = 38.0
-MANUAL_DRIVE_SPEED_PCT: float = 55.0
-MANUAL_REVERSE_SPEED_PCT: float = -45.0
+MANUAL_STEER_STEP_PCT: float = 42.0
+MANUAL_DRIVE_SPEED_PCT: float = 60.0
+MANUAL_REVERSE_SPEED_PCT: float = -78.0
 
-# Anti-oscillation guard, steering slew-rate limiter & Driving State Machine
+# Anti-oscillation guard, adaptive steering authority & Driving State Machine
 DRIVE_STATE_NORMAL: str = "NORMAL_DRIVE"
 DRIVE_STATE_STABILIZE: str = "STABILIZE"
 DRIVE_STATE_RECOVERY_REVERSE: str = "RECOVERY_REVERSE"
 DRIVE_STATE_REACQUIRE: str = "REACQUIRE"
 
 STEERING_MAX_SLEW_PER_STEP_PCT: float = 14.0
+STEERING_CORNER_SLEW_PER_STEP_PCT: float = 48.0
 STEERING_STABILIZE_SLEW_PER_STEP_PCT: float = 6.5
 STEERING_STABILIZE_EMA_ALPHA: float = 0.35
+CORNER_FULL_AUTHORITY_SLOPE_RAD: float = 0.35
+CORNER_FULL_AUTHORITY_CURVATURE: float = 0.38
+CORNER_FULL_AUTHORITY_ERROR: float = 0.45
 OSCILLATION_WINDOW_FRAMES: int = 10
 OSCILLATION_MIN_DELTA_PCT: float = 4.0
 OSCILLATION_REVERSAL_THRESHOLD: int = 4
@@ -339,21 +395,23 @@ STABILIZE_SPEED_PCT: float = 24.0
 STABILIZE_EXIT_ERROR_THRESHOLD: float = 0.38
 STABILIZE_STEADY_FRAMES_REQUIRED: int = 8
 
-# Controlled off-track / lost-lane reverse recovery parameters
+# Controlled brisk off-track / lost-lane counter-steer reverse recovery parameters
 OFF_TRACK_TRIGGER_FRAMES: int = 2
 LOST_LANE_TRIGGER_FRAMES: int = 10
-RECOVERY_REVERSE_SPEED_PCT: float = -38.0
-RECOVERY_COUNTER_STEER_OFFSET_PCT: float = 34.0
-RECOVERY_REENTRY_STEER_OFFSET_PCT: float = 30.0
-RECOVERY_MIN_REVERSE_FRAMES: int = 10
-RECOVERY_MAX_REVERSE_FRAMES: int = 22
+RECOVERY_REVERSE_SPEED_PCT: float = -72.0
+RECOVERY_COUNTER_STEER_OFFSET_PCT: float = 48.0
+RECOVERY_REENTRY_STEER_OFFSET_PCT: float = 42.0
+RECOVERY_MIN_REVERSE_FRAMES: int = 6
+RECOVERY_MAX_REVERSE_FRAMES: int = 24
+RECOVERY_EXIT_MAX_LATERAL_ERROR: float = 0.55
+RECOVERY_EXIT_MAX_HEADING_RAD: float = 0.55
 RECOVERY_MAX_RETRIES: int = 3
-REACQUIRE_PAUSE_FRAMES: int = 4
-REACQUIRE_STEADY_FRAMES: int = 6
+REACQUIRE_PAUSE_FRAMES: int = 2
+REACQUIRE_STEADY_FRAMES: int = 5
 REACQUIRE_MAX_FRAMES: int = 65
-REACQUIRE_SPEED_PCT: float = 32.0
-SPEED_RAMP_UP_FRAMES: int = 14
-SPEED_RAMP_MIN_FACTOR: float = 0.45
+REACQUIRE_SPEED_PCT: float = 40.0
+SPEED_RAMP_UP_FRAMES: int = 12
+SPEED_RAMP_MIN_FACTOR: float = 0.50
 
 # Control modes
 MODE_AUTONOMOUS: str = "AUTONOMOUS"
@@ -413,13 +471,13 @@ SIM_LAP_HALFWAY_UPPER_CHECKPOINT: float = 0.75
 SIM_LAP_WRAP_HIGH_THRESHOLD: float = 0.85
 SIM_LAP_WRAP_LOW_THRESHOLD: float = 0.15
 
-# Car bicycle / Ackermann kinematics
+# Car bicycle / Ackermann kinematics (high-lock steering & crisp reverse authority)
 SIM_CAR_WHEELBASE_M: float = 0.24
 SIM_CAR_MAX_SPEED_MPS: float = 2.4
-SIM_CAR_MAX_REVERSE_MPS: float = 1.1
-SIM_CAR_MAX_STEER_RAD: float = 0.64
-SIM_CAR_ACCEL_RESPONSE: float = 5.5
-SIM_CAR_STEER_RESPONSE: float = 12.0
+SIM_CAR_MAX_REVERSE_MPS: float = 2.0
+SIM_CAR_MAX_STEER_RAD: float = 0.74
+SIM_CAR_ACCEL_RESPONSE: float = 6.5
+SIM_CAR_STEER_RESPONSE: float = 16.0
 
 # Virtual FPV low-mounted wide-angle camera parameters (matched to 1.05 m metric lane)
 SIM_CAMERA_HEIGHT_M: float = 0.48
