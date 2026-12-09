@@ -59,6 +59,7 @@ class TunableProfile:
     stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
     pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
     steering_trim: int = settings.DEFAULT_STEERING_TRIM
+    steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
     camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
     invert_steering: bool = settings.DEFAULT_INVERT_STEERING
     system_latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS
@@ -165,6 +166,16 @@ class TunableProfile:
             raise ValueError(
                 f"steering_trim must be in [{settings.MIN_STEERING_TRIM}, "
                 f"{settings.MAX_STEERING_TRIM}], got {self.steering_trim}."
+            )
+
+        if not (
+            settings.MIN_STEERING_MAX_RANGE
+            <= self.steering_max_range
+            <= settings.MAX_STEERING_MAX_RANGE
+        ):
+            raise ValueError(
+                f"steering_max_range must be in [{settings.MIN_STEERING_MAX_RANGE}, "
+                f"{settings.MAX_STEERING_MAX_RANGE}], got {self.steering_max_range}."
             )
 
         if not (

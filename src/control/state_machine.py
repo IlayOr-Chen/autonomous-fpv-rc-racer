@@ -175,10 +175,11 @@ class DrivingStateMachine:
         far_slope: float = 0.0,
         curvature: float = 0.0,
         num_dashes: int = 0,
+        bypass_slew: bool = False,
     ) -> StateMachineOutput:
         """Evaluate stability, off-track recovery, and SHORT_REVERSE_REACQUIRE transitions.
 
-        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int)
+        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int), bypass_slew (bool)
         output: StateMachineOutput containing safe filtered steering, speed, allow_reverse, and active state
         """
         clamped_raw_wheel = self._clamp(
@@ -286,8 +287,8 @@ class DrivingStateMachine:
                 is_off_track=is_off_track,
             )
 
-        # NORMAL_DRIVE: check oscillation/border guard before normal driving
-        if oscillating or border_critical:
+        # NORMAL_DRIVE: never trap active turn-queue full-lock execution inside STABILIZE crawl
+        if (oscillating or border_critical) and not bypass_slew:
             self._state = settings.DRIVE_STATE_STABILIZE
             self._steady_frames = 0
             return self._step_stabilize(
@@ -316,13 +317,17 @@ class DrivingStateMachine:
         if lane_detected and not is_off_track:
             self._recovery_retries = 0
 
-        # Full steering slew authority on tight turns, light damping on straightaways
-        active_slew = (
-            settings.STEERING_CORNER_SLEW_PER_STEP_PCT
-            if needs_corner_authority
-            else settings.STEERING_MAX_SLEW_PER_STEP_PCT
-        )
-        wheel = self._apply_slew_limit(clamped_raw_wheel, active_slew)
+        # Instant zero-lag full lock when TURN_MEMORY_ACTIVE or sharp 90-deg turn demands bypass
+        if bypass_slew:
+            self._last_wheel_pct = clamped_raw_wheel
+            wheel = clamped_raw_wheel
+        else:
+            active_slew = (
+                settings.STEERING_CORNER_SLEW_PER_STEP_PCT
+                if needs_corner_authority
+                else settings.STEERING_MAX_SLEW_PER_STEP_PCT
+            )
+            wheel = self._apply_slew_limit(clamped_raw_wheel, active_slew)
         speed = clamped_raw_speed
         if self._ramp_frames_remaining > 0:
             progress = 1.0 - (

@@ -219,6 +219,16 @@ class HybridStanleyPurePursuitController:
             blended_rad += settings.STANLEY_CURVATURE_DELTA_GAIN * d_psi
 
         steer_norm = blended_rad / max(settings.EPSILON_SAFE_DIV, settings.SIM_CAR_MAX_STEER_RAD)
+
+        # Piecewise / exponential cornering curve: calm on straights, aggressive full lock on sharp 90-deg turns
+        if abs(psi_near) >= settings.FULL_LOCK_SHARP_SLOPE_RAD:
+            steer_norm = math.copysign(1.0, psi_near)
+        elif abs(steer_norm) > settings.NONLINEAR_CORNER_KNEE:
+            knee = settings.NONLINEAR_CORNER_KNEE
+            excess = min(1.0, (abs(steer_norm) - knee) / max(settings.EPSILON_SAFE_DIV, 1.0 - knee))
+            boosted = knee + (1.0 - knee) * (excess ** settings.NONLINEAR_CORNER_BOOST_EXP)
+            steer_norm = math.copysign(boosted, steer_norm)
+
         # Keep pure zero inside deadband even if light PID integral/derivative trim is tiny
         applied_trim = (
             0.0

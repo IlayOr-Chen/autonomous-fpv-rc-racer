@@ -115,11 +115,12 @@ class TurnMemoryPlanner:
         confidence: float,
         speed_mps: float,
         dt: float,
+        chain_tip_x_norm: float = 0.0,
     ) -> TurnMemoryDecision:
-        """Update upcoming-turn buffer and return execution steering override when dashes exit mid-turn.
+        """Queue upcoming 90-degree turns and enforce 100% full-lock hold until exit dashes re-align.
 
-        input: detected (bool), num_dashes (int), near_slope (float), far_slope (float), bend_metric (float), lateral_error (float), confidence (float), speed_mps (float), dt (float)
-        output: TurnMemoryDecision specifying upcoming turn and optional blind-turn steering override
+        input: detected (bool), num_dashes (int), near_slope (float), far_slope (float), bend_metric (float), lateral_error (float), confidence (float), speed_mps (float), dt (float), chain_tip_x_norm (float)
+        output: TurnMemoryDecision specifying queued turn and full-lock execution override
         """
         safe_dt = max(
             settings.PID_MIN_DT_SEC,
@@ -129,54 +130,76 @@ class TurnMemoryPlanner:
         psi_far = float(far_slope) if math.isfinite(far_slope) else 0.0
         bend = max(0.0, min(1.0, float(bend_metric) if math.isfinite(bend_metric) else 0.0))
         lat = float(lateral_error) if math.isfinite(lateral_error) else 0.0
+        tip_x = float(chain_tip_x_norm) if math.isfinite(chain_tip_x_norm) else 0.0
         conf = max(0.0, min(1.0, float(confidence) if math.isfinite(confidence) else 0.0))
         v_mps = max(settings.STANLEY_SOFTENING_MPS, float(speed_mps) if math.isfinite(speed_mps) else 0.0)
 
-        # 1. Continuously detect & buffer strong upcoming bends when >= 2 dashes are visible
+        # 1. Queue upcoming sharp turns from upper-ROI slope OR chain terminating at ROI side edge
         if detected and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES:
             slope_signal = psi_far if abs(psi_far) >= abs(psi_far - psi_near) else (psi_far - psi_near)
+            edge_terminates_right = (
+                tip_x >= settings.TURN_QUEUE_EDGE_X_NORM
+                and (psi_far > settings.STRAIGHT_SLOPE_DEADBAND_RAD or psi_near > settings.STRAIGHT_SLOPE_DEADBAND_RAD)
+            )
+            edge_terminates_left = (
+                tip_x <= -settings.TURN_QUEUE_EDGE_X_NORM
+                and (psi_far < -settings.STRAIGHT_SLOPE_DEADBAND_RAD or psi_near < -settings.STRAIGHT_SLOPE_DEADBAND_RAD)
+            )
             strong_bend = (
-                abs(psi_far) >= settings.TURN_MEMORY_UPCOMING_SLOPE_RAD
+                abs(psi_far) >= settings.SHARP_TURN_DETECT_SLOPE_RAD
                 or abs(psi_far - psi_near) >= settings.TURN_MEMORY_UPCOMING_SLOPE_RAD
                 or bend >= settings.TURN_MEMORY_MIN_BEND_METRIC
+                or edge_terminates_right
+                or edge_terminates_left
             )
-            if strong_bend and abs(slope_signal) > settings.STRAIGHT_SLOPE_DEADBAND_RAD:
-                obs_dir = 1 if slope_signal > 0.0 else -1
-                if obs_dir == self._candidate_dir:
-                    self._candidate_streak += 1
+            if strong_bend:
+                if edge_terminates_right:
+                    obs_dir = 1
+                elif edge_terminates_left:
+                    obs_dir = -1
+                elif abs(slope_signal) > settings.STRAIGHT_SLOPE_DEADBAND_RAD:
+                    obs_dir = 1 if slope_signal > 0.0 else -1
                 else:
-                    self._candidate_dir = obs_dir
-                    self._candidate_streak = 1
+                    obs_dir = 0
 
-                if self._candidate_streak >= settings.TURN_MEMORY_CONFIRM_FRAMES:
-                    sharpness = max(
-                        0.0,
-                        min(
-                            1.0,
-                            max(
-                                bend,
-                                abs(slope_signal) / max(settings.EPSILON_SAFE_DIV, settings.BEND_SLOPE_NORMALIZER_RAD),
+                if obs_dir != 0:
+                    if obs_dir == self._candidate_dir:
+                        self._candidate_streak += 1
+                    else:
+                        self._candidate_dir = obs_dir
+                        self._candidate_streak = 1
+
+                    if self._candidate_streak >= settings.TURN_MEMORY_CONFIRM_FRAMES:
+                        sharpness = max(
+                            0.0,
+                            min(
+                                1.0,
+                                max(
+                                    bend,
+                                    abs(slope_signal) / max(settings.EPSILON_SAFE_DIV, settings.BEND_SLOPE_NORMALIZER_RAD),
+                                    abs(tip_x),
+                                ),
                             ),
-                        ),
-                    )
-                    est_tte = settings.HOMOGRAPHY_DST_FAR_Z_M / max(settings.EPSILON_SAFE_DIV, v_mps * 2.0)
-                    self._buffered_turn = BufferedTurn(
-                        direction=obs_dir,
-                        sharpness=sharpness,
-                        estimated_time_to_entry=est_tte,
-                        confidence=conf,
-                    )
-                    self._buffer_age_sec = 0.0
-                    self._exit_aligned_streak = 0
+                        )
+                        est_tte = settings.HOMOGRAPHY_DST_FAR_Z_M / max(settings.EPSILON_SAFE_DIV, v_mps * 2.0)
+                        self._buffered_turn = BufferedTurn(
+                            direction=obs_dir,
+                            sharpness=sharpness,
+                            estimated_time_to_entry=est_tte,
+                            confidence=conf,
+                        )
+                        self._buffer_age_sec = 0.0
+                        self._exit_aligned_streak = 0
             else:
                 self._candidate_streak = 0
 
-        # 2. Check clean corner-exit re-alignment to consume/clear buffered turn
+        # 2. Exit TURN_MEMORY_ACTIVE ONLY when >=2 straight aligned dashes reappear in central corridor
         if self._buffered_turn is not None:
             aligned_exit = (
                 detected
                 and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES
                 and abs(lat) <= settings.TURN_MEMORY_EXIT_MAX_LATERAL
+                and abs(tip_x) <= settings.TURN_MEMORY_EXIT_CORRIDOR_NORM
                 and abs(psi_near) <= settings.TURN_MEMORY_EXIT_MAX_SLOPE_RAD
                 and abs(psi_far) <= settings.TURN_MEMORY_UPCOMING_SLOPE_RAD
             )
@@ -194,9 +217,17 @@ class TurnMemoryPlanner:
             else:
                 self._exit_aligned_streak = 0
 
-        # 3. Execute remembered turn when dashes drop to 0-1 mid-corner (no panic / no border lock)
+        # 3. Engage & HOLD TRUE 100% FULL LOCK when dashes drop to 0-1 OR exit extreme side edge
         sparse_or_lost = (not detected) or (num_dashes < settings.TURN_MEMORY_EXIT_MIN_DASHES)
-        if self._buffered_turn is not None and sparse_or_lost:
+        edge_exiting = (
+            self._buffered_turn is not None
+            and (
+                (self._buffered_turn.direction > 0 and (tip_x >= settings.TURN_MEMORY_ACTIVE_EDGE_NORM or psi_near >= settings.FULL_LOCK_SHARP_SLOPE_RAD))
+                or (self._buffered_turn.direction < 0 and (tip_x <= -settings.TURN_MEMORY_ACTIVE_EDGE_NORM or psi_near <= -settings.FULL_LOCK_SHARP_SLOPE_RAD))
+            )
+        )
+        if self._buffered_turn is not None and (sparse_or_lost or edge_exiting or self._executing):
+            # Once latched into active execution, HOLD full lock until central exit dashes reappear!
             self._executing = True
             self._exec_elapsed_sec += safe_dt
             if self._exec_elapsed_sec <= settings.TURN_MEMORY_EXEC_MAX_SEC:
@@ -239,18 +270,11 @@ class TurnMemoryPlanner:
 
     @staticmethod
     def _compute_execution_wheel(turn: BufferedTurn) -> float:
-        """Map buffered turn direction and sharpness to strong lock steering in [0-12]% or [88-100]%.
+        """Command TRUE 0.0% (LEFT) or 100.0% (RIGHT) full steering lock during turn execution.
 
         input: turn (BufferedTurn)
-        output: steering wheel percentage float clamped to [0.0, 100.0]
+        output: exact 0.0% or 100.0% full-lock steering wheel percentage
         """
-        span = settings.WHEEL_PERCENT_MAX - settings.TURN_MEMORY_STEER_RIGHT_PCT
         if turn.direction > 0:
-            return max(
-                settings.WHEEL_PERCENT_CENTER,
-                min(settings.WHEEL_PERCENT_MAX, settings.TURN_MEMORY_STEER_RIGHT_PCT + span * turn.sharpness),
-            )
-        return max(
-            settings.WHEEL_PERCENT_MIN,
-            min(settings.WHEEL_PERCENT_CENTER, settings.TURN_MEMORY_STEER_LEFT_PCT - span * turn.sharpness),
-        )
+            return settings.TURN_MEMORY_STEER_RIGHT_PCT
+        return settings.TURN_MEMORY_STEER_LEFT_PCT

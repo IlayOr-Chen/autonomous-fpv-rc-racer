@@ -76,6 +76,7 @@ class BottomUpLaneTracker:
         self._last_slope_dx_dy: float = 0.0
         self._blind_frames: int = 0
         self._last_known_lane_side: float = 0.0
+        self._last_chain_len: int = 0
 
     def reset(self) -> None:
         """Reset all temporal anchor and turn-memory history.
@@ -95,6 +96,7 @@ class BottomUpLaneTracker:
         self._last_slope_dx_dy = 0.0
         self._blind_frames = 0
         self._last_known_lane_side = 0.0
+        self._last_chain_len = 0
 
     def track(
         self,
@@ -145,11 +147,22 @@ class BottomUpLaneTracker:
             active_top_y=active_top_y,
             active_h=active_h,
             roi_w=roi_w,
+            roi_gray=pre.roi_gray,
+            road_luma=pre.road_luminance,
+            polarity=pre.detected_polarity,
         )
         if not dash_blobs:
             fallback = self._build_turn_memory_fallback(frame_width)
             fallback.rejected_border_contours = rejected_borders
             return fallback
+
+        solid_border_bool = self._build_solid_border_mask(
+            marking_mask=marking_mask,
+            active_top_y=active_top_y,
+            active_h=active_h,
+            roi_w=roi_w,
+        )
+        road_bool = road_mask > 0
 
         center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
         cal_center_work = float(roi_w) * float(
@@ -175,6 +188,8 @@ class BottomUpLaneTracker:
             roi_h=roi_h,
             roi_w=roi_w,
             active_top_y=active_top_y,
+            road_bool=road_bool,
+            solid_border_bool=solid_border_bool,
         )
         if not chain:
             fallback = self._build_turn_memory_fallback(frame_width)
@@ -192,12 +207,20 @@ class BottomUpLaneTracker:
             scale_y=scale_y,
             camera_center_offset_pct=camera_center_offset_pct,
         )
-        if not chain:
+        min_single_confirm_area = float(
+            settings.DASH_MIN_AREA_PX * settings.DASH_SOLIDITY_MIN_AREA_FACTOR
+        )
+        if not chain or (
+            len(chain) < settings.MIN_POINTS_FOR_SLOPE
+            and self._last_chain_len < settings.MIN_POINTS_FOR_SLOPE
+            and chain[0].area < min_single_confirm_area
+        ):
             fallback = self._build_turn_memory_fallback(frame_width)
             fallback.rejected_border_contours = rejected_borders
             return fallback
 
         self._blind_frames = 0
+        self._last_chain_len = len(chain)
 
         # Scale chained dash centroids cleanly back to full display frame coordinates
         dashed_points: List[Tuple[int, int]] = []
@@ -307,15 +330,18 @@ class BottomUpLaneTracker:
         active_top_y: int,
         active_h: int,
         roi_w: int,
+        roi_gray: Optional[np.ndarray] = None,
+        road_luma: Optional[float] = None,
+        polarity: Optional[str] = None,
     ) -> List[DashBlob]:
-        """Extract genuine center-dash connected components while rejecting solid borders.
+        """Extract genuine center-dash connected components while rejecting borders and text.
 
         Description:
-            Applies strict perspective-aware bounding-box and area limits
-            calibrated from Phase 0 real RC car video measurements, then
-            requires drivable ``road_mask`` surface on BOTH left and right
-            sides of every candidate blob so solid outer borders, horizontal
-            mat boundaries, shoes, and floor tile grout lines are 100% rejected.
+            Applies strict perspective-aware bounding-box, area, peak local
+            contrast, and Pick's-theorem convex-hull solidity limits to reject
+            solid outer borders, horizontal mat boundaries, handwritten ``#2``
+            text, and faint bare-floor smudges, while requiring drivable
+            ``road_mask`` surface on BOTH left and right flanks.
 
         Args:
             marking_mask (np.ndarray): Binary marking mask (working ROI).
@@ -323,13 +349,16 @@ class BottomUpLaneTracker:
             active_top_y (int): Top row of active near-to-mid ROI band.
             active_h (int): Height of active band in pixels.
             roi_w (int): Working width of the ROI in pixels.
+            roi_gray (Optional[np.ndarray]): Optional blurred grayscale ROI for contrast check.
+            road_luma (Optional[float]): Optional median road luminance for contrast check.
+            polarity (Optional[str]): Optional detected polarity string.
 
         Returns:
             List[DashBlob]: Validated discrete dash blobs sorted bottom-to-top.
         """
         roi_h = marking_mask.shape[0]
         active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
-        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
             active_markings,
             connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
         )
@@ -345,6 +374,7 @@ class BottomUpLaneTracker:
         )
 
         far_band_end_rel = int(round(float(active_h) * settings.FAR_ZONE_Y_END_RATIO))
+        min_solidity_area = settings.DASH_MIN_AREA_PX * settings.DASH_SOLIDITY_MIN_AREA_FACTOR
         blobs: List[DashBlob] = []
         for cid in range(1, num_labels):
             bx = int(stats[cid, cv2.CC_STAT_LEFT])
@@ -380,8 +410,36 @@ class BottomUpLaneTracker:
             by = by_rel + active_top_y
             y0 = max(0, by)
             y1 = min(roi_h, by + bh)
-            if y1 <= y0:
+            x0 = max(0, bx)
+            x1 = min(roi_w, bx + bw)
+            if y1 <= y0 or x1 <= x0:
                 continue
+
+            comp_mask = labels[by_rel : by_rel + (y1 - y0), x0:x1] == cid
+
+            # Peak local contrast filter: reject faint bare-floor dust smudges
+            if roi_gray is not None and road_luma is not None and np.any(comp_mask):
+                patch_gray = roi_gray[y0:y1, x0:x1]
+                if polarity == settings.POLARITY_LIGHT_ON_DARK:
+                    peak_contrast = float(np.max(patch_gray[comp_mask])) - float(road_luma)
+                else:
+                    peak_contrast = float(road_luma) - float(np.min(patch_gray[comp_mask]))
+                if peak_contrast < settings.DASH_MIN_PEAK_CONTRAST:
+                    continue
+
+            # Convex-hull solidity filter: reject handwritten '#2' multi-stroke characters & clutter
+            if area >= min_solidity_area and np.any(comp_mask):
+                sub_u8 = comp_mask.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+                cnts, _ = cv2.findContours(sub_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if cnts:
+                    largest_cnt = max(cnts, key=cv2.contourArea)
+                    hull = cv2.convexHull(largest_cnt)
+                    hull_poly_area = float(cv2.contourArea(hull))
+                    hull_perim = float(cv2.arcLength(hull, True))
+                    hull_lattice_area = max(1.0, hull_poly_area + 0.5 * hull_perim + 1.0)
+                    solidity = float(area) / hull_lattice_area
+                    if solidity < settings.DASH_MIN_SOLIDITY:
+                        continue
 
             # Probe drivable road surface on BOTH left and right flanks of this blob
             lx0 = max(0, bx - pad_out)
@@ -429,6 +487,52 @@ class BottomUpLaneTracker:
         # Sort bottom-to-top (largest y first = closest to car)
         blobs.sort(key=lambda b: b.cy, reverse=True)
         return blobs
+
+    @staticmethod
+    def _build_solid_border_mask(
+        marking_mask: np.ndarray,
+        active_top_y: int,
+        active_h: int,
+        roi_w: int,
+    ) -> np.ndarray:
+        """Build a boolean working-ROI mask of rejected solid road borders to block cross-border jumps.
+
+        input: marking_mask (np.ndarray), active_top_y (int), active_h (int), roi_w (int)
+        output: boolean ndarray of shape (roi_h, roi_w) marking solid outer borders
+        """
+        roi_h = marking_mask.shape[0]
+        solid_bool = np.zeros((roi_h, roi_w), dtype=bool)
+        active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            active_markings,
+            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
+        )
+        if num_labels <= 1:
+            return solid_bool
+
+        roi_area = float(max(1, roi_w * active_h))
+        solid_ids: List[int] = []
+        for cid in range(1, num_labels):
+            bw = int(stats[cid, cv2.CC_STAT_WIDTH])
+            bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+            if area < settings.DASH_MIN_AREA_PX:
+                continue
+            w_ratio = float(bw) / float(max(1, roi_w))
+            h_ratio = float(bh) / float(max(1, active_h))
+            area_ratio = float(area) / roi_area
+            approx_perim_ratio = (2.0 * float(bw + bh)) / float(max(1, roi_w))
+            if (
+                w_ratio > settings.DASH_MAX_WIDTH_RATIO
+                or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
+                or area_ratio > settings.DASH_MAX_AREA_RATIO
+                or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
+            ):
+                solid_ids.append(cid)
+
+        if solid_ids:
+            solid_bool[active_top_y:roi_h, 0:roi_w] = np.isin(labels, solid_ids)
+        return solid_bool
 
     @staticmethod
     def _extract_rejected_border_contours(
@@ -530,6 +634,8 @@ class BottomUpLaneTracker:
         roi_h: int,
         roi_w: int,
         active_top_y: int,
+        road_bool: Optional[np.ndarray] = None,
+        solid_border_bool: Optional[np.ndarray] = None,
     ) -> List[DashBlob]:
         """Select the closest active-lane anchor dash P_0 and chain upward dash-by-dash.
 
@@ -537,8 +643,9 @@ class BottomUpLaneTracker:
             Evaluates candidate bottom-zone anchor dashes using proximity to the
             calibrated camera center (plus temporal anchor continuity and
             multi-dash chain support), then chains consecutive upward dashes
-            within a perspective-scaled step radius and forward cone angle so
-            neighboring track loops are never linked.
+            within a perspective-scaled step radius, lateral corridor step,
+            and road-corridor bridge check so neighboring loops or outer marks
+            are never linked.
 
         Args:
             blobs (List[DashBlob]): Filtered dash blobs sorted bottom-to-top.
@@ -547,6 +654,8 @@ class BottomUpLaneTracker:
             roi_h (int): Full working ROI height in pixels.
             roi_w (int): Full working ROI width in pixels.
             active_top_y (int): Top row of active band in pixels.
+            road_bool (Optional[np.ndarray]): Optional boolean road surface mask.
+            solid_border_bool (Optional[np.ndarray]): Optional boolean solid border mask.
 
         Returns:
             List[DashBlob]: Ordered bottom-to-top chained center dashes.
@@ -565,6 +674,8 @@ class BottomUpLaneTracker:
                 roi_h=roi_h,
                 roi_w=roi_w,
                 active_top_y=active_top_y,
+                road_bool=road_bool,
+                solid_border_bool=solid_border_bool,
             )
 
             # Anchor preference: close to bottom + near camera center (or previous anchor)
@@ -612,13 +723,16 @@ class BottomUpLaneTracker:
         roi_h: int,
         roi_w: int,
         active_top_y: int,
+        road_bool: Optional[np.ndarray] = None,
+        solid_border_bool: Optional[np.ndarray] = None,
     ) -> List[DashBlob]:
         """Grow one greedy bottom-up nearest-neighbor chain starting at ``blobs[start_idx]``.
 
         Description:
             Iteratively links the nearest unused blob strictly above the current
-            dash (y_next < y_curr) inside the perspective-scaled step radius and
-            forward cone angle.
+            dash (y_next < y_curr) inside the perspective-scaled step radius,
+            lateral jump bound, forward cone angle, and unbroken road-corridor
+            bridge (never crossing a solid outer border).
 
         Args:
             blobs (List[DashBlob]): All candidate dash blobs.
@@ -626,6 +740,8 @@ class BottomUpLaneTracker:
             roi_h (int): Working ROI height in pixels.
             roi_w (int): Working ROI width in pixels.
             active_top_y (int): Top row of active band in pixels.
+            road_bool (Optional[np.ndarray]): Optional boolean road mask.
+            solid_border_bool (Optional[np.ndarray]): Optional boolean solid border mask.
 
         Returns:
             List[DashBlob]: Chained dashes from P_0 upward.
@@ -636,6 +752,12 @@ class BottomUpLaneTracker:
         first_max_rad = math.radians(settings.DASH_CHAIN_FIRST_MAX_ANGLE_DEG)
         turn_max_rad = math.radians(settings.DASH_CHAIN_MAX_TURN_DELTA_DEG)
         active_span = float(max(1, roi_h - active_top_y))
+        max_dx_px = float(roi_w) * settings.DASH_MAX_DX_STEP_RATIO
+        bridge_t = np.linspace(
+            settings.DASH_BRIDGE_T_MIN,
+            settings.DASH_BRIDGE_T_MAX,
+            settings.DASH_ROAD_BRIDGE_SAMPLES,
+        )
 
         while True:
             curr = chain[-1]
@@ -658,6 +780,8 @@ class BottomUpLaneTracker:
                 if dy < settings.DASH_CHAIN_MIN_DY_PX:
                     continue
                 dx = cand.cx - curr.cx
+                if abs(dx) > max_dx_px:
+                    continue
                 dist = math.hypot(dx, dy)
                 if dist > max_step_px:
                     continue
@@ -670,6 +794,25 @@ class BottomUpLaneTracker:
                 else:
                     angle_diff = abs(seg_angle - prev_angle_rad)
                     if angle_diff > turn_max_rad:
+                        continue
+
+                if road_bool is not None or solid_border_bool is not None:
+                    xs = np.clip(
+                        np.round(curr.cx + bridge_t * dx).astype(np.int32),
+                        0,
+                        max(0, roi_w - 1),
+                    )
+                    ys = np.clip(
+                        np.round(curr.cy - bridge_t * dy).astype(np.int32),
+                        0,
+                        max(0, roi_h - 1),
+                    )
+                    if solid_border_bool is not None and bool(np.any(solid_border_bool[ys, xs])):
+                        continue
+                    if (
+                        road_bool is not None
+                        and float(np.mean(road_bool[ys, xs])) < settings.DASH_ROAD_BRIDGE_MIN_RATIO
+                    ):
                         continue
 
                 cost = dist * (1.0 + settings.DASH_CHAIN_ANGLE_COST_WEIGHT * angle_diff)
@@ -728,6 +871,7 @@ class BottomUpLaneTracker:
 
         self._last_anchor_full = None
         self._last_center_points = []
+        self._last_chain_len = 0
         return LaneTrackingResult(
             detected=False,
             using_turn_memory=False,

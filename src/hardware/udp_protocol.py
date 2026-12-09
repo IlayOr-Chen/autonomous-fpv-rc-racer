@@ -90,32 +90,45 @@ class UDPProtocol:
         return (steering_byte ^ throttle_byte ^ aux_byte) & settings.UDP_BYTE_MAX
 
     @classmethod
+    def steering_bounds(
+        cls,
+        steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
+    ) -> Tuple[int, int]:
+        """Compute safe clamped hardware Byte 9 [min_byte, max_byte] from max turn range.
+
+        input: steering_max_range (int) half-span around 0x80 in [32, 127]
+        output: tuple of (min_byte, max_byte) clamped strictly within [0x00, 0xFF]
+        """
+        safe_range = cls.clamp_int(
+            steering_max_range,
+            settings.MIN_STEERING_MAX_RANGE,
+            settings.MAX_STEERING_MAX_RANGE,
+        )
+        min_b = cls.clamp_int(
+            settings.STEERING_BYTE_CENTER - safe_range,
+            settings.UDP_BYTE_MIN,
+            settings.STEERING_BYTE_CENTER,
+        )
+        max_b = cls.clamp_int(
+            settings.STEERING_BYTE_CENTER + safe_range,
+            settings.STEERING_BYTE_CENTER,
+            settings.UDP_BYTE_MAX,
+        )
+        return (min_b, max_b)
+
+    @classmethod
     def wheel_pct_to_byte(
         cls,
         wheel_pct: float,
         steering_trim: int = settings.DEFAULT_STEERING_TRIM,
         invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
         deadzone_jump: int = settings.STEERING_HARDWARE_DEADZONE_JUMP,
+        steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
     ) -> int:
         """Convert normalized steering percentage [0, 100]% to hardware Byte 9.
 
-        Description:
-            Maps 50% (within ``STEERING_HARDWARE_CENTER_DEADBAND_PCT``) to
-            ``STEERING_BYTE_CENTER + steering_trim``. Any non-center steering
-            command jumps immediately past mechanical slack by ``deadzone_jump``
-            and scales cleanly to ``STEERING_BYTE_MIN`` (0x40) at 0% and
-            ``STEERING_BYTE_MAX`` (0xC0) at 100%. Supports optional hardware
-            steering inversion.
-
-        Args:
-            wheel_pct (float): Desired steering percentage (50% = straight).
-            steering_trim (int): Hardware center trim offset in [-20, +20] bytes.
-            invert_steering (bool): When True, mirrors left/right around 50%.
-            deadzone_jump (int): Byte jump outside center deadband to overcome
-                mechanical steering slack on the physical RC car.
-
-        Returns:
-            int: Clamped hardware steering byte in [0x40, 0xC0].
+        input: wheel_pct (float), steering_trim (int), invert_steering (bool), deadzone_jump (int), steering_max_range (int)
+        output: clamped hardware steering byte integer within configured max turn range
         """
         clamped = cls.clamp_float(
             wheel_pct,
@@ -126,6 +139,7 @@ class UDPProtocol:
         effective_wheel = (
             settings.WHEEL_PERCENT_MAX - clamped if invert_steering else clamped
         )
+        min_byte, max_byte = cls.steering_bounds(steering_max_range)
         safe_trim = cls.clamp_int(
             steering_trim,
             settings.MIN_STEERING_TRIM,
@@ -133,8 +147,8 @@ class UDPProtocol:
         )
         center_byte = cls.clamp_int(
             settings.STEERING_BYTE_CENTER + safe_trim,
-            settings.STEERING_BYTE_MIN,
-            settings.STEERING_BYTE_MAX,
+            min_byte,
+            max_byte,
         )
         offset_pct = effective_wheel - settings.WHEEL_PERCENT_CENTER
         deadband = settings.STEERING_HARDWARE_CENTER_DEADBAND_PCT
@@ -150,15 +164,15 @@ class UDPProtocol:
         mag = abs(offset_pct) / settings.WHEEL_PERCENT_CENTER
 
         if offset_pct > 0.0:
-            start_byte = min(float(settings.STEERING_BYTE_MAX), float(center_byte) + eff_jump)
-            span = float(settings.STEERING_BYTE_MAX) - start_byte
+            start_byte = min(float(max_byte), float(center_byte) + eff_jump)
+            span = float(max_byte) - start_byte
             raw_byte = int(round(start_byte + mag * span))
-            return cls.clamp_int(raw_byte, center_byte, settings.STEERING_BYTE_MAX)
+            return cls.clamp_int(raw_byte, center_byte, max_byte)
 
-        start_byte = max(float(settings.STEERING_BYTE_MIN), float(center_byte) - eff_jump)
-        span = start_byte - float(settings.STEERING_BYTE_MIN)
+        start_byte = max(float(min_byte), float(center_byte) - eff_jump)
+        span = start_byte - float(min_byte)
         raw_byte = int(round(start_byte - mag * span))
-        return cls.clamp_int(raw_byte, settings.STEERING_BYTE_MIN, center_byte)
+        return cls.clamp_int(raw_byte, min_byte, center_byte)
 
     @classmethod
     def speed_pct_to_byte(
@@ -224,26 +238,18 @@ class UDPProtocol:
         steering_byte: int,
         throttle_byte: int,
         aux_byte: int = settings.UDP_BASE_PACKET[settings.UDP_AUX_BYTE_INDEX],
+        steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
     ) -> bytes:
         """Assemble a 16-byte UDP datagram from raw hardware actuator bytes.
 
-        Description:
-            Clamps steering and throttle bytes to safe hardware limits, copies
-            ``UDP_BASE_PACKET``, inserts bytes 9/10/11, writes the XOR checksum
-            at byte 14, and returns immutable ``bytes``.
-
-        Args:
-            steering_byte (int): Raw steering byte (clamped to [0x40, 0xC0]).
-            throttle_byte (int): Raw throttle byte (clamped to [0x60, 0xB8]).
-            aux_byte (int): Auxiliary byte at index 11 (clamped to [0x00, 0xFF]).
-
-        Returns:
-            bytes: Valid 16-byte UDP control packet.
+        input: steering_byte (int), throttle_byte (int), aux_byte (int), steering_max_range (int)
+        output: valid 16-byte UDP control packet bytes
         """
+        min_steer, max_steer = cls.steering_bounds(steering_max_range)
         safe_steer = cls.clamp_int(
             steering_byte,
-            settings.STEERING_BYTE_MIN,
-            settings.STEERING_BYTE_MAX,
+            min_steer,
+            max_steer,
         )
         safe_throttle = cls.clamp_int(
             throttle_byte,
@@ -275,32 +281,25 @@ class UDPProtocol:
         allow_reverse: bool = False,
         steering_trim: int = settings.DEFAULT_STEERING_TRIM,
         invert_steering: bool = settings.DEFAULT_INVERT_STEERING,
+        steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
     ) -> bytes:
         """Build a 16-byte UDP control packet from normalized wheel/speed values.
 
-        Description:
-            Converts ``wheel_pct`` (with trim, deadzone compensation, and
-            optional inversion) and ``speed_pct`` (with motor stall deadzone
-            compensation) into safe actuator bytes with a valid XOR checksum.
-
-        Args:
-            wheel_pct (float): Steering percentage in [0.0, 100.0] (50% center).
-            speed_pct (float): Speed percentage in [0.0, 100.0] (or negative if
-                ``allow_reverse=True``).
-            allow_reverse (bool): Whether negative throttle values are allowed.
-            steering_trim (int): Hardware center trim byte offset in [-20, +20].
-            invert_steering (bool): Invert left/right hardware steering byte.
-
-        Returns:
-            bytes: Encoded 16-byte UDP packet ready for transmission.
+        input: wheel_pct (float), speed_pct (float), allow_reverse (bool), steering_trim (int), invert_steering (bool), steering_max_range (int)
+        output: encoded 16-byte UDP packet bytes with valid XOR checksum
         """
         steer_byte = cls.wheel_pct_to_byte(
             wheel_pct,
             steering_trim=steering_trim,
             invert_steering=invert_steering,
+            steering_max_range=steering_max_range,
         )
         throttle_byte = cls.speed_pct_to_byte(speed_pct, allow_reverse=allow_reverse)
-        return cls.build_packet_from_bytes(steer_byte, throttle_byte)
+        return cls.build_packet_from_bytes(
+            steer_byte,
+            throttle_byte,
+            steering_max_range=steering_max_range,
+        )
 
     @classmethod
     def build_stop_packet(cls) -> bytes:
@@ -322,18 +321,15 @@ class UDPProtocol:
         )
 
     @classmethod
-    def validate_packet(cls, packet: bytes) -> bool:
-        """Verify structural and checksum integrity of a 16-byte UDP packet.
+    def validate_packet(
+        cls,
+        packet: bytes,
+        steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
+    ) -> bool:
+        """Verify structural, actuator-range, and XOR checksum integrity of a 16-byte UDP packet.
 
-        Description:
-            Checks length, static header/footer bytes, safe actuator bounds,
-            and Byte 14 XOR checksum equality.
-
-        Args:
-            packet (bytes): Candidate UDP datagram payload.
-
-        Returns:
-            bool: True if the packet conforms strictly to hardware protocol.
+        input: packet (bytes), steering_max_range (int)
+        output: True if packet conforms to hardware protocol, False otherwise
         """
         if len(packet) != settings.UDP_PACKET_LENGTH:
             return False
@@ -353,7 +349,8 @@ class UDPProtocol:
         aux = packet[settings.UDP_AUX_BYTE_INDEX]
         checksum = packet[settings.UDP_CHECKSUM_BYTE_INDEX]
 
-        if not (settings.STEERING_BYTE_MIN <= steer <= settings.STEERING_BYTE_MAX):
+        min_steer, max_steer = cls.steering_bounds(steering_max_range)
+        if not (min_steer <= steer <= max_steer):
             return False
         if not (settings.THROTTLE_BYTE_MAX_REV <= throttle <= settings.THROTTLE_BYTE_MAX_FWD):
             return False

@@ -371,6 +371,18 @@ class TuningPanel(QFrame):
             lambda v: f"{v:+d}",
             "Shifts the physical RC car's center steering byte (-20 to +20) to eliminate straight-line mechanical pull.",
         )
+        self._max_range_slider, self._max_range_lbl = self._add_slider(
+            layout,
+            "Hardware Max Turn Range",
+            settings.SLIDER_MAX_RANGE_MIN,
+            settings.SLIDER_MAX_RANGE_MAX,
+            settings.SLIDER_MAX_RANGE_DEFAULT,
+            lambda v: (
+                f"±{v} (0x{max(settings.UDP_BYTE_MIN, settings.STEERING_BYTE_CENTER - v):02X}"
+                f"..0x{min(settings.UDP_BYTE_MAX, settings.STEERING_BYTE_CENTER + v):02X})"
+            ),
+            "Expands hardware UDP max steering byte range around 0x80 (default ±64 = 0x40..0xC0, up to ±127 = 0x01..0xFF) for tight 90° turns.",
+        )
         self._cam_offset_slider, self._cam_offset_lbl = self._add_slider(
             layout,
             "Camera Center Offset",
@@ -548,6 +560,7 @@ class TuningPanel(QFrame):
             self._min_spd_slider.setValue(int(round(profile.min_curve_speed_pct)))
             self._contrast_slider.setValue(int(round(profile.adaptive_c_offset)))
             self._trim_slider.setValue(int(profile.steering_trim))
+            self._max_range_slider.setValue(int(profile.steering_max_range))
             self._cam_offset_slider.setValue(int(round(profile.camera_center_offset_pct)))
             self._latency_slider.setValue(int(round(profile.system_latency_ms)))
             self._invert_steer_chk.setChecked(bool(profile.invert_steering))
@@ -590,6 +603,7 @@ class TuningPanel(QFrame):
             stanley_cte_gain=self._stanley_cte_gain,
             pure_pursuit_gain=self._pure_pursuit_gain,
             steering_trim=int(self._trim_slider.value()),
+            steering_max_range=int(self._max_range_slider.value()),
             camera_center_offset_pct=float(self._cam_offset_slider.value()),
             invert_steering=bool(self._invert_steer_chk.isChecked()),
             system_latency_ms=float(self._latency_slider.value()),
