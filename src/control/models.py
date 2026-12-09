@@ -48,6 +48,9 @@ class ControlCommand:
     ff_term: float = 0.0
     drive_state: str = settings.DRIVE_STATE_NORMAL
     corner_phase: str = settings.CORNER_PHASE_STRAIGHT
+    speed_state: str = settings.SPEED_STATE_STRAIGHT
+    upcoming_turn_label: str = ""
+    turn_memory_active: bool = False
 
 
 @dataclass

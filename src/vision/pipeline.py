@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from src.config import TunableProfile, settings
+from src.vision.lane_filter import TemporalLaneFilter
 from src.vision.lane_tracker import BottomUpLaneTracker
 from src.vision.models import PreprocessOutput, VisionResult
 from src.vision.preprocessor import ColorAgnosticPreprocessor
@@ -49,6 +50,7 @@ class ColorAgnosticVisionPipeline:
             self._profile
         )
         self._tracker: BottomUpLaneTracker = BottomUpLaneTracker()
+        self._lane_filter: TemporalLaneFilter = TemporalLaneFilter()
 
     @property
     def profile(self) -> TunableProfile:
@@ -82,53 +84,49 @@ class ColorAgnosticVisionPipeline:
         self._preprocessor.update_profile(profile)
 
     def reset(self) -> None:
-        """Clear temporal tracking, width learning, and polarity hysteresis state.
+        """Clear temporal tracking, lane filter, and polarity hysteresis state.
 
-        Description:
-            Called when switching video files, restarting a race, or toggling
-            simulator track themes.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: none
+        output: None
         """
         self._preprocessor.reset()
         self._tracker.reset()
+        self._lane_filter.reset()
 
-    def process(self, frame_bgr: np.ndarray) -> VisionResult:
-        """Process one BGR camera frame through all 6 vision stages.
+    def process(
+        self,
+        frame_bgr: np.ndarray,
+        dt: Optional[float] = None,
+    ) -> VisionResult:
+        """Process one BGR camera frame through preprocessing, multi-zone tracking, and temporal filtering.
 
-        Description:
-            Executes horizon cropping, CLAHE normalization, automatic polarity
-            and road isolation, bottom-up strip tracking, segment-by-segment
-            slope analysis, and debug-mask synthesis while timing latency.
-
-        Args:
-            frame_bgr (np.ndarray): Input BGR image (H x W x 3, uint8).
-
-        Returns:
-            VisionResult: Full structured tracking, slope, polarity, and debug data.
+        input: frame_bgr (np.ndarray), dt (Optional[float]) elapsed seconds since previous frame
+        output: VisionResult with filtered multi-zone geometry, confidence, and debug mask
         """
         if frame_bgr is None or frame_bgr.size == 0:
             raise ValueError("Input frame must be a non-empty NumPy image array.")
 
         t0 = time.perf_counter()
         height, width = frame_bgr.shape[:2]
+        step_dt = float(dt) if dt is not None else settings.SIM_DT_SEC
 
         pre = self._preprocessor.process(frame_bgr)
-        tracking = self._tracker.track(
+        raw_tracking = self._tracker.track(
             pre=pre,
             frame_width=width,
             camera_center_offset_pct=self._profile.camera_center_offset_pct,
         )
-        slope = SlopeAnalyzer.analyze(
-            tracking=tracking,
+        raw_slope = SlopeAnalyzer.analyze(
+            tracking=raw_tracking,
             frame_width=width,
             frame_height=height,
             roi_y_start=pre.roi_y_start,
             camera_center_offset_pct=self._profile.camera_center_offset_pct,
+        )
+        tracking, slope = self._lane_filter.update(
+            tracking=raw_tracking,
+            slope=raw_slope,
+            dt=step_dt,
         )
         debug_mask = self._build_debug_mask(pre)
         elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND

@@ -61,6 +61,7 @@ class TunableProfile:
     steering_trim: int = settings.DEFAULT_STEERING_TRIM
     camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
     invert_steering: bool = settings.DEFAULT_INVERT_STEERING
+    system_latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS
 
     def __post_init__(self) -> None:
         """Validate and sanitize all parameter bounds after initialization.
@@ -175,6 +176,17 @@ class TunableProfile:
                 f"camera_center_offset_pct must be in "
                 f"[{settings.MIN_CAMERA_CENTER_OFFSET_PCT}, "
                 f"{settings.MAX_CAMERA_CENTER_OFFSET_PCT}], got {self.camera_center_offset_pct}."
+            )
+
+        if not (
+            settings.MIN_SYSTEM_LATENCY_MS
+            <= self.system_latency_ms
+            <= settings.MAX_SYSTEM_LATENCY_MS
+        ):
+            raise ValueError(
+                f"system_latency_ms must be in "
+                f"[{settings.MIN_SYSTEM_LATENCY_MS}, "
+                f"{settings.MAX_SYSTEM_LATENCY_MS}], got {self.system_latency_ms}."
             )
 
     def to_dict(self) -> Dict[str, Any]:

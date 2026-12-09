@@ -35,13 +35,13 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Metric | Definition | Target |
 | :--- | :--- | :--- |
-| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 60 FPS` (achieved `207.6–226.8 FPS`) |
-| **Latency (ms)** | Mean end-to-end per-frame vision processing duration. | `<= 15 ms` (achieved `4.41–4.82 ms`) |
+| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 60 FPS` (achieved `75.7–84.2 FPS`) |
+| **Latency (ms)** | Mean end-to-end per-frame vision processing duration. | `<= 15 ms` (achieved `11.88–13.22 ms`) |
 | **Mid-Turn Sign Flips** | Sudden steering sign reversals (`>= 30%` swing across center) mid-corner. | `0` (achieved **`0` across 5,268 frames**, down from `38`) |
-| **Effective Track Rate (%)** | Percentage of frames with locked dashes or active Turn Commitment. | `>= 98%` (achieved `100.0%`) |
-| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth on straights, full `0%–100%` corner lock (`3.11–4.78%`) |
-| **Mean Cross-Track Error (m)** | Average lateral offset from simulated track centerline. | `<= 0.15 m` (achieved `0.118–0.121 m`) |
-| **Lap Time (s)** | Seconds per full closed-circuit autonomous lap. | `< 60 s` (achieved `15.27–15.47 s`) |
+| **Effective Track Rate (%)** | Percentage of frames with locked dashes or active Turn Memory. | `>= 98%` (achieved `100.0%`) |
+| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth on straights, full `0%–100%` corner lock (`2.54–4.50%`) |
+| **Mean Cross-Track Error (m)** | Average lateral offset from simulated track centerline. | `<= 0.15 m` (achieved `0.120–0.123 m`) |
+| **Lap Time (s)** | Seconds per full closed-circuit autonomous lap. | `< 60 s` (achieved `15.40–15.70 s`) |
 | **Laps Per Minute** | Completed valid laps within the 60-second race window. | `>= 1` (achieved `3` clean laps/60s) |
 | **Off-Track Violations** | Count of frames where car leaves drivable lane width. | `0` |
 
@@ -49,31 +49,31 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ## 3. Simulation Benchmark Results (Multi-Theme Color-Agnostic Proof)
 
-*(Measured via `python scripts/verify_sim_laps.py` — 60-second autonomous race per theme + off-track recovery check, identical code — Final Overhaul Run)*
+*(Measured via `python scripts/verify_sim_laps.py` — 60-second autonomous race per theme + off-track recovery check, identical code — Final Advanced Upgrade Run)*
 
 | Track Theme | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.47 s** | **0.120 m** | **0** | **109.0** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **15.40 s** | **0.121 m** | **0** | **125.9** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.27 s** | **0.118 m** | **0** | **118.6** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.70 s** | **0.120 m** | **0** | **44.1** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **15.70 s** | **0.123 m** | **0** | **44.6** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.40 s** | **0.121 m** | **0** | **46.9** |
 
-- **Brisk Counter-Steer Off-Track Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified from both left & right off-track exits at `speed_mps < -0.6 m/s`)
+- **Off-Track & Short Reverse Re-Acquire (`SHORT_REVERSE_REACQUIRE` / `RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS**
 - **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (White Mat & Dark Asphalt, `0` off-track)
 
 ---
 
 ## 4. Real FPV Video Benchmark Results (`data/4.mp4`–`8.mp4` — Before vs. After Overhaul)
 
-*(Verified via `python scripts/evaluate_video.py` and Phase 0 forensic evaluation across all 5,268 frames on `848x478` real classroom videos)*
+*(Verified via `python scripts/evaluate_video.py` across all 5,268 frames on `848x478` real classroom videos with `GroundPlaneProjector`, `TemporalLaneFilter`, `TurnMemoryPlanner`, and `LatencyCompensator`)*
 
 | Video File | Frames | Direct Lock (%) | Effective Track (%) | Latency Before → After | FPS Before → After | Mean Delta Before → After | Sign Flips Before → After |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `data/4.mp4` | 818 | **97.1%** | **100.0%** | 16.07 ms → **4.58 ms** | 62.2 → **218.3** | 4.56% → **3.87%** | 6 → **0** |
-| `data/5.mp4` | 1501 | **94.3%** | **100.0%** | 15.86 ms → **4.81 ms** | 63.1 → **207.8** | 5.73% → **4.78%** | 10 → **0** |
-| `data/6.mp4` | 595 | **97.6%** | **100.0%** | 15.63 ms → **4.82 ms** | 64.0 → **207.6** | 4.85% → **4.06%** | 6 → **0** |
-| `data/7.mp4` | 899 | **99.9%** | **100.0%** | 16.36 ms → **4.41 ms** | 61.1 → **226.8** | 3.45% → **3.11%** | 8 → **0** |
-| `data/8.mp4` | 1455 | **99.2%** | **100.0%** | 16.15 ms → **4.79 ms** | 61.9 → **208.9** | 3.88% → **3.61%** | 8 → **0** |
-| **TOTAL / RANGE** | **5,268** | **94.3–99.9%** | **100.0%** | **15.6–16.4 → 4.41–4.82 ms** | **61–64 → 207.6–226.8** | **3.45–5.73% → 3.11–4.78%** | **38 → 0** |
+| `data/4.mp4` | 818 | **96.9%** | **100.0%** | 16.07 ms → **11.88 ms** | 62.2 → **84.2** | 4.56% → **3.23%** | 6 → **0** |
+| `data/5.mp4` | 1501 | **94.9%** | **100.0%** | 15.86 ms → **12.05 ms** | 63.1 → **83.0** | 5.73% → **4.45%** | 10 → **0** |
+| `data/6.mp4` | 595 | **98.2%** | **100.0%** | 15.63 ms → **12.11 ms** | 64.0 → **82.5** | 4.85% → **3.89%** | 6 → **0** |
+| `data/7.mp4` | 899 | **99.9%** | **100.0%** | 16.36 ms → **13.22 ms** | 61.1 → **75.7** | 3.45% → **2.54%** | 8 → **0** |
+| `data/8.mp4` | 1455 | **99.2%** | **100.0%** | 16.15 ms → **12.56 ms** | 61.9 → **79.6** | 3.88% → **3.11%** | 8 → **0** |
+| **TOTAL / RANGE** | **5,268** | **94.9–99.9%** | **100.0%** | **15.6–16.4 → 11.88–13.22 ms** | **61–64 → 75.7–84.2** | **3.45–5.73% → 2.54–4.50%** | **38 → 0** |
 
 ---
 

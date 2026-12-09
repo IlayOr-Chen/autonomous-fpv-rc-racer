@@ -137,20 +137,26 @@ class UDPProtocol:
             settings.STEERING_BYTE_MAX,
         )
         offset_pct = effective_wheel - settings.WHEEL_PERCENT_CENTER
-        if abs(offset_pct) <= settings.STEERING_HARDWARE_CENTER_DEADBAND_PCT:
+        deadband = settings.STEERING_HARDWARE_CENTER_DEADBAND_PCT
+        if abs(offset_pct) <= deadband:
             return center_byte
 
         jump = max(0, int(deadzone_jump))
+        # Smooth linear ramp across [deadband, deadband + ramp] suppresses micro-chatter near center
+        ramp_pct = max(settings.EPSILON_SAFE_DIV, settings.STEERING_HARDWARE_DEADZONE_RAMP_PCT)
+        beyond_deadband = abs(offset_pct) - deadband
+        ramp_factor = min(1.0, beyond_deadband / ramp_pct)
+        eff_jump = float(jump) * ramp_factor
+        mag = abs(offset_pct) / settings.WHEEL_PERCENT_CENTER
+
         if offset_pct > 0.0:
-            mag = offset_pct / settings.WHEEL_PERCENT_CENTER
-            start_byte = min(settings.STEERING_BYTE_MAX, center_byte + jump)
-            span = settings.STEERING_BYTE_MAX - start_byte
+            start_byte = min(float(settings.STEERING_BYTE_MAX), float(center_byte) + eff_jump)
+            span = float(settings.STEERING_BYTE_MAX) - start_byte
             raw_byte = int(round(start_byte + mag * span))
             return cls.clamp_int(raw_byte, center_byte, settings.STEERING_BYTE_MAX)
 
-        mag = abs(offset_pct) / settings.WHEEL_PERCENT_CENTER
-        start_byte = max(settings.STEERING_BYTE_MIN, center_byte - jump)
-        span = start_byte - settings.STEERING_BYTE_MIN
+        start_byte = max(float(settings.STEERING_BYTE_MIN), float(center_byte) - eff_jump)
+        span = start_byte - float(settings.STEERING_BYTE_MIN)
         raw_byte = int(round(start_byte - mag * span))
         return cls.clamp_int(raw_byte, settings.STEERING_BYTE_MIN, center_byte)
 

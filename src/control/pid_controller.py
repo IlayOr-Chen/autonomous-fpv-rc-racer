@@ -89,27 +89,25 @@ class PIDSteeringController:
         self._prev_error = None
         self._filtered_derivative = 0.0
 
+    def reset_derivative(self) -> None:
+        """Reset derivative memory without clearing integral state to prevent derivative kick.
+
+        input: none
+        output: None
+        """
+        self._prev_error = None
+        self._filtered_derivative = 0.0
+
     def compute(
         self,
         lateral_error: float,
         curvature: float,
         dt: float,
     ) -> Tuple[float, float, float, float, float]:
-        """Compute steering percentage and individual PID/feedforward terms.
+        """Compute steering percentage with dt-normalized low-pass derivative damping.
 
-        Description:
-            Clamps ``dt`` to safe bounds, integrates error with anti-windup
-            clamping, computes low-pass filtered derivative, adds curvature
-            feedforward, centers around 50.0%, and clamps to [0.0, 100.0]%.
-
-        Args:
-            lateral_error (float): Normalized horizontal target offset in [-1.0, 1.0].
-            curvature (float): Normalized signed upcoming curvature in [-1.0, 1.0].
-            dt (float): Elapsed time since last control update in seconds.
-
-        Returns:
-            Tuple[float, float, float, float, float]:
-                ``(wheel_pct, p_term, i_term, d_term, ff_term)``.
+        input: lateral_error (float), curvature (float), dt (float)
+        output: tuple of (wheel_pct, p_term, i_term, d_term, ff_term) floats
         """
         raw_dt = float(dt)
         safe_dt = (
@@ -139,7 +137,10 @@ class PIDSteeringController:
             raw_deriv = (err - self._prev_error) / safe_dt
         self._prev_error = err
 
-        alpha = settings.PID_DERIVATIVE_FILTER_ALPHA
+        # dt-normalized exponential low-pass derivative filter suppresses variable-FPS jitter
+        alpha = 1.0 - math.exp(
+            -safe_dt / max(settings.EPSILON_SAFE_DIV, settings.PID_DERIVATIVE_TAU_SEC)
+        )
         self._filtered_derivative = (
             (1.0 - alpha) * self._filtered_derivative + alpha * raw_deriv
         )

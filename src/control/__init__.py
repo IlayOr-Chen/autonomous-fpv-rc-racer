@@ -12,19 +12,26 @@ from src.control.hybrid_controller import (
     HybridStanleyPurePursuitController,
     HybridSteeringOutput,
 )
+from src.control.latency_compensator import LatencyCompensator, PredictedPose
 from src.control.models import ControlCommand, ManualInputState
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine, StateMachineOutput
+from src.control.turn_memory import BufferedTurn, TurnMemoryDecision, TurnMemoryPlanner
 
 __all__ = [
     "AdaptiveSpeedController",
     "AutopilotController",
+    "BufferedTurn",
     "ControlCommand",
     "DrivingStateMachine",
     "HybridStanleyPurePursuitController",
     "HybridSteeringOutput",
+    "LatencyCompensator",
     "ManualInputState",
     "PIDSteeringController",
+    "PredictedPose",
     "StateMachineOutput",
+    "TurnMemoryDecision",
+    "TurnMemoryPlanner",
 ]

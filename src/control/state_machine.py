@@ -128,7 +128,10 @@ class DrivingStateMachine:
             None.
         """
         self._auto_recovery_enabled = bool(enabled)
-        if not self._auto_recovery_enabled and self._state == settings.DRIVE_STATE_RECOVERY_REVERSE:
+        if not self._auto_recovery_enabled and self._state in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+        ):
             self._state = settings.DRIVE_STATE_STABILIZE
             self._reverse_frames = 0
 
@@ -171,32 +174,12 @@ class DrivingStateMachine:
         near_slope: float = 0.0,
         far_slope: float = 0.0,
         curvature: float = 0.0,
+        num_dashes: int = 0,
     ) -> StateMachineOutput:
-        """Evaluate stability/recovery transitions and produce filtered controls.
+        """Evaluate stability, off-track recovery, and SHORT_REVERSE_REACQUIRE transitions.
 
-        Description:
-            Tracks steering oscillation, near-field border proximity, off-track
-            streaks, and lost-lane streaks; updates the 4-state FSM; applies
-            adaptive steering authority (light straightaway slew damping vs.
-            full lock slew on sharp turns so the car never understeers); and
-            enforces brisk bounded counter-steer reverse recovery.
-
-        Args:
-            raw_wheel_pct (float): Unfiltered steering percentage [0, 100].
-            raw_speed_pct (float): Unfiltered adaptive speed percentage [0, 100].
-            lateral_error (float): Proximity-weighted lateral error in [-1, 1].
-            lane_detected (bool): True if near-field lane markings locked this frame.
-            using_turn_memory (bool): True if tracking via turn-memory fallback.
-            near_border_proximity (float): Proximity to lane edge (0 center, >=1 edge).
-            last_known_lane_side (float): Last known road direction (-1 left, +1 right).
-            is_off_track (bool): True when simulator reports car outside lane borders.
-            off_track_side (float): Signed simulator CTE (>0 right of lane, <0 left).
-            near_slope (float): Near-field dashed-line heading angle ``psi_near`` (rad).
-            far_slope (float): Far-field dashed-line heading angle ``psi_far`` (rad).
-            curvature (float): Normalized signed road curvature in [-1, 1].
-
-        Returns:
-            StateMachineOutput: Safe, filtered steering, speed, reverse flag, and state.
+        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int)
+        output: StateMachineOutput containing safe filtered steering, speed, allow_reverse, and active state
         """
         clamped_raw_wheel = self._clamp(
             raw_wheel_pct,
@@ -246,20 +229,36 @@ class DrivingStateMachine:
         else:
             self._lost_lane_streak = 0
 
-        # Check trigger into RECOVERY_REVERSE from NORMAL_DRIVE or STABILIZE
+        # Check trigger into RECOVERY_REVERSE (off-track) or SHORT_REVERSE_REACQUIRE (0 dashes lost)
         if self._state in (settings.DRIVE_STATE_NORMAL, settings.DRIVE_STATE_STABILIZE):
-            should_recover = self._auto_recovery_enabled and (
-                self._off_track_streak >= settings.OFF_TRACK_TRIGGER_FRAMES
-                or self._lost_lane_streak >= settings.LOST_LANE_TRIGGER_FRAMES
+            off_track_trigger = (
+                self._auto_recovery_enabled
+                and self._off_track_streak >= settings.OFF_TRACK_TRIGGER_FRAMES
             )
-            if should_recover and self._recovery_retries < settings.RECOVERY_MAX_RETRIES:
-                self._state = settings.DRIVE_STATE_RECOVERY_REVERSE
+            lost_dashes_trigger = (
+                self._auto_recovery_enabled
+                and self._lost_lane_streak >= settings.LOST_LANE_TRIGGER_FRAMES
+            )
+            if (off_track_trigger or lost_dashes_trigger) and self._recovery_retries < settings.RECOVERY_MAX_RETRIES:
+                self._state = (
+                    settings.DRIVE_STATE_RECOVERY_REVERSE
+                    if off_track_trigger
+                    else settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE
+                )
                 self._reverse_frames = 0
                 self._steady_frames = 0
                 self._steer_deltas.clear()
                 self._last_wheel_pct = settings.WHEEL_PERCENT_CENTER
 
         # Execute active state behavior
+        if self._state == settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE:
+            return self._step_short_reverse_reacquire(
+                lane_detected=lane_detected,
+                num_dashes=num_dashes,
+                lateral_error=lateral_error,
+                is_off_track=is_off_track,
+            )
+
         if self._state == settings.DRIVE_STATE_RECOVERY_REVERSE:
             return self._step_recovery_reverse(
                 lane_detected=lane_detected,
@@ -410,6 +409,82 @@ class DrivingStateMachine:
             speed_pct=self._clamp(speed, settings.SPEED_PERCENT_MIN, settings.SPEED_PERCENT_MAX),
             allow_reverse=False,
             drive_state=settings.DRIVE_STATE_STABILIZE,
+        )
+
+    def _step_short_reverse_reacquire(
+        self,
+        lane_detected: bool,
+        num_dashes: int,
+        lateral_error: float,
+        is_off_track: bool,
+    ) -> StateMachineOutput:
+        """Pause briefly then briskly reverse with counter-steer until >= 2 dashes reappear.
+
+        input: lane_detected (bool), num_dashes (int), lateral_error (float), is_off_track (bool)
+        output: StateMachineOutput commanding brief pause, short reverse, or immediate forward exit
+        """
+        self._reverse_frames += 1
+
+        # Immediate auto-exit as soon as >= 2 valid dashes reappear cleanly in forward corridor
+        dashes_reacquired = (
+            lane_detected
+            and not is_off_track
+            and num_dashes >= settings.SHORT_REVERSE_MIN_DASHES_EXIT
+            and abs(lateral_error) <= settings.SHORT_REVERSE_EXIT_MAX_LATERAL
+        )
+        if dashes_reacquired:
+            self._state = settings.DRIVE_STATE_NORMAL
+            self._reverse_frames = 0
+            self._lost_lane_streak = 0
+            self._recovery_retries = 0
+            self._ramp_frames_remaining = settings.SPEED_RAMP_UP_FRAMES
+            return StateMachineOutput(
+                wheel_pct=settings.WHEEL_PERCENT_CENTER,
+                speed_pct=settings.REACQUIRE_SPEED_PCT,
+                allow_reverse=False,
+                drive_state=settings.DRIVE_STATE_NORMAL,
+            )
+
+        # Brief 1-2 tick pause before reversing to arrest forward inertia cleanly
+        if self._reverse_frames <= settings.SHORT_REVERSE_PAUSE_FRAMES:
+            return StateMachineOutput(
+                wheel_pct=settings.WHEEL_PERCENT_CENTER,
+                speed_pct=settings.SPEED_PERCENT_MIN,
+                allow_reverse=False,
+                drive_state=settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+            )
+
+        # Counter-steer slightly aligned with last known road side so camera widens view onto track
+        if self._last_road_side < 0.0:
+            target_wheel = settings.WHEEL_PERCENT_CENTER + settings.RECOVERY_COUNTER_STEER_OFFSET_PCT
+        elif self._last_road_side > 0.0:
+            target_wheel = settings.WHEEL_PERCENT_CENTER - settings.RECOVERY_COUNTER_STEER_OFFSET_PCT
+        else:
+            target_wheel = settings.WHEEL_PERCENT_CENTER
+
+        wheel = self._apply_slew_limit(
+            target_wheel,
+            settings.STEERING_CORNER_SLEW_PER_STEP_PCT,
+        )
+
+        # Bounded short-reverse timeout with retry counter prevents infinite forward/backward loops
+        if self._reverse_frames >= (settings.SHORT_REVERSE_PAUSE_FRAMES + settings.SHORT_REVERSE_MAX_FRAMES):
+            self._recovery_retries += 1
+            self._state = settings.DRIVE_STATE_REACQUIRE
+            self._reacquire_frames = 0
+            self._reverse_frames = 0
+            return StateMachineOutput(
+                wheel_pct=settings.WHEEL_PERCENT_CENTER,
+                speed_pct=settings.SPEED_PERCENT_MIN,
+                allow_reverse=False,
+                drive_state=settings.DRIVE_STATE_REACQUIRE,
+            )
+
+        return StateMachineOutput(
+            wheel_pct=wheel,
+            speed_pct=settings.RECOVERY_REVERSE_SPEED_PCT,
+            allow_reverse=True,
+            drive_state=settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
         )
 
     def _step_recovery_reverse(

@@ -53,30 +53,14 @@ class TeslaOverlayRenderer:
         show_debug_mask: bool = True,
         drive_state: str = settings.DRIVE_STATE_NORMAL,
         corner_phase: str = settings.CORNER_PHASE_STRAIGHT,
+        speed_state: str = settings.SPEED_STATE_STRAIGHT,
+        upcoming_turn_label: str = "",
+        turn_memory_active: bool = False,
     ) -> np.ndarray:
-        """Draw full Tesla-style AR overlay and telemetry HUD onto a copy of the frame.
+        """Draw racing-game glowing checkpoint circles, yellow centerline, and telemetry HUD.
 
-        Description:
-            Composites the glowing cyan lane carpet, lane edges, near/far
-            dashed-line slope vectors, bright YELLOW centerline, lookahead
-            reticle, optional horizon line, optional CV debug mask PiP, and
-            live telemetry HUD panel including corner phase and drive state.
-
-        Args:
-            frame_bgr (np.ndarray): Original raw BGR camera frame.
-            vision (VisionResult): Output of ``ColorAgnosticVisionPipeline``.
-            wheel_pct (float): Current steering command in [0.0, 100.0]%.
-            speed_pct (float): Current speed command in [-100.0, 100.0]%.
-            fps (float): Measured processing/display FPS.
-            mode (str): Active mode badge (``AUTONOMOUS``, ``MANUAL``, ``STOPPED``).
-            show_horizon (bool): Draw the configurable ROI horizon crop line.
-            show_debug_mask (bool): Overlay Picture-in-Picture CV debug mask.
-            drive_state (str): Active autonomous state machine label.
-            corner_phase (str): Active Slow-In/Fast-Out cornering phase label
-                (``STRAIGHT``, ``BRAKE_ENTRY``, ``APEX_ACCEL``, or ``REVERSE_RECOVERY``).
-
-        Returns:
-            np.ndarray: Annotated BGR image with full AR HUD overlay.
+        input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool)
+        output: annotated BGR image array with game-style checkpoint AR and HUD
         """
         self._tick += 1
         canvas = frame_bgr.copy()
@@ -84,18 +68,30 @@ class TeslaOverlayRenderer:
 
         if show_horizon:
             self._draw_horizon_line(canvas, vision.roi_y_start, width)
+            self._draw_zone_dividers(canvas, vision, width)
 
         tracking = vision.tracking
-        if len(tracking.center_points) >= settings.MIN_POINTS_FOR_SLOPE:
-            self._draw_drivable_carpet(canvas, tracking.left_boundary, tracking.right_boundary)
-            self._draw_boundaries_and_dashes(
+        # Show rejected solid-border contours ONLY in subtle dim gray when CV Debug Mask is enabled
+        if show_debug_mask and tracking.rejected_border_contours:
+            cv2.drawContours(
                 canvas,
-                tracking.left_boundary,
-                tracking.right_boundary,
-                tracking.dashed_points,
+                tracking.rejected_border_contours,
+                -1,
+                settings.COLOR_REJECTED_BORDER_BGR,
+                1,
+                cv2.LINE_AA,
             )
-            self._draw_slope_vectors(canvas, vision)
+
+        if len(tracking.center_points) >= settings.MIN_POINTS_FOR_SLOPE:
             self._draw_yellow_center_line(canvas, tracking.center_points)
+            self._draw_slope_vectors(canvas, vision)
+            self._draw_checkpoint_circles(
+                canvas=canvas,
+                dashed_points=tracking.dashed_points,
+                roi_y_start=vision.roi_y_start,
+                frame_height=height,
+            )
+            self._draw_zone_targets(canvas, vision)
             self._draw_target_reticle(canvas, vision.slope.target_point)
 
         if show_debug_mask and vision.debug_mask is not None and vision.debug_mask.size > 0:
@@ -110,8 +106,82 @@ class TeslaOverlayRenderer:
             mode=mode,
             drive_state=drive_state,
             corner_phase=corner_phase,
+            speed_state=speed_state,
+            upcoming_turn_label=upcoming_turn_label,
+            turn_memory_active=turn_memory_active,
         )
         return canvas
+
+    @staticmethod
+    def _draw_zone_dividers(
+        canvas: np.ndarray,
+        vision: VisionResult,
+        width: int,
+    ) -> None:
+        """Draw dashed horizontal Near Zone and Far Preview ROI band dividers.
+
+        input: canvas (np.ndarray), vision (VisionResult), width (int)
+        output: None
+        """
+        height = canvas.shape[0]
+        zone_specs = (
+            (vision.slope.far_zone_y, "FAR PREVIEW", settings.COLOR_FAR_ZONE_LINE_BGR),
+            (vision.slope.near_zone_y, "NEAR ZONE", settings.COLOR_NEAR_ZONE_LINE_BGR),
+        )
+        dash_len = settings.ZONE_DIVIDER_DASH_LEN_PX
+        gap_len = settings.ZONE_DIVIDER_GAP_LEN_PX
+        for y_line, label, color in zone_specs:
+            if y_line <= vision.roi_y_start or y_line >= height:
+                continue
+            x = 0
+            while x < width:
+                x_end = min(width - 1, x + dash_len)
+                cv2.line(canvas, (x, y_line), (x_end, y_line), color, 1, cv2.LINE_AA)
+                x += dash_len + gap_len
+            cv2.putText(
+                canvas,
+                label,
+                (
+                    settings.HORIZON_LABEL_X_PX,
+                    max(settings.HORIZON_LABEL_MIN_Y_PX, y_line - settings.HORIZON_LABEL_Y_OFFSET_PX),
+                ),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                settings.HORIZON_FONT_SCALE,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+
+    @staticmethod
+    def _draw_zone_targets(canvas: np.ndarray, vision: VisionResult) -> None:
+        """Draw distinct visual beacons for detected Near and Far Preview target points.
+
+        input: canvas (np.ndarray), vision (VisionResult)
+        output: None
+        """
+        rad = settings.ZONE_TARGET_RADIUS_PX
+        if vision.slope.near_target_point is not None:
+            nx, ny = vision.slope.near_target_point
+            cv2.circle(canvas, (nx, ny), rad + 1, settings.OVERLAY_OUTLINE_BGR, 2, cv2.LINE_AA)
+            cv2.circle(canvas, (nx, ny), rad, settings.COLOR_NEAR_TARGET_BGR, 2, cv2.LINE_AA)
+        if vision.slope.far_target_point is not None:
+            fx, fy = vision.slope.far_target_point
+            cv2.rectangle(
+                canvas,
+                (fx - rad, fy - rad),
+                (fx + rad, fy + rad),
+                settings.OVERLAY_OUTLINE_BGR,
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.rectangle(
+                canvas,
+                (fx - rad, fy - rad),
+                (fx + rad, fy + rad),
+                settings.COLOR_FAR_TARGET_BGR,
+                1,
+                cv2.LINE_AA,
+            )
 
     @staticmethod
     def _draw_horizon_line(canvas: np.ndarray, roi_y: int, width: int) -> None:
@@ -192,6 +262,82 @@ class TeslaOverlayRenderer:
             0.0,
             dst=canvas,
         )
+
+    @staticmethod
+    def _draw_checkpoint_circles(
+        canvas: np.ndarray,
+        dashed_points: list[Tuple[int, int]],
+        roi_y_start: int,
+        frame_height: int,
+    ) -> None:
+        """Draw perspective-scaled glowing racing-game checkpoint circles with indices on every dash.
+
+        input: canvas (np.ndarray), dashed_points (list[Tuple[int, int]]), roi_y_start (int), frame_height (int)
+        output: None
+        """
+        if not dashed_points:
+            return
+        roi_span = float(max(1, frame_height - roi_y_start))
+        glow_layer = canvas.copy()
+        radii: list[int] = []
+
+        for cx, cy in dashed_points:
+            depth_frac = max(0.0, min(1.0, float(cy - roi_y_start) / roi_span))
+            ring_r = int(
+                round(
+                    settings.CHECKPOINT_RING_MIN_RADIUS_PX
+                    + depth_frac
+                    * float(
+                        settings.CHECKPOINT_RING_MAX_RADIUS_PX
+                        - settings.CHECKPOINT_RING_MIN_RADIUS_PX
+                    )
+                )
+            )
+            radii.append(ring_r)
+            cv2.circle(
+                glow_layer,
+                (cx, cy),
+                ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX,
+                settings.COLOR_CHECKPOINT_OUTER_BGR,
+                -1,
+                cv2.LINE_AA,
+            )
+
+        cv2.addWeighted(
+            glow_layer,
+            settings.CHECKPOINT_GLOW_ALPHA,
+            canvas,
+            1.0 - settings.CHECKPOINT_GLOW_ALPHA,
+            0.0,
+            dst=canvas,
+        )
+
+        for idx, ((cx, cy), ring_r) in enumerate(zip(dashed_points, radii), start=1):
+            ring_color = (
+                settings.COLOR_NEAR_DASH_MARKING_BGR
+                if idx <= settings.DASH_PRIMARY_NEAR_COUNT
+                else settings.COLOR_CHECKPOINT_INNER_BGR
+            )
+            cv2.circle(canvas, (cx, cy), ring_r + 1, settings.OVERLAY_OUTLINE_BGR, 2, cv2.LINE_AA)
+            cv2.circle(canvas, (cx, cy), ring_r, ring_color, 2, cv2.LINE_AA)
+            cv2.circle(
+                canvas,
+                (cx, cy),
+                settings.CHECKPOINT_INNER_DOT_RADIUS_PX,
+                settings.COLOR_HUD_TEXT_BGR,
+                -1,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                canvas,
+                str(idx),
+                (cx + ring_r + settings.CHECKPOINT_INNER_DOT_RADIUS_PX, cy + settings.CHECKPOINT_INNER_DOT_RADIUS_PX),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                settings.CHECKPOINT_INDEX_FONT_SCALE,
+                settings.COLOR_HUD_TEXT_BGR,
+                1,
+                cv2.LINE_AA,
+            )
 
     @staticmethod
     def _draw_boundaries_and_dashes(
@@ -468,28 +614,14 @@ class TeslaOverlayRenderer:
         mode: str,
         drive_state: str = settings.DRIVE_STATE_NORMAL,
         corner_phase: str = settings.CORNER_PHASE_STRAIGHT,
+        speed_state: str = settings.SPEED_STATE_STRAIGHT,
+        upcoming_turn_label: str = "",
+        turn_memory_active: bool = False,
     ) -> None:
-        """Draw sleek translucent dark telemetry HUD in the top-left corner.
+        """Draw translucent top-left telemetry HUD showing checkpoint lock, state, and next turn.
 
-        Description:
-            Displays exact required control percentages (`Wheel: XX%`,
-            `Speed: XX%`), FPS, latency in ms, active polarity label, mode,
-            near/far dashed-line slopes (`N/F/d`), and color-coded racing
-            corner phase (`STRAIGHT`, `BRAKE_ENTRY`, `APEX_ACCEL`,
-            `REVERSE_RECOVERY`).
-
-        Args:
-            canvas (np.ndarray): Mutable BGR image buffer.
-            vision (VisionResult): Vision metadata (polarity, latency, slopes).
-            wheel_pct (float): Current steering command in [0, 100]%.
-            speed_pct (float): Current speed command in [-100, 100]%.
-            fps (float): Current FPS measurement.
-            mode (str): Active mode string.
-            drive_state (str): Active driving state machine label.
-            corner_phase (str): Active Slow-In/Fast-Out racing phase label.
-
-        Returns:
-            None.
+        input: canvas (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool)
+        output: None
         """
         pol_short = (
             "DARK/LIGHT"
@@ -498,20 +630,44 @@ class TeslaOverlayRenderer:
         )
         pol_prefix = "AUTO" if vision.polarity_setting == settings.POLARITY_AUTO else "MANUAL"
         lock_status = (
-            "LOCKED"
+            f"DASH x{len(vision.tracking.dashed_points)}"
             if vision.tracking.detected
-            else ("MEMORY" if vision.tracking.using_turn_memory else "SEARCH")
+            else ("TURN_MEM" if (vision.tracking.using_turn_memory or turn_memory_active) else "SEARCH")
         )
 
-        phase_color_map = {
-            settings.CORNER_PHASE_STRAIGHT: settings.COLOR_PHASE_STRAIGHT_BGR,
-            settings.CORNER_PHASE_BRAKE_ENTRY: settings.COLOR_PHASE_BRAKE_BGR,
-            settings.CORNER_PHASE_APEX_ACCEL: settings.COLOR_PHASE_APEX_BGR,
-            settings.CORNER_PHASE_REVERSE_RECOVERY: settings.COLOR_PHASE_RECOVERY_BGR,
-        }
-        phase_color = phase_color_map.get(corner_phase, settings.COLOR_HUD_TEXT_BGR)
+        # Clean unified on-screen driving state badge
+        if drive_state in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+        ):
+            headline_state = "REVERSE_REACQUIRE"
+            state_color = settings.COLOR_PHASE_RECOVERY_BGR
+        elif turn_memory_active and upcoming_turn_label:
+            headline_state = f"TURN_MEMORY: {upcoming_turn_label}"
+            state_color = settings.COLOR_PHASE_APPROACH_BGR
+        elif corner_phase == settings.CORNER_PHASE_APEX_ACCEL:
+            headline_state = "APEX_ACCEL"
+            state_color = settings.COLOR_PHASE_APEX_BGR
+        elif speed_state == settings.SPEED_STATE_APPROACHING_TURN:
+            headline_state = "APPROACHING_TURN"
+            state_color = settings.COLOR_PHASE_APPROACH_BGR
+        elif speed_state == settings.SPEED_STATE_TURNING:
+            headline_state = "TURNING"
+            state_color = settings.COLOR_PHASE_TURNING_BGR
+        else:
+            headline_state = "STRAIGHT"
+            state_color = settings.COLOR_PHASE_STRAIGHT_BGR
 
-        conf_pct = vision.tracking.confidence * settings.PERCENT_SCALE
+        if upcoming_turn_label == "RIGHT":
+            next_turn_text = "NEXT: >> RIGHT"
+            next_turn_color = settings.COLOR_PHASE_APPROACH_BGR
+        elif upcoming_turn_label == "LEFT":
+            next_turn_text = "NEXT: << LEFT"
+            next_turn_color = settings.COLOR_PHASE_APPROACH_BGR
+        else:
+            next_turn_text = "NEXT: CLEAR"
+            next_turn_color = settings.COLOR_PHASE_STRAIGHT_BGR
+
         lines = [
             (
                 f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
@@ -529,8 +685,13 @@ class TeslaOverlayRenderer:
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
             (
-                f"Mode: {mode}   Lane: {lock_status} ({conf_pct:3.0f}%)",
+                f"Mode: {mode}   Conf: {vision.confidence:.2f} ({lock_status})",
                 settings.COLOR_HUD_TEXT_BGR,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"Bend: {vision.bend_metric:.2f}   eN:{vision.e_near:+.2f}   eF:{vision.e_far:+.2f}",
+                settings.COLOR_SLOPE_VECTOR_BGR,
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
             (
@@ -539,8 +700,13 @@ class TeslaOverlayRenderer:
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
             (
-                f"PHASE: {corner_phase}  |  {drive_state}",
-                phase_color,
+                f"STATE: {headline_state}",
+                state_color,
+                settings.HUD_SECONDARY_FONT_SCALE,
+            ),
+            (
+                f"{next_turn_text}   |   FSM: {drive_state}",
+                next_turn_color,
                 settings.HUD_SECONDARY_FONT_SCALE,
             ),
         ]

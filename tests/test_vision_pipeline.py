@@ -425,6 +425,112 @@ class TestColorAgnosticVisionPipeline:
         assert res_floor.tracking.detected is False
         assert res_floor.tracking.dashed_points == []
 
+    def test_shaded_white_mat_auto_polarity_stays_dark_on_light(
+        self,
+        frame_factory: Callable[..., np.ndarray],
+    ) -> None:
+        """Verify dimly lit white mat stays DARK_ON_LIGHT while dark asphalt stays LIGHT_ON_DARK.
+
+        input: frame_factory (Callable[..., np.ndarray])
+        output: None
+        """
+        shaded_white = frame_factory(road_luma=112, line_luma=28, curve_shift_px=0.0)
+        dark_asphalt = frame_factory(road_luma=55, line_luma=230, curve_shift_px=0.0)
+        pipe_w = ColorAgnosticVisionPipeline()
+        res_w = pipe_w.process(shaded_white)
+        assert res_w.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        assert res_w.tracking.detected is True
+
+        pipe_d = ColorAgnosticVisionPipeline()
+        res_d = pipe_d.process(dark_asphalt)
+        assert res_d.detected_polarity == settings.POLARITY_LIGHT_ON_DARK
+        assert res_d.tracking.detected is True
+
+    def test_multi_zone_bend_anticipation_and_temporal_outlier_gate(self) -> None:
+        """Verify multi-zone bend_metric anticipation, outlier gating, and dt confidence decay.
+
+        input: none
+        output: None
+        """
+        from src.vision import LaneTrackingResult, SlopeAnalysis, SlopeAnalyzer, TemporalLaneFilter
+
+        # Straight near zone (x=320) with sharp upcoming right bend in far preview zone (x=470)
+        pts_bend = [(320, 455), (322, 415), (345, 365), (410, 315), (475, 280)]
+        trk = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.95,
+            center_points=pts_bend,
+            dashed_points=pts_bend,
+        )
+        slope = SlopeAnalyzer.analyze(
+            tracking=trk,
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+        )
+        assert abs(slope.near_lateral_error) < 0.08
+        assert slope.far_lateral_error > 0.35
+        assert slope.bend_metric > 0.30
+        assert slope.near_zone_detected and slope.far_zone_detected
+
+        # TemporalLaneFilter: reject 1-frame lateral jump outlier, then re-lock after N persistent frames
+        filt = TemporalLaneFilter()
+        calm_slope = SlopeAnalysis(
+            segments=[],
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature=0.0,
+            lateral_error=0.02,
+            target_point=(320, 380),
+            near_lateral_error=0.02,
+            far_lateral_error=0.02,
+            bend_metric=0.0,
+            near_zone_detected=True,
+            far_zone_detected=True,
+        )
+        t0, s0 = filt.update(trk, calm_slope, dt=0.033)
+        assert t0.confidence > 0.85 and not s0.outlier_rejected
+
+        jump_slope = SlopeAnalysis(
+            segments=[],
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature=0.0,
+            lateral_error=0.75,
+            target_point=(520, 380),
+            near_lateral_error=0.75,
+            far_lateral_error=0.75,
+            bend_metric=0.2,
+            near_zone_detected=True,
+            far_zone_detected=True,
+        )
+        _, s_rej = filt.update(trk, jump_slope, dt=0.033)
+        assert s_rej.outlier_rejected is True
+        assert abs(s_rej.lateral_error - 0.02) < 0.05
+
+        # Persistent frames allow re-lock cleanly
+        for _ in range(settings.OUTLIER_RELOCK_CONSECUTIVE_FRAMES):
+            _, s_relock = filt.update(trk, jump_slope, dt=0.033)
+        assert s_relock.outlier_rejected is False
+        assert s_relock.lateral_error > 0.25
+
+        # Missed frames smoothly decay confidence and stop extrapolating velocity past hold timeout
+        missed_trk = LaneTrackingResult(
+            detected=False,
+            using_turn_memory=False,
+            confidence=0.0,
+            center_points=[],
+            dashed_points=[],
+        )
+        t_miss1, s_miss1 = filt.update(missed_trk, calm_slope, dt=0.10)
+        t_miss2, s_miss2 = filt.update(missed_trk, calm_slope, dt=0.20)
+        assert t_miss2.confidence < t_miss1.confidence < t0.confidence
+        assert s_miss2.missed_time_sec > settings.BLIND_VELOCITY_HOLD_MAX_SEC
+        val_after_timeout = s_miss2.near_lateral_error
+        _, s_miss3 = filt.update(missed_trk, calm_slope, dt=0.20)
+        assert s_miss3.near_lateral_error == pytest.approx(val_after_timeout)
+
 
 class TestTeslaOverlayRenderer:
     """Verifies Tesla-style AR overlay rendering and bright yellow centerline.
@@ -476,3 +582,70 @@ class TestTeslaOverlayRenderer:
             & (overlay[:, :, 2] > 220)
         )
         assert int(np.count_nonzero(yellow_mask)) > 150
+
+    def test_ground_plane_projector_maps_pixels_to_flat_ground_and_preserves_slope_signs(
+        self,
+    ) -> None:
+        """Verify GroundPlaneProjector homography maps pixels accurately and removes perspective bias.
+
+        input: none
+        output: None
+        """
+        from src.vision import GroundPlaneProjector
+
+        proj = GroundPlaneProjector(frame_width=640, frame_height=480, roi_y_start=264)
+        assert proj.homography_matrix.shape == (3, 3)
+
+        # Center pixels map to X_lat ~ 0 and monotonically increasing forward distance Y_fwd
+        x_near, z_near = proj.project_point(320.0, 450.0)
+        x_far, z_far = proj.project_point(320.0, 300.0)
+        assert abs(x_near) < 1e-3 and abs(x_far) < 1e-3
+        assert z_far > z_near > 0.0
+
+        # Left pixel maps negative X_lat; right pixel maps positive X_lat
+        x_left, _ = proj.project_point(220.0, 400.0)
+        x_right, _ = proj.project_point(420.0, 400.0)
+        assert x_left < 0.0 < x_right
+
+        # Constant +0.25m offset converging toward vanishing point projects to constant +0.25m X
+        vh = 480.0 * settings.GROUND_HORIZON_RATIO
+        pts = [(320.0 + (0.25 / settings.SIM_CAMERA_HEIGHT_M) * (y - vh), float(y)) for y in (455, 385, 315)]
+        mapped = proj.project_points(pts)
+        for x_m, _ in mapped:
+            assert x_m == pytest.approx(0.25, abs=0.02)
+
+    def test_game_style_checkpoint_hud_renders_circles_and_debug_only_rejected_borders(
+        self,
+        white_mat_straight_frame: np.ndarray,
+    ) -> None:
+        """Verify glowing checkpoint circles render and rejected borders appear only in debug mode.
+
+        input: white_mat_straight_frame (np.ndarray)
+        output: None
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(white_mat_straight_frame)
+        assert len(vision.tracking.dashed_points) >= 2
+        assert len(vision.tracking.rejected_border_contours) >= 1
+
+        renderer = TeslaOverlayRenderer()
+        clean_ovl = renderer.render(
+            frame_bgr=white_mat_straight_frame,
+            vision=vision,
+            wheel_pct=50.0,
+            speed_pct=75.0,
+            show_debug_mask=False,
+            upcoming_turn_label="RIGHT",
+            turn_memory_active=True,
+        )
+        debug_ovl = renderer.render(
+            frame_bgr=white_mat_straight_frame,
+            vision=vision,
+            wheel_pct=50.0,
+            speed_pct=75.0,
+            show_debug_mask=True,
+            upcoming_turn_label="RIGHT",
+            turn_memory_active=True,
+        )
+        assert clean_ovl.shape == white_mat_straight_frame.shape
+        assert not np.array_equal(clean_ovl, debug_ovl)

@@ -17,11 +17,11 @@ And if you don't have the physical car on your desk right now? No problem! You c
 
 ## Key Highlights
 
-- **Color-Agnostic Pure Dashed-Center-Line Vision & Near-Slope Extraction**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* without changing a single line of code. Runs at an optimized `320px` working width (**4.41–4.82 ms latency, 207.6–226.8 FPS** on CPU), isolates genuine discrete **center dashes** via perspective-scaled blob geometry + bilateral road-surface flank verification (completely rejecting solid outer road borders, horizontal mat edges, classroom tile grout, and shoes), chains dashes bottom-up ($P_0 \to P_1 \to \dots \to P_k$), and projects consecutive dashes onto the ground plane to compute exact `near_slope` ($\psi_{\text{near}}$ from closest 1–3 dashes), `far_slope` ($\psi_{\text{far}}$), and `curvature_delta` ($\Delta\psi = \psi_{\text{far}} - \psi_{\text{near}}$).
+- **Color-Agnostic Pure Dashed-Center-Line Vision, Homography Bird's-Eye Mapping & Multi-Zone Temporal Filter**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* (including shaded indoor white mats via contrast-tail polarity dominance). Runs at `320px` working width (**11.88–13.22 ms latency, 75.7–84.2 FPS** on CPU), strictly rejects solid outer borders, horizontal track-end edges, tile grout, and shoes via perimeter/aspect/bilateral-flank filters + ground-plane dash periodicity, maps dash centroids to flat 2D ground meters via `GroundPlaneProjector` (perspective homography), samples **Near / Mid / Far Preview** zones (`e_near`, `e_far`, `bend_metric`), and applies `TemporalLaneFilter` (`dt`-aware alpha-beta smoothing, single-frame outlier jump gating, and smooth confidence decay).
 - **Zero-Lag Live Video Pipeline**: Dedicated background `LatestFrameGrabber` thread with non-blocking async RTSP open, auto-reconnect, and continuous buffer draining so the car reacts to *right now*, not 1 second ago.
-- **Near-Slope Dominant Steering, Anti-Drift Deadband, Hard Turn Commitment & "Slow In, Fast Out"**: Drives primarily from the closest chained dashes ($k_{\text{near}} \psi_{\text{near}} + k_{\text{far}} \psi_{\text{far}} + k_{\text{lat}} e_{\text{lat}}$ blended with Pure Pursuit arc geometry), applies a smooth straight-line anti-drift deadband (`< 3%` lateral / `< 3°` slope) plus configurable `camera_center_offset_pct`, and enforces **Hard Turn Commitment** (`committed_turn_dir`) so losing dashes mid-90° turn holds strong lock (`96%`/`4%`) with **0 mid-turn sign flips** (down from 38!). A 3-phase speed scheduler (`STRAIGHT` → `BRAKE_ENTRY` before corners → `APEX_ACCEL` out of the apex) scales proportionally from the single **DRIVE SPEED** slider (`Slow 40%` | `Normal 65%` | `Fast 85%` | `Turbo 100%`).
-- **Real RC Hardware Deadzone Calibration, Brisk Reverse & Emergency Stop**: Deadzone-compensated throttle (`Speed > 0%` jumps cleanly into `[0x89, 0xA4]` forward / `[0x75, 0x5C]` reverse to eliminate motor stall; `Speed == 0%` sends exact `0x80`), steering mechanical deadzone compensation (`±12` byte jump outside `1%` center deadband), live **Steering Trim** (`-20..+20`), **Camera Center Offset** (`-15%..+15%`), and **Invert Hardware Steering** calibration in Tab 2 (`Advanced Tuning`). Includes a 4-state `DrivingStateMachine` (`NORMAL_DRIVE` → `STABILIZE` → brisk counter-steer `RECOVERY_REVERSE` → `REACQUIRE`) plus instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) sending 10x stop-and-center UDP safety packets.
-- **Responsive Tesla-Style Mission Control GUI**: Zero-clipping full-screen layout engineered for standard laptops (including Windows 125%–150% DPI scaling) with a 72% FPV AR viewport (neon ringed beacons highlighting primary near dashes $P_0, P_1, P_2$, near/far color-coded slope vectors, bright **YELLOW** center trajectory, `PHASE:` HUD badge, toggleable CV debug mask) and a clean **2-tab sidebar**: **`Control`** (2D mini-map, telemetry, rotating steering wheel, speedometer, and Master `DRIVE SPEED`) + **`Advanced Tuning`** (hover-tooltip engineering & real-RC hardware calibration controls + profile Save/Load).
+- **Predictive Turn Memory, Kinematic Latency Compensation & Preview Racing Control**: `TurnMemoryPlanner` buffers strong upcoming turns observed in upper ROI before dashes exit FOV and executes smooth high-lock cornering (`0–12%` / `88–100%`) with **0 mid-turn sign flips** across all 5,268 real frames (down from 38). `LatencyCompensator` projects the kinematic bicycle pose forward across configurable `system_latency_ms` (`0–300 ms`) before near-slope + Pure Pursuit steering. A 4-state preview speed scheduler (`STRAIGHT` / `APPROACHING_TURN` / `TURNING` / `RECOVERY`) with asymmetric `dt` slew limits, high-lock anti-stall floor, and confidence governor scales proportionally from the single **DRIVE SPEED** slider (`Slow 40%` | `Normal 65%` | `Fast 85%` | `Turbo 100%`).
+- **Real RC Hardware Deadzone Calibration, Short Reverse Re-Acquire & Emergency Stop**: Deadzone-compensated throttle (`0% -> 0x80`, forward `[0x89, 0xA4]`, reverse `[0x75, 0x5C]`), smooth center-ramp steering deadzone compensation, plus live **Steering Trim**, **Camera Center Offset**, **Latency Comp (ms)**, and **Invert Hardware Steering** controls in Tab 2 (`Advanced Tuning`). Includes `SHORT_REVERSE_REACQUIRE` (brief pause -> brisk counter-steered reverse -> immediate exit on `>= 2` re-acquired dashes) and instant **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) sending 10x stop-and-center UDP safety packets.
+- **Game-Style Glowing Checkpoint Circles HUD & Responsive Mission Control GUI**: Zero-clipping 72%/28% layout with perspective-scaled glowing concentric neon checkpoint circles (`1, 2, 3...`) on every chained dash, pulsing golden lookahead target ring, bright **YELLOW** trajectory + slope arrows, optional dim-gray rejected-border contours ONLY in `CV Debug Mask` mode, and live `STATE` + `NEXT: >> RIGHT / << LEFT` indicators alongside synchronized `telemetry_<ts>.csv` + companion `diagnostics_<ts>.csv` recording.
 - **Full Race Recorder**: Captures raw video (`original_<ts>.mp4`), annotated AI overlay video (`overlay_<ts>.mp4`), and frame-accurate CSV telemetry (`telemetry_<ts>.csv` with `time,frame,wheel,speed`).
 
 ---
@@ -162,7 +162,7 @@ python scripts/verify_sim_laps.py
 ```
 
 ### 6. Automated Test Suite (`pytest`)
-Runs all 130 unit, pure dashed-line vision, hardware deadzone/trim/invert protocol, Near-Slope Dominant + Turn Commitment, Slow-In/Fast-Out, recovery state-machine, simulation, recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all 140 unit, pure dashed-line + homography vision, `TemporalLaneFilter`, `TurnMemoryPlanner`, `LatencyCompensator`, `SHORT_REVERSE_REACQUIRE`, hardware deadzone/trim/invert protocol, simulation, recorder (+ companion diagnostics CSV), offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -222,25 +222,25 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**130/130 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 54 Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**140/140 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 58 Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Identical Code)
 | Track Theme | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.47 s** | **0.120 m** | **0** | **109.0** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **15.40 s** | **0.121 m** | **0** | **125.9** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.27 s** | **0.118 m** | **0** | **118.6** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.70 s** | **0.120 m** | **0** | **44.1** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **15.70 s** | **0.123 m** | **0** | **44.6** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **15.40 s** | **0.121 m** | **0** | **46.9** |
 
-- **Brisk Counter-Steer Off-Track Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified from both left and right off-track exits in `scripts/verify_sim_laps.py` and `tests/test_simulation.py`).
-- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (car placed on left/right solid border returns cleanly to dashed center; **Turbo 100%** preset completes full laps with `0` off-track violations and all 3 racing phases active).
+- **Off-Track & Short Reverse Re-Acquire (`SHORT_REVERSE_REACQUIRE` / `RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
+- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (car placed on left/right solid border returns cleanly to dashed center; **Turbo 100%** preset completes full laps with `0` off-track violations).
 
 ### Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames — Before vs. After Overhaul)
-| Metric | Before (Border-Based Tracker) | After (Pure Dashed-Line + Turn Commitment) |
+| Metric | Before (Border-Based Tracker) | After (Pure Dashed + Homography + Turn Memory) |
 | :--- | :---: | :---: |
 | **Mid-Turn Steering Sign Flips** | 38 catastrophic flips | **0 flips (100% eliminated)** |
-| **Effective Tracking Rate** | 100.0% | **100.0%** (`94.3%–99.9%` direct dash lock) |
-| **Mean Per-Frame Latency** | 15.63 ms – 16.36 ms | **4.41 ms – 4.82 ms (3.4x faster)** |
-| **Throughput (`848x478` CPU)** | 61.1 – 64.0 FPS | **207.6 – 226.8 FPS** |
-| **Steering Stability (Mean Delta %)** | 3.45% – 5.73% | **3.11% – 4.78%** (with full `0%–100%` corner lock) |
+| **Effective Tracking Rate** | 100.0% | **100.0%** (`94.9%–99.9%` direct dash lock) |
+| **Mean Per-Frame Latency** | 15.63 ms – 16.36 ms | **11.88 ms – 13.22 ms (<15 ms target)** |
+| **Throughput (`848x478` CPU)** | 61.1 – 64.0 FPS | **75.7 – 84.2 FPS** |
+| **Steering Stability (Mean Delta %)** | 3.45% – 5.73% | **2.54% – 4.50%** (with full `0%–100%` corner lock) |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

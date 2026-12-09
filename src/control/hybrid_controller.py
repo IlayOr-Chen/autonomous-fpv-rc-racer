@@ -97,31 +97,12 @@ class HybridStanleyPurePursuitController:
         ground_points: Optional[List[Tuple[float, float]]] = None,
         pid_trim_pct: float = 0.0,
         lateral_error: Optional[float] = None,
+        far_lateral_error: float = 0.0,
     ) -> HybridSteeringOutput:
-        """Compute near-slope dominant hybrid steering command in [0.0, 100.0]%.
+        """Compute preview-assisted steering command combining near feedback and speed-adaptive far feedforward.
 
-        Description:
-            Applies a soft anti-drift deadband to tiny straight-line slope and
-            lateral jitter so straight centered dashes produce exact 50.0%
-            steering. Blends near-dominant ``k_near * near_slope + k_far * far_slope
-            + k_lat * lateral_error`` with speed-adaptive Pure Pursuit geometric
-            curvature and light derivative damping without ever capping full
-            lock authority in sharp corners.
-
-        Args:
-            near_slope (float): Near-field dashed-line slope angle ``psi_near`` (rad).
-            far_slope (float): Upper/far dashed-line slope angle ``psi_far`` (rad).
-            curvature_delta (float): Heading change ``psi_far - psi_near`` (rad).
-            cross_track_error_m (float): Lateral offset from dashed center line in meters
-                (>0 lane center right of car, <0 left).
-            speed_mps (float): Current/target vehicle longitudinal speed in m/s.
-            ground_points (Optional[List[Tuple[float, float]]]): Projected ground-plane
-                centerline points ``(z_fwd_m, y_lat_m)``.
-            pid_trim_pct (float): Optional light PID integral/derivative trim in %.
-            lateral_error (Optional[float]): Optional normalized lateral error in [-1, 1].
-
-        Returns:
-            HybridSteeringOutput: Clamped wheel percentage and full diagnostic terms.
+        input: near_slope (float), far_slope (float), curvature_delta (float), cross_track_error_m (float), speed_mps (float), ground_points (Optional[List[Tuple[float, float]]]), pid_trim_pct (float), lateral_error (Optional[float]), far_lateral_error (float)
+        output: HybridSteeringOutput containing clamped wheel_pct and diagnostic terms
         """
         psi_near = self._safe_finite(near_slope, 0.0)
         psi_far = self._safe_finite(far_slope, 0.0)
@@ -141,7 +122,18 @@ class HybridStanleyPurePursuitController:
         near_eff = self._apply_soft_deadband(psi_near, settings.STRAIGHT_SLOPE_DEADBAND_RAD)
         far_eff = self._apply_soft_deadband(psi_far, settings.STRAIGHT_SLOPE_DEADBAND_RAD)
         lat_eff = self._apply_soft_deadband(raw_lat_err, settings.STRAIGHT_LATERAL_DEADBAND)
+        raw_far_lat = self._safe_finite(far_lateral_error, 0.0)
+        far_lat_eff = self._apply_soft_deadband(raw_far_lat, settings.STRAIGHT_LATERAL_DEADBAND)
         cte_eff_m = 0.0 if lat_eff == 0.0 else cte_m
+
+        # Speed-adaptive far-preview weighting: stronger at high straight speeds, tighter near at low speeds
+        speed_frac = max(
+            0.0,
+            min(1.0, v_mps / max(settings.EPSILON_SAFE_DIV, settings.SIM_CAR_MAX_SPEED_MPS)),
+        )
+        far_preview_weight = settings.FAR_PREVIEW_LOW_SPEED_WEIGHT + speed_frac * (
+            settings.FAR_PREVIEW_HIGH_SPEED_WEIGHT - settings.FAR_PREVIEW_LOW_SPEED_WEIGHT
+        )
 
         # Live Tab 2 slider responsiveness while honoring exact profile gains at defaults
         kp_ratio = self._profile.pid_kp / max(settings.EPSILON_SAFE_DIV, settings.DEFAULT_PID_KP)
@@ -171,10 +163,16 @@ class HybridStanleyPurePursuitController:
         cte_term = math.atan2(k_e * cte_eff_m, v_mps + settings.STANLEY_SOFTENING_MPS)
         stanley_rad = k_psi * psi_err + cte_term
 
+        far_ff_pct = (
+            settings.FAR_PREVIEW_FEEDFORWARD_GAIN * far_preview_weight * far_lat_eff
+            if (near_eff != 0.0 or lat_eff != 0.0 or abs(far_lat_eff) >= settings.SPEED_FAR_ERR_APPROACH_THRESHOLD)
+            else 0.0
+        )
         near_dom_pct = (
             (settings.NEAR_SLOPE_STEER_GAIN * ff_scale) * near_eff
             + (settings.FAR_SLOPE_STEER_GAIN * ff_scale) * far_eff
             + (settings.LATERAL_ERROR_STEER_GAIN * kp_scale) * lat_eff
+            + far_ff_pct
         )
         # Convert near-dominant command to equivalent steering angle in radians
         near_dom_rad = (
@@ -224,14 +222,15 @@ class HybridStanleyPurePursuitController:
         # Keep pure zero inside deadband even if light PID integral/derivative trim is tiny
         applied_trim = (
             0.0
-            if (near_eff == 0.0 and far_eff == 0.0 and lat_eff == 0.0)
+            if (near_eff == 0.0 and far_eff == 0.0 and lat_eff == 0.0 and far_lat_eff == 0.0)
             else settings.HYBRID_PID_TRIM_SCALE * trim_pct
         )
-        raw_wheel = (
-            settings.WHEEL_PERCENT_CENTER
-            + steer_norm * settings.WHEEL_PERCENT_CENTER
-            + applied_trim
-        )
+        raw_offset = steer_norm * settings.WHEEL_PERCENT_CENTER + applied_trim
+        # Smooth micro-correction ramp near center prevents straight-line actuator chatter
+        ramp = settings.STEERING_DEADZONE_RAMP_PCT
+        if 0.0 < abs(raw_offset) < ramp:
+            raw_offset = raw_offset * (abs(raw_offset) / ramp)
+        raw_wheel = settings.WHEEL_PERCENT_CENTER + raw_offset
         wheel_pct = max(
             settings.WHEEL_PERCENT_MIN,
             min(settings.WHEEL_PERCENT_MAX, raw_wheel),

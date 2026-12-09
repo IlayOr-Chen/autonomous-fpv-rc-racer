@@ -226,3 +226,40 @@ class TestRaceRecorder:
         s2 = rec.save_screenshot(frame)
         assert s1 != s2
         assert s1.exists() and s2.exists()
+
+    def test_diagnostics_companion_csv_records_extended_lookahead_fields(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify companion diagnostics CSV logs e_near, e_far, bend_metric, confidence, and state.
+
+        input: tmp_path (Path)
+        output: None
+        """
+        rec = RaceRecorder(output_dir=tmp_path)
+        frame = np.full((120, 160, 3), 140, dtype=np.uint8)
+        paths = rec.start(frame_width=160, frame_height=120, fps=30.0, timestamp_tag="diag01")
+        assert paths.diagnostics_csv_path is not None
+        rec.write_frame(
+            frame,
+            frame,
+            wheel_pct=62.5,
+            speed_pct=55.0,
+            elapsed_time_sec=0.033,
+            e_near=0.12,
+            e_far=0.48,
+            bend_metric=0.41,
+            confidence=0.91,
+            drive_state=settings.SPEED_STATE_APPROACHING_TURN,
+        )
+        rec.stop()
+
+        with paths.diagnostics_csv_path.open("r", encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+        assert tuple(rows[0]) == settings.RECORDER_DIAGNOSTICS_COLUMNS
+        assert len(rows) == 2
+        assert rows[1][6] == settings.SPEED_STATE_APPROACHING_TURN
+        assert float(rows[1][2]) == pytest.approx(0.12, abs=1e-3)
+        assert float(rows[1][3]) == pytest.approx(0.48, abs=1e-3)
+        assert float(rows[1][4]) == pytest.approx(0.41, abs=1e-3)
+        assert float(rows[1][5]) == pytest.approx(0.91, abs=1e-3)

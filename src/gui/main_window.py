@@ -831,7 +831,7 @@ class MissionControlWindow(QMainWindow):
         raw_fpv = current_snap.fpv_frame
         state = current_snap.state
 
-        vision = self._vision.process(raw_fpv)
+        vision = self._vision.process(raw_fpv, dt=settings.SIM_DT_SEC)
         cmd = self._autopilot.compute_command(
             vision=vision,
             dt=settings.SIM_DT_SEC,
@@ -853,6 +853,9 @@ class MissionControlWindow(QMainWindow):
             show_debug_mask=self._debug_chk.isChecked(),
             drive_state=cmd.drive_state,
             corner_phase=cmd.corner_phase,
+            speed_state=cmd.speed_state,
+            upcoming_turn_label=cmd.upcoming_turn_label,
+            turn_memory_active=cmd.turn_memory_active,
         )
         self._display_and_record(
             raw_frame=raw_fpv,
@@ -893,7 +896,7 @@ class MissionControlWindow(QMainWindow):
         Returns:
             None.
         """
-        vision = self._vision.process(raw_frame)
+        vision = self._vision.process(raw_frame, dt=dt)
         cmd = self._autopilot.compute_command(
             vision=vision,
             dt=dt,
@@ -915,6 +918,9 @@ class MissionControlWindow(QMainWindow):
             show_debug_mask=self._debug_chk.isChecked(),
             drive_state=cmd.drive_state,
             corner_phase=cmd.corner_phase,
+            speed_state=cmd.speed_state,
+            upcoming_turn_label=cmd.upcoming_turn_label,
+            turn_memory_active=cmd.turn_memory_active,
         )
         self._display_and_record(
             raw_frame=raw_frame,
@@ -971,6 +977,11 @@ class MissionControlWindow(QMainWindow):
                 wheel_pct=cmd.wheel_pct,
                 speed_pct=cmd.speed_pct,
                 elapsed_time_sec=elapsed_for_csv,
+                e_near=vision.e_near,
+                e_far=vision.e_far,
+                bend_metric=vision.bend_metric,
+                confidence=vision.confidence,
+                drive_state=cmd.speed_state,
             )
 
         self._render_pixmap_to_label(overlay_frame)

@@ -11,7 +11,7 @@
 
 We designed, implemented, calibrated, and verified an end-to-end real-time autonomous driving framework for a mini WiFi FPV RC car with **zero human in the loop**. The unified architecture drives identically across **three sources** — the physical WiFi RC car (RTSP + 16-byte UDP @ 20 Hz with XOR checksum & 10x stop safety), **recorded classroom FPV videos (`data/4.mp4`–`8.mp4`)**, and our **interactive multi-theme FPV racing simulator** — all controlled from a futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard**.
 
-Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **130/130 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all 54 Python source/test files.
+Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **140/140 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all 58 Python source/test files.
 
 ---
 
@@ -23,10 +23,10 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 | **REQ 2** | Formal Software Requirements Specification (`docs/SRS.md`) | `FR-01`–`FR-12`, `NFR-01`–`NFR-07`, architecture & hardware interfaces | **100% Complete** |
 | **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | 5 platforms compared (DonkeyCar, Gazebo, Webots, CARLA, Custom FPV) with decision matrix | **100% Complete** |
 | **REQ 4** | Interactive Multi-Theme FPV Track Simulator (`src/simulation/`) | 3 color themes, low-angle FPV + 2D mini-map, Ackermann physics, 60s timer, manual + auto | **100% Complete** |
-| **REQ 5** | Autonomous Control Loop (Near-Slope Dominant + Turn Commitment, Slow-In/Fast-Out & Brisk Recovery) | `scripts/verify_sim_laps.py`: **3 laps/60s (`15.27 s` best, `0.118–0.121 m` CTE), 0 off-track** on ALL 3 themes + **PASS** bilateral reverse recovery & Turbo 100% lap | **100% Complete** |
-| **REQ 6** | Real FPV Video Analysis (`data/`) + Pure Dashed-Center-Line Vision + Live Overlay | `scripts/evaluate_video.py`: **0 mid-turn sign flips (down from 38), 100% tracking, 4.41–4.82 ms (207.6–226.8 FPS)** on `4.mp4`–`8.mp4` | **100% Complete** |
-| **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | 3-stage forensic calibration + live RC deadzone/trim/camera-offset/invert tuning + Before/After tables | **100% Complete** |
-| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**130 passed, 0 failed**) | **100% Complete** |
+| **REQ 5** | Autonomous Control Loop (Predictive Turn Memory, Latency Compensation, Preview Speed & Short Reverse Re-Acquire) | `scripts/verify_sim_laps.py`: **3 laps/60s (`15.40 s` best, `0.120–0.123 m` CTE), 0 off-track** on ALL 3 themes + **PASS** off-track & short reverse recovery | **100% Complete** |
+| **REQ 6** | Real FPV Video Analysis (`data/`) + Pure Dashed-Line Homography Vision + Game-Style Checkpoint HUD | `scripts/evaluate_video.py`: **0 mid-turn sign flips (down from 38), 100% tracking, 2.54–4.50% steer delta, 11.88–13.22 ms (75.7–84.2 FPS)** on `4.mp4`–`8.mp4` | **100% Complete** |
+| **REQ 7** | Training/Calibration Mechanism & Benchmark (`docs/BENCHMARK.md`) | Phase 0 clutter/telemetry forensics + live RC deadzone/trim/camera-offset/latency tuning + Before/After tables | **100% Complete** |
+| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**140 passed, 0 failed**) | **100% Complete** |
 | **REQ 9** | Synchronized Race Recorder (`src/recorder/`) | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and exact `time,frame,wheel,speed` CSV | **100% Complete** |
 | **REQ 10** | Demo Readiness, Tesla Mission Control GUI, Manual/Auto + Emergency Stop | `main.py` + `src/gui/` + global `WASD`/`M`/`SPACE`/`ESC` hotkeys + 10x UDP stop | **100% Complete** |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Final quantitative metrics, lessons learned & roadmap | **100% Complete** |
@@ -36,23 +36,22 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 ## 3. Quantitative Performance Summary
 
 ### 3.1 Multi-Theme Autonomous Simulation (60-Second Races, Identical Code)
-- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`15.47 s` best lap) | **0.120 m** mean CTE | **0 off-track violations** | **109.0 FPS**
-- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`15.40 s` best lap) | **0.121 m** mean CTE | **0 off-track violations** | **125.9 FPS**
-- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`15.27 s` best lap) | **0.118 m** mean CTE | **0 off-track violations** | **118.6 FPS**
-- **Brisk Counter-Steer Off-Track Recovery**: **PASS** (`RECOVERY_REVERSE` -> `REACQUIRE` -> `NORMAL_DRIVE` verified from both left & right exits at `speed_mps < -0.6 m/s`)
-- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (car placed directly atop left or right solid border pulls back cleanly to the dashed center line on both White Mat and Dark Asphalt; Turbo 100% completes laps cleanly with `0` off-track violations and all 3 racing phases active)
+- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`15.70 s` best lap) | **0.120 m** mean CTE | **0 off-track violations** | **44.1 FPS**
+- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`15.70 s` best lap) | **0.123 m** mean CTE | **0 off-track violations** | **44.6 FPS**
+- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`15.40 s` best lap) | **0.121 m** mean CTE | **0 off-track violations** | **46.9 FPS**
+- **Off-Track & Short Reverse Re-Acquire**: **PASS** (`SHORT_REVERSE_REACQUIRE` / `RECOVERY_REVERSE` -> `REACQUIRE` -> `NORMAL_DRIVE`)
+- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS**
 
 ### 3.2 Real RC Car FPV Video Evaluation (`data/4.mp4`–`8.mp4`, 5,268 Frames Total — Before vs. After Overhaul)
-- **Mid-Turn Sign Flips**: **0 flips across all 5,268 frames** — down from **38 catastrophic mid-turn flips** before the Pure Dashed-Line + Turn Commitment overhaul (**100% elimination**)
-- **Effective Tracking Rate (incl. Turn Commitment)**: **100.0%** across all 5 real videos (`94.3%–99.9%` direct dash lock)
-- **Mean Per-Frame Latency**: **4.41 ms – 4.82 ms** (down from `15.63–16.36 ms`, **3.4x faster**, over 6.8x faster than the 33 ms real-time budget)
-- **Processing Throughput**: **207.6 – 226.8 FPS** on laptop CPU (`848x478` frames via `320px` working-width Pure Dashed-Line blob tracking + ground-plane slope projection)
-- **Steering Stability (Mean Frame-to-Frame Delta)**: **3.11% – 4.78%** (improved over `3.45%–5.73%` while preserving full `0%–100%` corner steering lock)
-- **Real-World Robustness**: Forensically verified on live RC car test footage (`gui-VIEW.mp4`, `UP.mp4`) and `data/4.mp4`–`8.mp4` across straightaways, tight 90° turns, hairpins, tile grout lines, spectators' boots centimeters from the mat edge, glossy classroom floor glare, and adjacent track loops.
+- **Mid-Turn Sign Flips**: **0 flips across all 5,268 frames** — down from **38 catastrophic mid-turn flips** (**100% elimination**)
+- **Effective Tracking Rate (incl. Turn Memory)**: **100.0%** across all 5 real videos (`94.9%–99.9%` direct dash lock)
+- **Mean Per-Frame Latency**: **11.88 ms – 13.22 ms** (`75.7–84.2 FPS` on `848x478` CPU with full `GroundPlaneProjector` homography, dash periodicity, `TemporalLaneFilter`, `TurnMemoryPlanner`, and `LatencyCompensator`)
+- **Steering Stability (Mean Frame-to-Frame Delta)**: **2.54% – 4.50%** (down from `3.45%–5.73%` while preserving full `0%–100%` corner steering lock)
+- **Real-World Robustness**: Forensically verified on `recordings/original_20261209_182112.mp4` (direct detection `82.2% -> 92.7%`, blind dropouts cut `4.6x`) and `data/4.mp4`–`8.mp4`.
 
 ### 3.3 Software Engineering & Quality Metrics
-- **Automated Test Suite**: **130 passed, 0 failed, 0 errors** across **10 test modules** (`tests/`).
-- **Code Quality**: **54 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
+- **Automated Test Suite**: **140 passed, 0 failed, 0 errors** across **10 test modules** (`tests/`).
+- **Code Quality**: **58 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
 
 ---
 

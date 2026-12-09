@@ -41,6 +41,7 @@ class RecordingSessionPaths:
     overlay_video_path: Path
     telemetry_csv_path: Path
     timestamp_tag: str
+    diagnostics_csv_path: Optional[Path] = None
 
 
 class RaceRecorder:
@@ -75,6 +76,8 @@ class RaceRecorder:
         self._overlay_writer: Optional[cv2.VideoWriter] = None
         self._csv_file: Optional[IO[str]] = None
         self._csv_writer: Optional[csv.writer] = None
+        self._diag_file: Optional[IO[str]] = None
+        self._diag_writer: Optional[csv.writer] = None
         self._frame_size: Optional[Tuple[int, int]] = None
         self._fps: float = settings.DEFAULT_VIDEO_FPS
         self._frame_count: int = 0
@@ -173,6 +176,7 @@ class RaceRecorder:
             raw_path = self._output_dir / f"{settings.RECORDER_RAW_PREFIX}_{tag}.mp4"
             overlay_path = self._output_dir / f"{settings.RECORDER_OVERLAY_PREFIX}_{tag}.mp4"
             csv_path = self._output_dir / f"{settings.RECORDER_TELEMETRY_PREFIX}_{tag}.csv"
+            diag_path = self._output_dir / f"{settings.RECORDER_DIAGNOSTICS_PREFIX}_{tag}.csv"
 
             fourcc = cv2.VideoWriter_fourcc(*settings.RECORDER_VIDEO_FOURCC)
             raw_writer = cv2.VideoWriter(
@@ -199,6 +203,10 @@ class RaceRecorder:
                 csv_writer = csv.writer(csv_file)
                 csv_writer.writerow(settings.RECORDER_CSV_COLUMNS)
                 csv_file.flush()
+                diag_file = diag_path.open("w", newline="", encoding="utf-8")
+                diag_writer = csv.writer(diag_file)
+                diag_writer.writerow(settings.RECORDER_DIAGNOSTICS_COLUMNS)
+                diag_file.flush()
             except OSError:
                 raw_writer.release()
                 overlay_writer.release()
@@ -208,6 +216,8 @@ class RaceRecorder:
             self._overlay_writer = overlay_writer
             self._csv_file = csv_file
             self._csv_writer = csv_writer
+            self._diag_file = diag_file
+            self._diag_writer = diag_writer
             self._frame_size = (frame_width, frame_height)
             self._fps = safe_fps
             self._frame_count = 0
@@ -216,6 +226,7 @@ class RaceRecorder:
                 overlay_video_path=overlay_path,
                 telemetry_csv_path=csv_path,
                 timestamp_tag=tag,
+                diagnostics_csv_path=diag_path,
             )
             self._is_recording = True
             return self._paths
@@ -227,25 +238,16 @@ class RaceRecorder:
         wheel_pct: float,
         speed_pct: float,
         elapsed_time_sec: Optional[float] = None,
+        e_near: float = 0.0,
+        e_far: float = 0.0,
+        bend_metric: float = 0.0,
+        confidence: float = 1.0,
+        drive_state: str = settings.SPEED_STATE_STRAIGHT,
     ) -> bool:
-        """Write one synchronized raw frame, overlay frame, and telemetry CSV row.
+        """Write synchronized raw/overlay frames, telemetry CSV row, and diagnostics CSV row.
 
-        Description:
-            Ensures both frames match the active writer resolution (resizing
-            automatically if a source resolution changes mid-run), writes both
-            video frames, and logs ``time,frame,wheel,speed`` to CSV.
-
-        Args:
-            raw_frame_bgr (np.ndarray): Original unmodified BGR frame.
-            overlay_frame_bgr (np.ndarray): Annotated AR overlay BGR frame.
-            wheel_pct (float): Steering percentage in [0.0, 100.0].
-            speed_pct (float): Speed percentage in [0.0, 100.0] (or manual).
-            elapsed_time_sec (Optional[float]): Explicit timestamp in seconds;
-                if omitted, computes ``frame_index / fps`` for exact source-FPS
-                synchronization (or monotonic elapsed time).
-
-        Returns:
-            bool: True if written successfully, False if not currently recording.
+        input: raw_frame_bgr (np.ndarray), overlay_frame_bgr (np.ndarray), wheel_pct (float), speed_pct (float), elapsed_time_sec (Optional[float]), e_near (float), e_far (float), bend_metric (float), confidence (float), drive_state (str)
+        output: True if frame and CSV rows were written, False when not recording
         """
         with self._lock:
             if (
@@ -276,6 +278,20 @@ class RaceRecorder:
                     f"{float(speed_pct):.2f}",
                 ]
             )
+            if self._diag_writer is not None:
+                self._diag_writer.writerow(
+                    [
+                        f"{timestamp_sec:.3f}",
+                        frame_idx,
+                        f"{float(e_near):.4f}",
+                        f"{float(e_far):.4f}",
+                        f"{float(bend_metric):.4f}",
+                        f"{float(confidence):.4f}",
+                        str(drive_state),
+                        f"{float(wheel_pct):.2f}",
+                        f"{float(speed_pct):.2f}",
+                    ]
+                )
             self._frame_count += 1
             return True
 
@@ -378,6 +394,13 @@ class RaceRecorder:
                 self._csv_file.close()
             self._csv_file = None
             self._csv_writer = None
+        if self._diag_file is not None:
+            try:
+                self._diag_file.flush()
+            finally:
+                self._diag_file.close()
+            self._diag_file = None
+            self._diag_writer = None
         self._is_recording = False
 
     @staticmethod

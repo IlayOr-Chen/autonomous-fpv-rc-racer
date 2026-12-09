@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from src.config import settings
+from src.vision.ground_plane import GroundPlaneProjector
 from src.vision.models import LaneTrackingResult, PreprocessOutput, StripObservation
 
 
@@ -129,6 +130,15 @@ class BottomUpLaneTracker:
         active_top_y = int(round(float(roi_h) * settings.FAR_FIELD_IGNORE_TOP_RATIO))
         active_h = max(1, roi_h - active_top_y)
 
+        rejected_borders = self._extract_rejected_border_contours(
+            marking_mask=marking_mask,
+            active_top_y=active_top_y,
+            active_h=active_h,
+            roi_w=roi_w,
+            roi_y_start=pre.roi_y_start,
+            scale_x=scale_x,
+            scale_y=scale_y,
+        )
         dash_blobs = self._extract_dash_blobs(
             marking_mask=marking_mask,
             road_mask=road_mask,
@@ -137,7 +147,9 @@ class BottomUpLaneTracker:
             roi_w=roi_w,
         )
         if not dash_blobs:
-            return self._build_turn_memory_fallback(frame_width)
+            fallback = self._build_turn_memory_fallback(frame_width)
+            fallback.rejected_border_contours = rejected_borders
+            return fallback
 
         center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
         cal_center_work = float(roi_w) * float(
@@ -165,7 +177,25 @@ class BottomUpLaneTracker:
             active_top_y=active_top_y,
         )
         if not chain:
-            return self._build_turn_memory_fallback(frame_width)
+            fallback = self._build_turn_memory_fallback(frame_width)
+            fallback.rejected_border_contours = rejected_borders
+            return fallback
+
+        # Verify ground-plane dash periodicity so disconnected distant parallel loops cannot hijack
+        frame_height = pre.roi_y_end
+        chain = self._verify_dash_periodicity(
+            chain=chain,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            roi_y_start=pre.roi_y_start,
+            scale_x=scale_x,
+            scale_y=scale_y,
+            camera_center_offset_pct=camera_center_offset_pct,
+        )
+        if not chain:
+            fallback = self._build_turn_memory_fallback(frame_width)
+            fallback.rejected_border_contours = rejected_borders
+            return fallback
 
         self._blind_frames = 0
 
@@ -267,6 +297,7 @@ class BottomUpLaneTracker:
             observations=observations,
             near_border_proximity=near_border_proximity,
             last_known_lane_side=self._last_known_lane_side,
+            rejected_border_contours=rejected_borders,
         )
 
     @staticmethod
@@ -313,6 +344,7 @@ class BottomUpLaneTracker:
             int(round(float(roi_w) * settings.DASH_FLANK_PROBE_OUTER_RATIO)),
         )
 
+        far_band_end_rel = int(round(float(active_h) * settings.FAR_ZONE_Y_END_RATIO))
         blobs: List[DashBlob] = []
         for cid in range(1, num_labels):
             bx = int(stats[cid, cv2.CC_STAT_LEFT])
@@ -321,22 +353,27 @@ class BottomUpLaneTracker:
             bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
             area = int(stats[cid, cv2.CC_STAT_AREA])
 
-            if (
-                area < settings.DASH_MIN_AREA_PX
-                or bw < settings.DASH_MIN_WIDTH_PX
-                or bh < settings.DASH_MIN_HEIGHT_PX
-            ):
+            in_far_zone = by_rel < far_band_end_rel
+            min_area = settings.DASH_FAR_MIN_AREA_PX if in_far_zone else settings.DASH_MIN_AREA_PX
+            min_w = settings.DASH_FAR_MIN_WIDTH_PX if in_far_zone else settings.DASH_MIN_WIDTH_PX
+            min_h = settings.DASH_FAR_MIN_HEIGHT_PX if in_far_zone else settings.DASH_MIN_HEIGHT_PX
+
+            if area < min_area or bw < min_w or bh < min_h:
                 continue
 
             w_ratio = float(bw) / float(max(1, roi_w))
             h_ratio = float(bh) / float(max(1, active_h))
             area_ratio = float(area) / roi_area
+            approx_perim_ratio = (2.0 * float(bw + bh)) / float(max(1, roi_w))
+            aspect = float(max(bw, bh)) / float(max(1, min(bw, bh)))
 
-            # Reject long continuous solid borders, horizontal mat boundaries, and large shadows
+            # Reject long continuous solid borders, horizontal mat boundaries, thin slivers, and shadows
             if (
                 w_ratio > settings.DASH_MAX_WIDTH_RATIO
                 or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
                 or area_ratio > settings.DASH_MAX_AREA_RATIO
+                or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
+                or aspect > settings.DASH_MAX_ASPECT_RATIO
             ):
                 continue
 
@@ -392,6 +429,97 @@ class BottomUpLaneTracker:
         # Sort bottom-to-top (largest y first = closest to car)
         blobs.sort(key=lambda b: b.cy, reverse=True)
         return blobs
+
+    @staticmethod
+    def _extract_rejected_border_contours(
+        marking_mask: np.ndarray,
+        active_top_y: int,
+        active_h: int,
+        roi_w: int,
+        roi_y_start: int,
+        scale_x: float,
+        scale_y: float,
+    ) -> List[np.ndarray]:
+        """Extract solid-line and mat-edge contours rejected by the dash filter for debug visualization.
+
+        input: marking_mask (np.ndarray), active_top_y (int), active_h (int), roi_w (int), roi_y_start (int), scale_x (float), scale_y (float)
+        output: list of rejected border contour arrays in full-frame pixel coordinates
+        """
+        roi_h = marking_mask.shape[0]
+        active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
+        contours, _ = cv2.findContours(
+            active_markings,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        roi_area = float(max(1, roi_w * active_h))
+        rejected: List[np.ndarray] = []
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area < float(settings.DASH_MIN_AREA_PX):
+                continue
+            _, _, bw, bh = cv2.boundingRect(cnt)
+            w_r = float(bw) / float(max(1, roi_w))
+            h_r = float(bh) / float(max(1, active_h))
+            area_r = area / roi_area
+            perim_r = float(cv2.arcLength(cnt, True)) / float(max(1, roi_w))
+            if (
+                w_r > settings.DASH_MAX_WIDTH_RATIO
+                or h_r > settings.DASH_MAX_HEIGHT_RATIO
+                or area_r > settings.DASH_MAX_AREA_RATIO
+                or perim_r > settings.DASH_MAX_PERIMETER_RATIO
+            ):
+                pts = cnt.astype(np.float32).reshape((-1, 2))
+                pts[:, 0] = pts[:, 0] * float(scale_x)
+                pts[:, 1] = float(roi_y_start) + (pts[:, 1] + float(active_top_y)) * float(scale_y)
+                rejected.append(np.round(pts).astype(np.int32).reshape((-1, 1, 2)))
+        return rejected
+
+    @staticmethod
+    def _verify_dash_periodicity(
+        chain: List[DashBlob],
+        frame_width: int,
+        frame_height: int,
+        roi_y_start: int,
+        scale_x: float,
+        scale_y: float,
+        camera_center_offset_pct: float,
+    ) -> List[DashBlob]:
+        """Validate consecutive dash spacing in the projected ground plane to reject loop jumps.
+
+        input: chain (List[DashBlob]), frame_width (int), frame_height (int), roi_y_start (int), scale_x (float), scale_y (float), camera_center_offset_pct (float)
+        output: periodicity-verified prefix of chained DashBlob objects
+        """
+        if len(chain) < settings.MIN_POINTS_FOR_SLOPE:
+            return chain
+
+        projector = GroundPlaneProjector(
+            frame_width=frame_width,
+            frame_height=max(roi_y_start + 2, frame_height),
+            roi_y_start=roi_y_start,
+            camera_center_offset_pct=camera_center_offset_pct,
+        )
+        full_pts = [
+            (blob.cx * scale_x, float(roi_y_start) + blob.cy * scale_y)
+            for blob in chain
+        ]
+        ground_pts = projector.project_points(full_pts)
+
+        verified: List[DashBlob] = [chain[0]]
+        accepted_gaps: List[float] = []
+        for idx in range(1, len(chain)):
+            x0, z0 = ground_pts[idx - 1]
+            x1, z1 = ground_pts[idx]
+            gap_m = math.hypot(x1 - x0, z1 - z0)
+            if gap_m < settings.DASH_PERIODICITY_MIN_GAP_M or gap_m > settings.DASH_PERIODICITY_MAX_GAP_M:
+                break
+            if accepted_gaps:
+                med_gap = float(np.median(accepted_gaps))
+                if gap_m > max(settings.DASH_PERIODICITY_MIN_GAP_M, med_gap * settings.DASH_PERIODICITY_MAX_RATIO):
+                    break
+            accepted_gaps.append(gap_m)
+            verified.append(chain[idx])
+        return verified
 
     @classmethod
     def _chain_dashes_bottom_up(

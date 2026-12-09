@@ -146,8 +146,8 @@ class ColorAgnosticPreprocessor:
         roi_gray = cv2.GaussianBlur(roi_gray_raw, (blur_k, blur_k), 0)
         roi_clahe = self._clahe.apply(roi_gray)
 
-        road_luma, road_mad = self._sample_road_statistics(roi_gray)
-        polarity = self._resolve_polarity(road_luma)
+        road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
+        polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
         edge_mask = self._compute_edge_mask(roi_clahe)
         marking_mask = self._extract_markings(
@@ -173,19 +173,14 @@ class ColorAgnosticPreprocessor:
             scale_y=scale_y,
         )
 
-    def _sample_road_statistics(self, roi_gray: np.ndarray) -> tuple[float, float]:
-        """Estimate road surface luminance and robust spread directly ahead of the car.
+    def _sample_road_statistics(
+        self,
+        roi_gray: np.ndarray,
+    ) -> tuple[float, float, float, float]:
+        """Estimate road luminance, spread, and dark/bright contrast tails ahead of the car.
 
-        Description:
-            Extracts the bottom-center reference patch of the ROI and computes
-            its median luminance and Median Absolute Deviation (MAD) so thin
-            center dashes inside the patch do not skew the road baseline.
-
-        Args:
-            roi_gray (np.ndarray): Blurred grayscale ROI image.
-
-        Returns:
-            tuple[float, float]: ``(median_luminance, mad)`` of the road patch.
+        input: roi_gray (np.ndarray) blurred grayscale ROI image
+        output: tuple of (median_luminance, mad, dark_tail, bright_tail) floats
         """
         roi_h, roi_w = roi_gray.shape[:2]
         y0 = int(roi_h * settings.ROAD_PATCH_Y_START_RATIO)
@@ -195,21 +190,22 @@ class ColorAgnosticPreprocessor:
         patch = roi_gray[y0:y1, x0:x1]
         median_luma = float(np.median(patch))
         mad = float(np.median(np.abs(patch.astype(np.float32) - median_luma)))
-        return (median_luma, mad)
+        low_p = float(np.percentile(patch, settings.POLARITY_TAIL_LOW_PERCENTILE))
+        high_p = float(np.percentile(patch, settings.POLARITY_TAIL_HIGH_PERCENTILE))
+        dark_tail = max(0.0, median_luma - low_p)
+        bright_tail = max(0.0, high_p - median_luma)
+        return (median_luma, mad, dark_tail, bright_tail)
 
-    def _resolve_polarity(self, road_luma: float) -> str:
-        """Determine whether lane markings are darker or brighter than the road.
+    def _resolve_polarity(
+        self,
+        road_luma: float,
+        dark_tail: float = 0.0,
+        bright_tail: float = 0.0,
+    ) -> str:
+        """Determine whether lane markings are darker or brighter than the road surface.
 
-        Description:
-            Honors explicit manual polarity override when configured; otherwise
-            classifies automatically from ``road_luma`` with hysteresis to
-            prevent flickering near mid-gray surfaces.
-
-        Args:
-            road_luma (float): Median luminance of the bottom-center road patch.
-
-        Returns:
-            str: ``DARK_LINES_ON_LIGHT_ROAD`` or ``LIGHT_LINES_ON_DARK_ROAD``.
+        input: road_luma (float), dark_tail (float), bright_tail (float)
+        output: resolved polarity mode constant string from settings
         """
         configured = self._profile.polarity_mode
         if configured in (
@@ -218,6 +214,24 @@ class ColorAgnosticPreprocessor:
         ):
             self._last_polarity = configured
             return configured
+
+        # Unambiguous dark asphalt or bright white mat regimes resolve directly
+        if road_luma < settings.POLARITY_DARK_ASPHALT_MAX_LUMA:
+            self._last_polarity = settings.POLARITY_LIGHT_ON_DARK
+            return self._last_polarity
+        if road_luma > settings.POLARITY_LIGHT_MAT_MIN_LUMA:
+            self._last_polarity = settings.POLARITY_DARK_ON_LIGHT
+            return self._last_polarity
+
+        # Mid-luminance shaded regime: use marking contrast-tail dominance so shaded
+        # white/gray mats with dark markings never invert to LIGHT_LINES_ON_DARK_ROAD
+        margin = settings.POLARITY_TAIL_DOMINANCE_MARGIN
+        if dark_tail > (bright_tail + margin):
+            self._last_polarity = settings.POLARITY_DARK_ON_LIGHT
+            return self._last_polarity
+        if bright_tail > (dark_tail + margin):
+            self._last_polarity = settings.POLARITY_LIGHT_ON_DARK
+            return self._last_polarity
 
         threshold = settings.POLARITY_BRIGHTNESS_THRESHOLD
         hysteresis = settings.POLARITY_HYSTERESIS_MARGIN

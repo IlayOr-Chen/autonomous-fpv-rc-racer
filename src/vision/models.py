@@ -109,6 +109,7 @@ class LaneTrackingResult:
     observations: List[StripObservation] = field(default_factory=list)
     near_border_proximity: float = 0.0
     last_known_lane_side: float = 0.0
+    rejected_border_contours: List[np.ndarray] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -170,10 +171,20 @@ class SlopeAnalysis:
     target_point: Tuple[int, int]
     near_lateral_error: float = 0.0
     mid_lateral_error: float = 0.0
+    far_lateral_error: float = 0.0
+    bend_metric: float = 0.0
     curvature_delta: float = 0.0
     dash_segments: List[LaneSegment] = field(default_factory=list)
     ground_points: List[Tuple[float, float]] = field(default_factory=list)
     cross_track_error_m: float = 0.0
+    near_zone_detected: bool = False
+    far_zone_detected: bool = False
+    near_target_point: Optional[Tuple[int, int]] = None
+    far_target_point: Optional[Tuple[int, int]] = None
+    near_zone_y: int = 0
+    far_zone_y: int = 0
+    missed_time_sec: float = 0.0
+    outlier_rejected: bool = False
 
 
 @dataclass
@@ -273,15 +284,54 @@ class VisionResult:
 
     @property
     def lookahead_point(self) -> Tuple[int, int]:
-        """Return the full-frame ``(x, y)`` lookahead reticle pixel coordinates.
+        """Return the full-frame lookahead target pixel coordinates.
 
-        Description:
-            Direct convenience accessor forwarding ``self.slope.target_point``.
-
-        Args:
-            None.
-
-        Returns:
-            Tuple[int, int]: Full-frame lookahead pixel ``(x, y)``.
+        input: none
+        output: full-frame lookahead pixel tuple (x, y)
         """
         return self.slope.target_point
+
+    @property
+    def e_near(self) -> float:
+        """Return perspective-normalized near-zone lateral error in [-1.0, 1.0].
+
+        input: none
+        output: normalized near-zone lateral error float
+        """
+        return self.slope.near_lateral_error
+
+    @property
+    def e_far(self) -> float:
+        """Return perspective-normalized far-preview lateral offset in [-1.0, 1.0].
+
+        input: none
+        output: normalized far-preview lateral error float
+        """
+        return self.slope.far_lateral_error
+
+    @property
+    def bend_metric(self) -> float:
+        """Return upcoming bend anticipation severity in [0.0, 1.0].
+
+        input: none
+        output: non-negative bend anticipation metric float in [0.0, 1.0]
+        """
+        return self.slope.bend_metric
+
+    @property
+    def confidence(self) -> float:
+        """Return continuous tracking confidence in [0.0, 1.0].
+
+        input: none
+        output: filtered tracking confidence float in [0.0, 1.0]
+        """
+        return self.tracking.confidence
+
+    @property
+    def missed_time_sec(self) -> float:
+        """Return elapsed continuous seconds since the last direct lane lock.
+
+        input: none
+        output: elapsed blind duration in seconds as a float
+        """
+        return self.slope.missed_time_sec

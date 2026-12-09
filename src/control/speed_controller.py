@@ -47,6 +47,29 @@ class AdaptiveSpeedController:
         """
         self._profile: TunableProfile = profile if profile is not None else TunableProfile()
         self._last_corner_phase: str = settings.CORNER_PHASE_STRAIGHT
+        self._speed_state: str = settings.SPEED_STATE_STRAIGHT
+        self._straight_streak: int = 0
+        self._last_commanded_speed: Optional[float] = None
+
+    @property
+    def last_speed_state(self) -> str:
+        """Return the active preview-based driving speed state string.
+
+        input: none
+        output: state constant string (STRAIGHT, APPROACHING_TURN, TURNING, or RECOVERY)
+        """
+        return self._speed_state
+
+    def reset(self) -> None:
+        """Reset driving speed state hysteresis counters and slew-rate history.
+
+        input: none
+        output: None
+        """
+        self._last_corner_phase = settings.CORNER_PHASE_STRAIGHT
+        self._speed_state = settings.SPEED_STATE_STRAIGHT
+        self._straight_streak = 0
+        self._last_commanded_speed = None
 
     @property
     def last_corner_phase(self) -> str:
@@ -269,3 +292,181 @@ class AdaptiveSpeedController:
             min(settings.SPEED_PERCENT_MAX, float(target_speed)),
         )
         return (clamped_speed, phase)
+
+    def compute_preview_speed(
+        self,
+        near_error: float,
+        far_error: float,
+        bend_metric: float,
+        steering_ratio: float,
+        confidence: float,
+        dt: float,
+        curvature: float = 0.0,
+        lane_detected: bool = True,
+        using_turn_memory: bool = False,
+        slope_rate: float = 0.0,
+        near_slope: float = 0.0,
+        far_slope: float = 0.0,
+        curvature_delta: float = 0.0,
+        missed_time_sec: float = 0.0,
+        in_recovery: bool = False,
+    ) -> Tuple[float, str, str]:
+        """Compute preview-governed target speed with hysteresis, asymmetric slew, and anti-stall floor.
+
+        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool)
+        output: tuple of (commanded_speed_pct, corner_phase, speed_state)
+        """
+        safe_dt = max(
+            settings.PID_MIN_DT_SEC,
+            min(settings.PID_MAX_DT_SEC, float(dt) if math.isfinite(dt) else settings.SIM_DT_SEC),
+        )
+        e_near_mag = 1.0 if not math.isfinite(near_error) else min(1.0, abs(float(near_error)))
+        e_far_mag = 1.0 if not math.isfinite(far_error) else min(1.0, abs(float(far_error)))
+        bend_mag = 1.0 if not math.isfinite(bend_metric) else max(0.0, min(1.0, float(bend_metric)))
+        steer_mag = max(0.0, min(1.0, abs(float(steering_ratio)) if math.isfinite(steering_ratio) else 0.0))
+        conf_val = max(0.0, min(1.0, float(confidence) if math.isfinite(confidence) else 0.0))
+        abs_near = abs(float(near_slope)) if math.isfinite(near_slope) else 0.0
+        abs_far = abs(float(far_slope)) if math.isfinite(far_slope) else 0.0
+        missed_s = max(0.0, float(missed_time_sec) if math.isfinite(missed_time_sec) else 0.0)
+
+        cruise_top = min(
+            settings.SPEED_PERCENT_MAX,
+            self._profile.target_cruise_speed_pct * settings.CRUISE_STRAIGHT_BOOST_FACTOR,
+        )
+        effective_max_spd = min(self._profile.max_straight_speed_pct, cruise_top)
+        effective_min_spd = min(effective_max_spd, self._profile.min_curve_speed_pct)
+
+        # 1. Evaluate base Slow-In/Fast-Out speed & phase
+        base_speed, phase = self.compute_with_phase(
+            lateral_error=near_error,
+            curvature=curvature,
+            lane_detected=lane_detected,
+            using_turn_memory=using_turn_memory,
+            slope_rate=slope_rate,
+            near_slope=near_slope,
+            far_slope=far_slope,
+            curvature_delta=curvature_delta,
+        )
+
+        # 2. Driving State Hysteresis: fast to slow down, cautious to accelerate back to STRAIGHT
+        is_blind_beyond_brief = (
+            (not lane_detected)
+            and (not using_turn_memory)
+            and (missed_s > settings.BRIEF_LOSS_CRAWL_MAX_SEC)
+        )
+        is_turning = (
+            abs_near >= settings.SPEED_TURNING_SLOPE_THRESHOLD
+            or steer_mag >= settings.SPEED_TURNING_STEER_RATIO_THRESHOLD
+        )
+        is_approaching = (
+            bend_mag >= settings.SPEED_BEND_APPROACH_THRESHOLD
+            or e_far_mag >= settings.SPEED_FAR_ERR_APPROACH_THRESHOLD
+            or abs_far >= settings.BRAKE_ENTRY_FAR_SLOPE_RAD
+        )
+        is_calm_straight = (
+            lane_detected
+            and not in_recovery
+            and bend_mag <= settings.SPEED_STRAIGHT_MAX_BEND
+            and e_near_mag <= settings.SPEED_STRAIGHT_MAX_NEAR_ERR
+            and e_far_mag <= settings.SPEED_STRAIGHT_MAX_FAR_ERR
+            and steer_mag <= settings.SPEED_STRAIGHT_MAX_STEER_RATIO
+            and conf_val >= settings.SPEED_STRAIGHT_MIN_CONFIDENCE
+        )
+
+        if in_recovery or is_blind_beyond_brief:
+            self._speed_state = settings.SPEED_STATE_RECOVERY
+            self._straight_streak = 0
+        elif is_turning:
+            self._speed_state = settings.SPEED_STATE_TURNING
+            self._straight_streak = 0
+        elif is_approaching:
+            self._speed_state = settings.SPEED_STATE_APPROACHING_TURN
+            self._straight_streak = 0
+        elif is_calm_straight:
+            self._straight_streak += 1
+            if (
+                self._speed_state == settings.SPEED_STATE_STRAIGHT
+                or self._straight_streak >= settings.SPEED_STRAIGHT_HYSTERESIS_FRAMES
+            ):
+                self._speed_state = settings.SPEED_STATE_STRAIGHT
+        else:
+            self._straight_streak = 0
+            if self._speed_state == settings.SPEED_STATE_RECOVERY and lane_detected:
+                self._speed_state = settings.SPEED_STATE_APPROACHING_TURN
+
+        # 3. Preview demand from bend anticipation, near error, and steering demand magnitude
+        preview_demand = min(
+            1.0,
+            settings.SPEED_BEND_WEIGHT * bend_mag
+            + settings.SPEED_NEAR_ERR_WEIGHT * e_near_mag
+            + settings.SPEED_STEER_DEMAND_WEIGHT * steer_mag,
+        )
+        preview_target = effective_max_spd - preview_demand * (
+            effective_max_spd - effective_min_spd
+        )
+
+        if self._speed_state == settings.SPEED_STATE_STRAIGHT:
+            target_speed = max(base_speed, preview_target)
+        elif self._speed_state == settings.SPEED_STATE_APPROACHING_TURN:
+            approach_cap = effective_min_spd + settings.SPEED_APPROACH_CAP_FRACTION * (
+                effective_max_spd - effective_min_spd
+            )
+            target_speed = min(base_speed, preview_target, approach_cap)
+            if phase == settings.CORNER_PHASE_STRAIGHT:
+                phase = settings.CORNER_PHASE_BRAKE_ENTRY
+        elif self._speed_state == settings.SPEED_STATE_TURNING:
+            target_speed = min(base_speed, preview_target)
+        else:
+            target_speed = settings.LOST_LANE_SPEED_PCT
+
+        # 4. Confidence speed governor + brief gap crawl floor (prevents stutter on dash gaps)
+        if not lane_detected and not using_turn_memory:
+            if missed_s <= settings.BRIEF_LOSS_CRAWL_MAX_SEC and conf_val >= settings.ANTI_STALL_MIN_CONFIDENCE:
+                target_speed = max(
+                    target_speed,
+                    effective_min_spd * settings.BRIEF_LOSS_CRAWL_RATIO,
+                )
+            else:
+                target_speed = settings.LOST_LANE_SPEED_PCT
+        elif conf_val < settings.CONFIDENCE_FULL_SPEED_THRESHOLD:
+            conf_ratio = conf_val / max(settings.EPSILON_SAFE_DIV, settings.CONFIDENCE_FULL_SPEED_THRESHOLD)
+            conf_scale = settings.CONFIDENCE_SPEED_FLOOR_RATIO + (
+                1.0 - settings.CONFIDENCE_SPEED_FLOOR_RATIO
+            ) * conf_ratio
+            target_speed *= conf_scale
+
+        # 5. High-steering-lock anti-stall floor (overcomes front-tire scrub at full lock)
+        if (
+            target_speed > settings.SPEED_PERCENT_MIN
+            and conf_val >= settings.ANTI_STALL_MIN_CONFIDENCE
+            and steer_mag >= settings.ANTI_STALL_STEER_THRESHOLD_RATIO
+        ):
+            lock_span = max(
+                settings.EPSILON_SAFE_DIV,
+                1.0 - settings.ANTI_STALL_STEER_THRESHOLD_RATIO,
+            )
+            lock_frac = min(1.0, (steer_mag - settings.ANTI_STALL_STEER_THRESHOLD_RATIO) / lock_span)
+            anti_stall_floor = effective_min_spd * settings.ANTI_STALL_FLOOR_RATIO * lock_frac
+            target_speed = max(target_speed, anti_stall_floor)
+
+        target_speed = max(
+            settings.SPEED_PERCENT_MIN,
+            min(settings.SPEED_PERCENT_MAX, float(target_speed)),
+        )
+
+        # 6. Asymmetric speed rate limiting (rapid deceleration, gradual acceleration)
+        if self._last_commanded_speed is None or target_speed <= settings.SPEED_PERCENT_MIN:
+            slewed_speed = target_speed
+        elif target_speed < self._last_commanded_speed:
+            max_drop = settings.SPEED_MAX_DECEL_PCT_PER_SEC * safe_dt
+            slewed_speed = max(target_speed, self._last_commanded_speed - max_drop)
+        else:
+            max_rise = settings.SPEED_MAX_ACCEL_PCT_PER_SEC * safe_dt
+            slewed_speed = min(target_speed, self._last_commanded_speed + max_rise)
+
+        self._last_commanded_speed = max(
+            settings.SPEED_PERCENT_MIN,
+            min(settings.SPEED_PERCENT_MAX, float(slewed_speed)),
+        )
+        self._last_corner_phase = phase
+        return (self._last_commanded_speed, phase, self._speed_state)

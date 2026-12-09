@@ -959,3 +959,290 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         for _ in range(6):
             autopilot.compute_command(aligned_vision, dt=0.033)
         assert autopilot.committed_turn_dir == 0
+
+    def test_preview_speed_hysteresis_asymmetric_slew_anti_stall_and_confidence_governor(
+        self,
+    ) -> None:
+        """Verify fast slowdown, cautious straight hysteresis, asymmetric slew, anti-stall, and brief-gap crawl.
+
+        input: none
+        output: None
+        """
+        profile = TunableProfile(
+            target_cruise_speed_pct=85.0,
+            max_straight_speed_pct=95.0,
+            min_curve_speed_pct=42.0,
+        )
+        ctrl = AdaptiveSpeedController(profile=profile)
+
+        # 1. Establish straight high speed
+        spd_straight, _, state0 = ctrl.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.0,
+            steering_ratio=0.0,
+            confidence=0.95,
+            dt=0.05,
+            lane_detected=True,
+        )
+        assert state0 == settings.SPEED_STATE_STRAIGHT
+        assert spd_straight >= 85.0
+
+        # 2. Immediate 1-frame drop to APPROACHING_TURN when far bend spikes (rapid deceleration)
+        spd_approach, _, state_app = ctrl.compute_preview_speed(
+            near_error=0.02,
+            far_error=0.55,
+            bend_metric=0.65,
+            steering_ratio=0.10,
+            confidence=0.92,
+            dt=0.05,
+            far_slope=0.80,
+            curvature_delta=0.80,
+            lane_detected=True,
+        )
+        assert state_app == settings.SPEED_STATE_APPROACHING_TURN
+        decel_drop = spd_straight - spd_approach
+        assert decel_drop > 5.0
+
+        # 3. Cautious hysteresis: 1 straight frame does NOT immediately snap back to STRAIGHT
+        spd_accel1, _, state_hyst = ctrl.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.0,
+            steering_ratio=0.0,
+            confidence=0.95,
+            dt=0.05,
+            lane_detected=True,
+        )
+        assert state_hyst != settings.SPEED_STATE_STRAIGHT
+        # Asymmetric slew: acceleration rise over equal dt is strictly smaller than rapid deceleration
+        assert (spd_accel1 - spd_approach) < decel_drop
+
+        # After configured consecutive calm straight frames -> promotes cleanly to STRAIGHT
+        for _ in range(settings.SPEED_STRAIGHT_HYSTERESIS_FRAMES):
+            _, _, state_promoted = ctrl.compute_preview_speed(
+                near_error=0.0,
+                far_error=0.0,
+                bend_metric=0.0,
+                steering_ratio=0.0,
+                confidence=0.95,
+                dt=0.05,
+                lane_detected=True,
+            )
+        assert state_promoted == settings.SPEED_STATE_STRAIGHT
+
+        # 4. High-steering-lock anti-stall floor keeps cornering throttle above stall at full lock
+        ctrl_turn = AdaptiveSpeedController(profile=profile)
+        spd_lock, _, state_turn = ctrl_turn.compute_preview_speed(
+            near_error=0.60,
+            far_error=0.60,
+            bend_metric=0.80,
+            steering_ratio=0.95,
+            confidence=0.40,
+            dt=0.05,
+            near_slope=0.70,
+            lane_detected=True,
+        )
+        assert state_turn == settings.SPEED_STATE_TURNING
+        assert spd_lock >= profile.min_curve_speed_pct * settings.ANTI_STALL_FLOOR_RATIO * 0.85
+
+        # 5. Brief gap crawl holds low forward crawl, then stops cleanly past brief-loss window
+        ctrl_gap = AdaptiveSpeedController(profile=profile)
+        spd_brief, _, _ = ctrl_gap.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.0,
+            steering_ratio=0.0,
+            confidence=0.50,
+            dt=0.05,
+            lane_detected=False,
+            using_turn_memory=False,
+            missed_time_sec=0.08,
+        )
+        assert spd_brief > 0.0
+        spd_lost, _, state_rec = ctrl_gap.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.0,
+            steering_ratio=0.0,
+            confidence=0.10,
+            dt=0.05,
+            lane_detected=False,
+            using_turn_memory=False,
+            missed_time_sec=0.50,
+        )
+        assert state_rec == settings.SPEED_STATE_RECOVERY
+        assert spd_lost == settings.LOST_LANE_SPEED_PCT
+
+    def test_preview_steering_speed_adaptive_far_feedforward_and_derivative_reset(self) -> None:
+        """Verify speed-adaptive far-preview feedforward and zero derivative kick after reset.
+
+        input: none
+        output: None
+        """
+        hybrid = HybridStanleyPurePursuitController(profile=TunableProfile())
+        low_spd = hybrid.compute(
+            near_slope=0.12,
+            far_slope=0.45,
+            curvature_delta=0.33,
+            cross_track_error_m=0.04,
+            speed_mps=0.2,
+            lateral_error=0.05,
+            far_lateral_error=0.65,
+        )
+        high_spd = hybrid.compute(
+            near_slope=0.12,
+            far_slope=0.45,
+            curvature_delta=0.33,
+            cross_track_error_m=0.04,
+            speed_mps=2.2,
+            lateral_error=0.05,
+            far_lateral_error=0.65,
+        )
+        assert high_spd.wheel_pct > low_spd.wheel_pct
+
+        # Derivative reset eliminates derivative kick after dropout/recovery exit
+        pid = PIDSteeringController(profile=TunableProfile())
+        pid.compute(lateral_error=-0.4, curvature=0.0, dt=0.033)
+        pid.reset_derivative()
+        _, _, _, d_term_after_reset, _ = pid.compute(lateral_error=0.6, curvature=0.0, dt=0.033)
+        assert d_term_after_reset == pytest.approx(0.0)
+
+    def test_turn_memory_planner_buffers_approaching_right_turn_and_executes_when_dashes_vanish(
+        self,
+    ) -> None:
+        """Verify TurnMemoryPlanner queues an upcoming right turn and executes lock when dashes disappear.
+
+        input: none
+        output: None
+        """
+        from src.control import TurnMemoryPlanner
+
+        planner = TurnMemoryPlanner()
+        # 1. Feed approaching right-turn dashes for confirm frames -> buffers RIGHT turn
+        for _ in range(settings.TURN_MEMORY_CONFIRM_FRAMES + 1):
+            dec = planner.update(
+                detected=True,
+                num_dashes=4,
+                near_slope=0.10,
+                far_slope=0.68,
+                bend_metric=0.58,
+                lateral_error=0.05,
+                confidence=0.92,
+                speed_mps=1.5,
+                dt=0.033,
+            )
+        assert planner.upcoming_turn is not None
+        assert planner.upcoming_turn.direction == 1
+        assert planner.upcoming_turn.direction_label == "RIGHT"
+        assert dec.executing is False
+
+        # 2. Dashes exit frame mid-turn (0 dashes detected) -> executes strong RIGHT lock, never flips left
+        for _ in range(10):
+            dec_exec = planner.update(
+                detected=False,
+                num_dashes=0,
+                near_slope=0.0,
+                far_slope=0.0,
+                bend_metric=0.0,
+                lateral_error=0.0,
+                confidence=0.1,
+                speed_mps=1.0,
+                dt=0.033,
+            )
+            assert dec_exec.executing is True
+            assert dec_exec.wheel_override_pct is not None
+            assert dec_exec.wheel_override_pct >= 88.0
+
+        # 3. Exit straight dashes (>=2 aligned) clear buffered turn cleanly
+        for _ in range(settings.TURN_MEMORY_EXIT_STREAK + 1):
+            dec_clear = planner.update(
+                detected=True,
+                num_dashes=3,
+                near_slope=0.02,
+                far_slope=0.03,
+                bend_metric=0.02,
+                lateral_error=0.03,
+                confidence=0.95,
+                speed_mps=1.4,
+                dt=0.033,
+            )
+        assert dec_clear.executing is False
+        assert planner.upcoming_turn is None
+
+    def test_latency_compensator_projects_forward_pose_and_transforms_ground_points(
+        self,
+    ) -> None:
+        """Verify LatencyCompensator predicts forward bicycle pose and transforms ground points cleanly.
+
+        input: none
+        output: None
+        """
+        from src.control import LatencyCompensator
+
+        # 0 ms latency is exact identity pass-through
+        comp_zero = LatencyCompensator(latency_ms=0.0)
+        pts = [(1.2, 0.1), (2.0, 0.25)]
+        out_zero, pose_zero = comp_zero.compensate_ground_points(pts, fallback_wheel_pct=80.0, fallback_speed_mps=1.5)
+        assert out_zero == pts
+        assert pose_zero.x_fwd_m == 0.0 and pose_zero.yaw_rad == 0.0
+
+        # 150 ms latency while steering right predicts positive forward travel & rightward yaw
+        comp = LatencyCompensator(latency_ms=150.0)
+        for _ in range(6):
+            comp.record_command(wheel_pct=85.0, speed_pct=70.0, dt=0.033)
+        out_pts, pose = comp.compensate_ground_points(pts)
+        assert pose.x_fwd_m > 0.15
+        assert pose.yaw_rad > 0.10
+        # Ground points move closer in forward distance z_comp < z_orig
+        assert out_pts[0][0] < pts[0][0]
+        assert out_pts[1][0] < pts[1][0]
+
+    def test_short_reverse_reacquire_backs_up_on_lost_dashes_and_exits_on_two_dashes(
+        self,
+    ) -> None:
+        """Verify SHORT_REVERSE_REACQUIRE triggers on sustained 0 dashes and exits immediately on 2 dashes.
+
+        input: none
+        output: None
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        # Establish last known road side on the right before losing all dashes
+        fsm.step(
+            raw_wheel_pct=65.0,
+            raw_speed_pct=60.0,
+            lateral_error=0.25,
+            lane_detected=True,
+            using_turn_memory=False,
+            num_dashes=3,
+        )
+        # Sustained 0 dashes -> triggers SHORT_REVERSE_REACQUIRE
+        out = None
+        for _ in range(settings.LOST_LANE_TRIGGER_FRAMES + settings.SHORT_REVERSE_PAUSE_FRAMES + 2):
+            out = fsm.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=0.0,
+                lateral_error=0.0,
+                lane_detected=False,
+                using_turn_memory=False,
+                is_off_track=False,
+                num_dashes=0,
+            )
+        assert out is not None
+        assert out.drive_state == settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE
+        assert out.allow_reverse is True
+        assert out.speed_pct < 0.0
+
+        # The instant >= 2 valid dashes reappear in forward corridor -> immediate exit to NORMAL_DRIVE
+        out_exit = fsm.step(
+            raw_wheel_pct=52.0,
+            raw_speed_pct=60.0,
+            lateral_error=0.10,
+            lane_detected=True,
+            using_turn_memory=False,
+            is_off_track=False,
+            num_dashes=2,
+        )
+        assert out_exit.drive_state == settings.DRIVE_STATE_NORMAL
+        assert out_exit.allow_reverse is False
+        assert out_exit.speed_pct > 0.0

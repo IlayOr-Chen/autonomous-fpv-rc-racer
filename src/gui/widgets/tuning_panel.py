@@ -380,6 +380,15 @@ class TuningPanel(QFrame):
             lambda v: f"{v:+d}%",
             "Compensates if the bumper camera is mounted slightly left or right of the chassis centerline (-15% to +15%).",
         )
+        self._latency_slider, self._latency_lbl = self._add_slider(
+            layout,
+            "Latency Comp",
+            settings.SLIDER_LATENCY_MIN_MS,
+            settings.SLIDER_LATENCY_MAX_MS,
+            settings.SLIDER_LATENCY_DEFAULT_MS,
+            lambda v: f"{v} ms",
+            "Projects the car pose forward across RTSP+CV+UDP system delay (0 ms in sim, ~120-160 ms on live WiFi RC).",
+        )
         self._invert_steer_chk = QCheckBox("Invert Hardware Steering")
         self._invert_steer_chk.setChecked(settings.DEFAULT_INVERT_STEERING)
         self._invert_steer_chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -540,6 +549,7 @@ class TuningPanel(QFrame):
             self._contrast_slider.setValue(int(round(profile.adaptive_c_offset)))
             self._trim_slider.setValue(int(profile.steering_trim))
             self._cam_offset_slider.setValue(int(round(profile.camera_center_offset_pct)))
+            self._latency_slider.setValue(int(round(profile.system_latency_ms)))
             self._invert_steer_chk.setChecked(bool(profile.invert_steering))
         finally:
             self._suppress_emit = False
@@ -582,6 +592,7 @@ class TuningPanel(QFrame):
             steering_trim=int(self._trim_slider.value()),
             camera_center_offset_pct=float(self._cam_offset_slider.value()),
             invert_steering=bool(self._invert_steer_chk.isChecked()),
+            system_latency_ms=float(self._latency_slider.value()),
         )
 
     def _on_any_control_changed(self) -> None:

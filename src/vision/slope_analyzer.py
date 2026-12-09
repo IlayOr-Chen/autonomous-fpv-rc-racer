@@ -16,6 +16,7 @@ from typing import List, Tuple
 import numpy as np
 
 from src.config import settings
+from src.vision.ground_plane import GroundPlaneProjector
 from src.vision.models import LaneSegment, LaneTrackingResult, SlopeAnalysis
 
 
@@ -37,27 +38,10 @@ class SlopeAnalyzer:
         roi_y_start: int,
         camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
     ) -> SlopeAnalysis:
-        """Analyze chained center dashes into near/far slopes, delta, and lateral offset.
+        """Analyze chained dashes across Near, Mid, and Far Preview ROI zones.
 
-        Description:
-            Builds consecutive bottom-to-top segments for ``center_points`` and
-            ``dashed_points``. Uses ground-plane projected headings to separate
-            true road heading from pinhole lateral convergence, heavily weighting
-            the closest 1–3 dash segments for ``near_slope`` (primary steering)
-            and upper dash segments for ``far_slope`` (pre-turn braking), and
-            computes ``lateral_error`` from the closest anchor dashes relative
-            to the calibrated camera center.
-
-        Args:
-            tracking (LaneTrackingResult): Tracked dashed-line geometry.
-            frame_width (int): Full frame width in pixels.
-            frame_height (int): Full frame height in pixels.
-            roi_y_start (int): Top row index of the ROI in full-frame pixels.
-            camera_center_offset_pct (float): Calibrated camera center offset (%).
-
-        Returns:
-            SlopeAnalysis: Segments, near/far heading angles, curvature delta,
-                normalized curvature, lateral error, ground points, and lookahead.
+        input: tracking (LaneTrackingResult), frame_width (int), frame_height (int), roi_y_start (int), camera_center_offset_pct (float)
+        output: SlopeAnalysis containing perspective-normalized e_near, e_far, bend_metric, slopes, and zone targets
         """
         center_pts = tracking.center_points
         dash_pts = sorted(tracking.dashed_points, key=lambda pt: pt[1], reverse=True)
@@ -69,9 +53,12 @@ class SlopeAnalyzer:
                 settings.CAMERA_CENTER_FRACTION_MAX,
             )
         )
+        roi_h = max(1, frame_height - roi_y_start)
+        far_zone_y = roi_y_start + int(round(float(roi_h) * settings.FAR_ZONE_Y_END_RATIO))
+        near_zone_y = roi_y_start + int(round(float(roi_h) * settings.NEAR_ZONE_Y_START_RATIO))
         default_target = (
             int(round(cal_center_x)),
-            roi_y_start + (frame_height - roi_y_start) // 2,
+            roi_y_start + roi_h // 2,
         )
 
         primary_pts = center_pts if len(center_pts) >= settings.MIN_POINTS_FOR_SLOPE else dash_pts
@@ -85,10 +72,18 @@ class SlopeAnalyzer:
                 target_point=default_target,
                 near_lateral_error=0.0,
                 mid_lateral_error=0.0,
+                far_lateral_error=0.0,
+                bend_metric=0.0,
                 curvature_delta=0.0,
                 dash_segments=[],
                 ground_points=[],
                 cross_track_error_m=0.0,
+                near_zone_detected=False,
+                far_zone_detected=False,
+                near_target_point=None,
+                far_target_point=None,
+                near_zone_y=near_zone_y,
+                far_zone_y=far_zone_y,
             )
 
         segments = cls._build_image_segments(primary_pts)
@@ -98,14 +93,16 @@ class SlopeAnalyzer:
             else []
         )
 
-        # Project chained trajectory onto flat ground plane to remove vanishing-point bias
+        # Project chained trajectory onto flat ground plane via GroundPlaneProjector homography
         active_pts = dash_pts if len(dash_pts) >= settings.MIN_DASH_POINTS_FOR_SLOPE else primary_pts
-        center_ground = cls._project_to_ground_plane(
-            points=active_pts,
+        projector = GroundPlaneProjector(
             frame_width=frame_width,
             frame_height=frame_height,
             roi_y_start=roi_y_start,
-            cal_center_x=cal_center_x,
+            camera_center_offset_pct=camera_center_offset_pct,
+        )
+        center_ground = projector.project_for_controller(
+            [(float(px), float(py)) for (px, py) in active_pts]
         )
         near_slope, far_slope = cls._compute_weighted_near_far_headings(center_ground)
 
@@ -122,7 +119,26 @@ class SlopeAnalyzer:
             )
         )
 
-        # Near-anchor lateral error from closest dash P_0 (75%) + P_1 (25%) vs calibrated center
+        # Multi-horizon ROI sampling with perspective-aware lane-width normalization
+        (
+            e_near,
+            e_mid,
+            e_far,
+            near_detected,
+            far_detected,
+            near_target,
+            far_target,
+        ) = cls._sample_multi_zone_errors(
+            points=active_pts,
+            cal_center_x=cal_center_x,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            roi_y_start=roi_y_start,
+            far_zone_y=far_zone_y,
+            near_zone_y=near_zone_y,
+        )
+
+        # Anchor lateral error preserves exact frame-half scaling for consistent steering gain
         half_width = max(1.0, float(frame_width) * 0.5)
         p0_err = float(np.clip((float(active_pts[0][0]) - cal_center_x) / half_width, -1.0, 1.0))
         p1_err = (
@@ -130,7 +146,7 @@ class SlopeAnalyzer:
             if len(active_pts) >= 2
             else p0_err
         )
-        near_lateral_error = float(
+        anchor_lateral_error = float(
             np.clip(
                 settings.ANCHOR_LATERAL_PRIMARY_WEIGHT * p0_err
                 + settings.ANCHOR_LATERAL_SECOND_WEIGHT * p1_err,
@@ -139,26 +155,33 @@ class SlopeAnalyzer:
             )
         )
 
-        max_idx = len(active_pts) - 1
-        mid_idx = max(
-            0,
-            min(max_idx, int(round(max_idx * settings.MID_LOOKAHEAD_POINT_FRACTION))),
+        # Upcoming bend anticipation: combines far-vs-near lateral divergence & slope change
+        divergence = abs(e_far - e_near) if (near_detected or far_detected) else 0.0
+        slope_bend = min(
+            1.0,
+            max(abs(far_slope), abs(curvature_delta))
+            / max(settings.EPSILON_SAFE_DIV, settings.BEND_SLOPE_NORMALIZER_RAD),
         )
+        bend_metric = float(
+            np.clip(
+                settings.BEND_DIVERGENCE_WEIGHT * min(1.0, divergence)
+                + settings.BEND_SLOPE_CHANGE_WEIGHT * slope_bend,
+                0.0,
+                1.0,
+            )
+        )
+
+        max_idx = len(active_pts) - 1
         focus_idx = max(
             0,
             min(max_idx, int(round(max_idx * settings.LOOKAHEAD_POINT_FRACTION))),
         )
-        mid_lateral_error = float(
-            np.clip((float(active_pts[mid_idx][0]) - cal_center_x) / half_width, -1.0, 1.0)
-        )
         target_point: Tuple[int, int] = active_pts[focus_idx]
 
-        # Primary lateral_error stays strictly anchored to closest near dashes (no far-curve pull!)
-        lateral_error = near_lateral_error
         cross_track_error_m = (
             float(center_ground[0][1])
             if center_ground
-            else lateral_error * settings.SIM_TRACK_LANE_WIDTH_M * 0.5
+            else anchor_lateral_error * settings.SIM_TRACK_LANE_WIDTH_M * 0.5
         )
 
         return SlopeAnalysis(
@@ -166,15 +189,116 @@ class SlopeAnalyzer:
             near_slope=float(near_slope),
             far_slope=float(far_slope),
             curvature=curvature,
-            lateral_error=lateral_error,
+            lateral_error=anchor_lateral_error,
             target_point=target_point,
-            near_lateral_error=near_lateral_error,
-            mid_lateral_error=mid_lateral_error,
+            near_lateral_error=e_near,
+            mid_lateral_error=e_mid,
+            far_lateral_error=e_far,
+            bend_metric=bend_metric,
             curvature_delta=float(curvature_delta),
             dash_segments=dash_segments,
             ground_points=center_ground,
             cross_track_error_m=cross_track_error_m,
+            near_zone_detected=near_detected,
+            far_zone_detected=far_detected,
+            near_target_point=near_target,
+            far_target_point=far_target,
+            near_zone_y=near_zone_y,
+            far_zone_y=far_zone_y,
         )
+
+    @staticmethod
+    def _perspective_normalize_x(
+        x_px: float,
+        y_px: float,
+        cal_center_x: float,
+        frame_width: int,
+        frame_height: int,
+        roi_y_start: int,
+    ) -> float:
+        """Normalize horizontal offset by perspective-expected lane half-width at row y.
+
+        input: x_px (float), y_px (float), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int)
+        output: perspective-normalized lateral error float clamped to [-1.0, 1.0]
+        """
+        roi_h = float(max(1, frame_height - roi_y_start))
+        y_frac = float(np.clip((y_px - float(roi_y_start)) / roi_h, 0.0, 1.0))
+        half_w_ratio = (
+            settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO * (1.0 - y_frac)
+            + settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * y_frac
+        )
+        expected_half_w = max(
+            settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX,
+            float(frame_width) * half_w_ratio,
+        )
+        return float(np.clip((x_px - cal_center_x) / expected_half_w, -1.0, 1.0))
+
+    @classmethod
+    def _sample_multi_zone_errors(
+        cls,
+        points: List[Tuple[int, int]],
+        cal_center_x: float,
+        frame_width: int,
+        frame_height: int,
+        roi_y_start: int,
+        far_zone_y: int,
+        near_zone_y: int,
+    ) -> Tuple[
+        float,
+        float,
+        float,
+        bool,
+        bool,
+        Tuple[int, int],
+        Tuple[int, int],
+    ]:
+        """Sample perspective-normalized lateral errors across Near, Mid, and Far Preview bands.
+
+        input: points (List[Tuple[int, int]]), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int), far_zone_y (int), near_zone_y (int)
+        output: tuple of (e_near, e_mid, e_far, near_detected, far_detected, near_target, far_target)
+        """
+        near_pts = [pt for pt in points if pt[1] >= near_zone_y]
+        mid_pts = [pt for pt in points if far_zone_y <= pt[1] < near_zone_y]
+        far_pts = [pt for pt in points if pt[1] < far_zone_y]
+
+        near_detected = len(near_pts) > 0
+        far_detected = len(far_pts) > 0 or (len(points) >= settings.MIN_POINTS_FOR_SLOPE and points[-1][1] < near_zone_y)
+
+        # Near zone target: closest anchor points (bottom-most)
+        near_src = near_pts[:2] if near_pts else points[: min(2, len(points))]
+        near_x = float(np.mean([pt[0] for pt in near_src]))
+        near_y = float(np.mean([pt[1] for pt in near_src]))
+        near_target = (int(round(near_x)), int(round(near_y)))
+        e_near = cls._perspective_normalize_x(
+            near_x, near_y, cal_center_x, frame_width, frame_height, roi_y_start
+        )
+
+        # Mid zone target
+        if mid_pts:
+            mid_x = float(np.mean([pt[0] for pt in mid_pts]))
+            mid_y = float(np.mean([pt[1] for pt in mid_pts]))
+        else:
+            mid_idx = len(points) // 2
+            mid_x = float(points[mid_idx][0])
+            mid_y = float(points[mid_idx][1])
+        e_mid = cls._perspective_normalize_x(
+            mid_x, mid_y, cal_center_x, frame_width, frame_height, roi_y_start
+        )
+
+        # Far preview target: upper-ROI preview points (or top-most chained points)
+        if far_pts:
+            far_src = far_pts[-2:] if len(far_pts) >= 2 else far_pts
+            far_x = float(np.mean([pt[0] for pt in far_src]))
+            far_y = float(np.mean([pt[1] for pt in far_src]))
+        else:
+            far_x = float(points[-1][0])
+            far_y = float(points[-1][1])
+        far_target = (int(round(far_x)), int(round(far_y)))
+        e_far = cls._perspective_normalize_x(
+            far_x, far_y, cal_center_x, frame_width, frame_height, roi_y_start
+        )
+
+        return (e_near, e_mid, e_far, near_detected, far_detected, near_target, far_target)
 
     @staticmethod
     def _build_image_segments(points: List[Tuple[int, int]]) -> List[LaneSegment]:

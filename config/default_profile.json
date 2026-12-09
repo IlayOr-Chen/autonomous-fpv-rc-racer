@@ -15,5 +15,6 @@
   "pure_pursuit_gain": 2.15,
   "steering_trim": 0,
   "camera_center_offset_pct": 0.0,
-  "invert_steering": false
+  "invert_steering": false,
+  "system_latency_ms": 0.0
 }

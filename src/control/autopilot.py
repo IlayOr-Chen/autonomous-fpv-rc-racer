@@ -10,10 +10,12 @@ from typing import Optional
 
 from src.config import TunableProfile, settings
 from src.control.hybrid_controller import HybridStanleyPurePursuitController
+from src.control.latency_compensator import LatencyCompensator
 from src.control.models import ControlCommand, ManualInputState
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine
+from src.control.turn_memory import BufferedTurn, TurnMemoryPlanner
 from src.hardware.car_interface import CarInterface
 from src.vision.models import VisionResult
 
@@ -62,10 +64,17 @@ class AutopilotController:
         self._fsm: DrivingStateMachine = DrivingStateMachine(
             auto_recovery_enabled=auto_recovery_enabled
         )
+        self._turn_memory: TurnMemoryPlanner = TurnMemoryPlanner()
+        self._latency_comp: LatencyCompensator = LatencyCompensator(
+            latency_ms=self._profile.system_latency_ms
+        )
         self._mode: str = initial_mode
         self._emergency_stopped: bool = initial_mode == settings.MODE_STOPPED
         self._prev_curvature: Optional[float] = None
         self._last_speed_pct: float = settings.SPEED_PERCENT_MIN
+        self._last_wheel_pct: float = settings.WHEEL_PERCENT_CENTER
+        self._prev_missed_time_sec: float = 0.0
+        self._prev_drive_state: str = settings.DRIVE_STATE_NORMAL
         self._committed_turn_dir: int = 0
         self._turn_commit_frames: int = 0
         self._turn_clear_streak: int = 0
@@ -166,22 +175,35 @@ class AutopilotController:
         """
         self._fsm.auto_recovery_enabled = enabled
 
+    @property
+    def upcoming_turn(self) -> Optional[BufferedTurn]:
+        """Return currently buffered upcoming turn from TurnMemoryPlanner if any.
+
+        input: none
+        output: Optional[BufferedTurn] queued turn or None
+        """
+        return self._turn_memory.upcoming_turn
+
+    @property
+    def latency_compensator(self) -> LatencyCompensator:
+        """Return active LatencyCompensator instance for inspection or testing.
+
+        input: none
+        output: LatencyCompensator object
+        """
+        return self._latency_comp
+
     def update_profile(self, profile: TunableProfile) -> None:
-        """Propagate live parameter updates to steering PID and speed scheduler.
+        """Propagate live parameter updates to steering, speed, and latency compensator.
 
-        Description:
-            Allows Mission Control sidebar sliders to tune control behavior live.
-
-        Args:
-            profile (TunableProfile): Validated tuning profile.
-
-        Returns:
-            None.
+        input: profile (TunableProfile)
+        output: None
         """
         self._profile = profile
         self._hybrid.update_profile(profile)
         self._pid.update_profile(profile)
         self._speed.update_profile(profile)
+        self._latency_comp.set_latency_ms(profile.system_latency_ms)
 
     def set_mode(self, mode: str) -> None:
         """Switch explicitly to AUTONOMOUS, MANUAL, or STOPPED mode.
@@ -211,9 +233,15 @@ class AutopilotController:
         self._emergency_stopped = False
         self._mode = mode
         self._pid.reset()
+        self._speed.reset()
         self._fsm.reset()
+        self._turn_memory.reset()
+        self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._last_wheel_pct = settings.WHEEL_PERCENT_CENTER
+        self._prev_missed_time_sec = 0.0
+        self._prev_drive_state = settings.DRIVE_STATE_NORMAL
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
@@ -260,9 +288,15 @@ class AutopilotController:
         """
         self._emergency_stopped = True
         self._pid.reset()
+        self._speed.reset()
         self._fsm.reset()
+        self._turn_memory.reset()
+        self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._last_wheel_pct = settings.WHEEL_PERCENT_CENTER
+        self._prev_missed_time_sec = 0.0
+        self._prev_drive_state = settings.DRIVE_STATE_NORMAL
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
@@ -296,9 +330,15 @@ class AutopilotController:
             None.
         """
         self._pid.reset()
+        self._speed.reset()
         self._fsm.reset()
+        self._turn_memory.reset()
+        self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
+        self._last_wheel_pct = settings.WHEEL_PERCENT_CENTER
+        self._prev_missed_time_sec = 0.0
+        self._prev_drive_state = settings.DRIVE_STATE_NORMAL
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
@@ -394,19 +434,21 @@ class AutopilotController:
         filt_far = float(self._smooth_far_slope)
         filt_delta = filt_far - filt_near
 
-        # 1. Slow-In, Fast-Out 3-phase speed scheduler
-        raw_speed_pct, speed_phase = self._speed.compute_with_phase(
-            lateral_error=vision.cross_track_error,
-            curvature=curv,
-            lane_detected=vision.tracking.detected,
-            using_turn_memory=vision.tracking.using_turn_memory,
-            slope_rate=slope_rate,
-            near_slope=filt_near,
-            far_slope=filt_far,
-            curvature_delta=filt_delta,
+        # Reset derivative memory when exiting recovery or returning after a long dropout
+        exited_recovery = (
+            self._prev_drive_state
+            in (settings.DRIVE_STATE_RECOVERY_REVERSE, settings.DRIVE_STATE_REACQUIRE)
+            and self._fsm.state
+            not in (settings.DRIVE_STATE_RECOVERY_REVERSE, settings.DRIVE_STATE_REACQUIRE)
         )
+        recovered_from_dropout = (
+            vision.tracking.detected
+            and self._prev_missed_time_sec >= settings.DERIVATIVE_RESET_DROPOUT_SEC
+        )
+        if exited_recovery or recovered_from_dropout:
+            self._pid.reset_derivative()
 
-        # Estimate forward speed in m/s for speed-adaptive Stanley & Pure Pursuit
+        # Estimate forward speed in m/s for speed-adaptive Stanley, Pure Pursuit & latency comp
         est_speed_mps = (
             max(0.0, float(current_speed_mps))
             if current_speed_mps is not None
@@ -414,59 +456,170 @@ class AutopilotController:
             * settings.SIM_CAR_MAX_SPEED_MPS
         )
 
-        # 2. Light integral/derivative trim via PID + primary Near-Slope Hybrid Controller
+        # 0. Kinematic Latency Compensation: project pose forward across system_latency_ms
+        comp_ground_pts, pred_pose = self._latency_comp.compensate_ground_points(
+            ground_points=vision.slope.ground_points,
+            fallback_wheel_pct=self._last_wheel_pct,
+            fallback_speed_mps=est_speed_mps,
+        )
+        comp_near_slope = filt_near - pred_pose.yaw_rad
+        comp_far_slope = filt_far - pred_pose.yaw_rad
+        comp_delta = comp_far_slope - comp_near_slope
+        comp_cte_m = (
+            float(comp_ground_pts[0][1])
+            if comp_ground_pts and self._latency_comp.latency_ms > 0.0
+            else vision.slope.cross_track_error_m
+        )
+
+        # 1. Light integral/derivative trim via dt-normalized PID + preview-assisted Hybrid Steering
         _, p_term, i_term, d_term, ff_term = self._pid.compute(
             lateral_error=vision.cross_track_error,
             curvature=curv,
-            dt=dt,
+            dt=safe_dt,
         )
         hybrid_out = self._hybrid.compute(
-            near_slope=filt_near,
-            far_slope=filt_far,
-            curvature_delta=filt_delta,
-            cross_track_error_m=vision.slope.cross_track_error_m,
+            near_slope=comp_near_slope,
+            far_slope=comp_far_slope,
+            curvature_delta=comp_delta,
+            cross_track_error_m=comp_cte_m,
             speed_mps=est_speed_mps,
-            ground_points=vision.slope.ground_points,
+            ground_points=comp_ground_pts,
             pid_trim_pct=i_term + d_term,
             lateral_error=vision.cross_track_error,
+            far_lateral_error=vision.e_far,
         )
 
-        # 3. Hard Turn-Commitment Supervisor (NEVER flip steering mid-90-deg turn!)
+        # 2. Predictive Turn Memory Planner (buffers upcoming turns before dashes exit FOV)
+        num_dashes = len(vision.tracking.dashed_points)
+        tm_decision = self._turn_memory.update(
+            detected=vision.tracking.detected,
+            num_dashes=num_dashes,
+            near_slope=comp_near_slope,
+            far_slope=comp_far_slope,
+            bend_metric=vision.bend_metric,
+            lateral_error=vision.cross_track_error,
+            confidence=vision.confidence,
+            speed_mps=est_speed_mps,
+            dt=safe_dt,
+        )
+        upcoming_label = (
+            tm_decision.upcoming_turn.direction_label
+            if tm_decision.upcoming_turn is not None
+            else ""
+        )
+        effective_bend = (
+            max(vision.bend_metric, tm_decision.upcoming_turn.sharpness)
+            if (tm_decision.upcoming_turn is not None and tm_decision.executing)
+            else vision.bend_metric
+        )
+
+        # 3. Preview-based adaptive longitudinal speed (bend anticipation, hysteresis, slew, anti-stall)
+        steer_demand_ratio = min(
+            1.0,
+            abs(hybrid_out.wheel_pct - settings.WHEEL_PERCENT_CENTER)
+            / max(settings.EPSILON_SAFE_DIV, settings.WHEEL_PERCENT_CENTER),
+        )
+        in_recovery_now = self._fsm.state in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+            settings.DRIVE_STATE_REACQUIRE,
+        )
+        raw_speed_pct, speed_phase, speed_state = self._speed.compute_preview_speed(
+            near_error=vision.e_near,
+            far_error=vision.e_far,
+            bend_metric=effective_bend,
+            steering_ratio=steer_demand_ratio,
+            confidence=vision.confidence,
+            dt=safe_dt,
+            curvature=curv,
+            lane_detected=vision.tracking.detected,
+            using_turn_memory=vision.tracking.using_turn_memory or tm_decision.executing,
+            slope_rate=slope_rate,
+            near_slope=comp_near_slope,
+            far_slope=comp_far_slope,
+            curvature_delta=comp_delta,
+            missed_time_sec=vision.missed_time_sec,
+            in_recovery=in_recovery_now,
+        )
+
+        # 4. Turn-Memory Execution + Hard Turn-Commitment Supervisor (NEVER flip mid-turn!)
+        base_wheel = (
+            tm_decision.wheel_override_pct
+            if tm_decision.executing and tm_decision.wheel_override_pct is not None
+            else hybrid_out.wheel_pct
+        )
+        if tm_decision.executing:
+            raw_speed_pct = max(
+                raw_speed_pct,
+                self._profile.min_curve_speed_pct * tm_decision.speed_cap_factor,
+            )
+
         raw_wheel_pct, raw_speed_pct, commit_holding, effective_lane_side = (
             self._apply_turn_commitment(
                 vision=vision,
-                wheel_pct=hybrid_out.wheel_pct,
+                wheel_pct=base_wheel,
                 speed_pct=raw_speed_pct,
-                near_slope=filt_near,
+                near_slope=comp_near_slope,
             )
         )
+        if tm_decision.active_direction != 0 and effective_lane_side == 0.0:
+            effective_lane_side = float(tm_decision.active_direction)
 
-        # 4. Adaptive steering authority, anti-oscillation & counter-steer reverse recovery
+        # 5. Adaptive steering authority, anti-oscillation & short/off-track reverse recovery
+        holding_turn = commit_holding or tm_decision.executing
+        active_turn_dir = (
+            self._committed_turn_dir
+            if self._committed_turn_dir != 0
+            else tm_decision.active_direction
+        )
         effective_near = (
-            float(self._committed_turn_dir) * settings.TURN_COMMIT_SLOPE_RAD
-            if commit_holding
-            else filt_near
+            float(active_turn_dir) * settings.TURN_COMMIT_SLOPE_RAD
+            if holding_turn and active_turn_dir != 0
+            else comp_near_slope
         )
         fsm_out = self._fsm.step(
             raw_wheel_pct=raw_wheel_pct,
             raw_speed_pct=raw_speed_pct,
             lateral_error=vision.cross_track_error,
             lane_detected=vision.tracking.detected,
-            using_turn_memory=vision.tracking.using_turn_memory or commit_holding,
+            using_turn_memory=vision.tracking.using_turn_memory or holding_turn,
             near_border_proximity=vision.tracking.near_border_proximity,
             last_known_lane_side=effective_lane_side,
             is_off_track=is_off_track,
             off_track_side=off_track_side,
             near_slope=effective_near,
-            far_slope=filt_far,
+            far_slope=comp_far_slope,
             curvature=curv,
+            num_dashes=num_dashes,
         )
         self._last_speed_pct = max(0.0, fsm_out.speed_pct)
+        self._last_wheel_pct = fsm_out.wheel_pct
+        self._prev_missed_time_sec = vision.missed_time_sec
+        self._prev_drive_state = fsm_out.drive_state
+        self._latency_comp.record_command(
+            wheel_pct=fsm_out.wheel_pct,
+            speed_pct=fsm_out.speed_pct,
+            dt=safe_dt,
+        )
 
         active_phase = (
             settings.CORNER_PHASE_REVERSE_RECOVERY
-            if fsm_out.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE
+            if fsm_out.drive_state
+            in (
+                settings.DRIVE_STATE_RECOVERY_REVERSE,
+                settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+            )
             else speed_phase
+        )
+        active_speed_state = (
+            settings.SPEED_STATE_RECOVERY
+            if fsm_out.drive_state
+            in (
+                settings.DRIVE_STATE_RECOVERY_REVERSE,
+                settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+                settings.DRIVE_STATE_REACQUIRE,
+            )
+            else speed_state
         )
 
         return ControlCommand(
@@ -481,6 +634,9 @@ class AutopilotController:
             ff_term=ff_term,
             drive_state=fsm_out.drive_state,
             corner_phase=active_phase,
+            speed_state=active_speed_state,
+            upcoming_turn_label=upcoming_label,
+            turn_memory_active=tm_decision.executing,
         )
 
     def _apply_turn_commitment(

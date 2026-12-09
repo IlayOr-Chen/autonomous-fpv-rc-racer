@@ -124,7 +124,7 @@ def evaluate_single_video(
                 h, w = pkt.frame.shape[:2]
                 resolution = f"{w}x{h}"
 
-            vision = pipeline.process(pkt.frame)
+            vision = pipeline.process(pkt.frame, dt=frame_dt)
             latencies_ms.append(vision.processing_ms)
 
             if vision.tracking.detected:
@@ -158,6 +158,9 @@ def evaluate_single_video(
                     show_debug_mask=True,
                     drive_state=cmd.drive_state,
                     corner_phase=cmd.corner_phase,
+                    speed_state=cmd.speed_state,
+                    upcoming_turn_label=cmd.upcoming_turn_label,
+                    turn_memory_active=cmd.turn_memory_active,
                 )
                 if need_save:
                     out_path = output_dir / f"{video_path.stem}_f{frame_count:04d}.jpg"
