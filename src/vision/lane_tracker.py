@@ -103,25 +103,12 @@ class BottomUpLaneTracker:
         pre: PreprocessOutput,
         frame_width: int,
         camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
+        drivable_corridor_mask: Optional[np.ndarray] = None,
     ) -> LaneTrackingResult:
-        """Detect discrete center dashes and chain them bottom-up from closest upward.
+        """Detect unoccluded Near-PID center dashes inside drivable_corridor_mask and chain bottom-up.
 
-        Description:
-            Filters connected components in the active near-to-mid ROI to
-            retain only genuine dashed center markings, selects the bottom-most
-            active-lane anchor dash P_0, chains consecutive upward dashes
-            P_0 -> P_1 -> ... -> P_k inside strict distance and cone bounds,
-            and returns clean dash points and bright-yellow trajectory points
-            with NO hallucinated solid road borders.
-
-        Args:
-            pre (PreprocessOutput): Output of ``ColorAgnosticPreprocessor``.
-            frame_width (int): Full frame width in pixels.
-            camera_center_offset_pct (float): Calibrated camera center offset in
-                percent of frame width (default 0.0%).
-
-        Returns:
-            LaneTrackingResult: Chained dashed-line trajectory and confidence.
+        input: pre (PreprocessOutput), frame_width (int), camera_center_offset_pct (float), drivable_corridor_mask (Optional[np.ndarray])
+        output: LaneTrackingResult with chained center dashes strictly gated by opaque wall mask and Near-PID zone
         """
         marking_mask = pre.marking_mask
         road_mask = pre.road_mask
@@ -141,8 +128,14 @@ class BottomUpLaneTracker:
             scale_x=scale_x,
             scale_y=scale_y,
         )
+        # Apply opaque solid-border occlusion mask strictly BEFORE dash extraction
+        if drivable_corridor_mask is not None and drivable_corridor_mask.shape[:2] == marking_mask.shape[:2]:
+            dash_source_mask = cv2.bitwise_and(marking_mask, drivable_corridor_mask)
+        else:
+            dash_source_mask = marking_mask
+
         dash_blobs = self._extract_dash_blobs(
-            marking_mask=marking_mask,
+            marking_mask=dash_source_mask,
             road_mask=road_mask,
             active_top_y=active_top_y,
             active_h=active_h,
@@ -207,14 +200,34 @@ class BottomUpLaneTracker:
             scale_y=scale_y,
             camera_center_offset_pct=camera_center_offset_pct,
         )
+        # Strict Near-PID Zone Gate: anchor dash MUST lie in lower NEAR_PID_ZONE_RATIO of ROI
+        near_pid_y_min_work = float(roi_h) * (1.0 - settings.NEAR_PID_ZONE_RATIO)
+        has_near_pid_anchor = bool(chain) and (chain[0].cy >= near_pid_y_min_work)
         min_single_confirm_area = float(
             settings.DASH_MIN_AREA_PX * settings.DASH_SOLIDITY_MIN_AREA_FACTOR
         )
-        if not chain or (
+        if not chain or not has_near_pid_anchor or (
             len(chain) < settings.MIN_POINTS_FOR_SLOPE
             and self._last_chain_len < settings.MIN_POINTS_FOR_SLOPE
             and chain[0].area < min_single_confirm_area
         ):
+            if not has_near_pid_anchor:
+                # Far-only dashes outside Near-PID zone are strictly rejected (clear chain completely)
+                self._last_chain_len = 0
+                return LaneTrackingResult(
+                    detected=False,
+                    using_turn_memory=False,
+                    confidence=0.0,
+                    center_points=[],
+                    left_boundary=[],
+                    right_boundary=[],
+                    dashed_points=[],
+                    observations=[],
+                    near_border_proximity=0.0,
+                    last_known_lane_side=self._last_known_lane_side,
+                    rejected_border_contours=rejected_borders,
+                    near_dashed_valid=False,
+                )
             fallback = self._build_turn_memory_fallback(frame_width)
             fallback.rejected_border_contours = rejected_borders
             return fallback
@@ -321,6 +334,7 @@ class BottomUpLaneTracker:
             near_border_proximity=near_border_proximity,
             last_known_lane_side=self._last_known_lane_side,
             rejected_border_contours=rejected_borders,
+            near_dashed_valid=True,
         )
 
     @staticmethod

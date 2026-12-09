@@ -112,6 +112,7 @@ class LaneTrackingResult:
     near_border_proximity: float = 0.0
     last_known_lane_side: float = 0.0
     rejected_border_contours: List[np.ndarray] = field(default_factory=list)
+    near_dashed_valid: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,9 +192,9 @@ class SlopeAnalysis:
 
 @dataclass(frozen=True)
 class RoadBoundaryObservation:
-    """Structured telemetry describing the nearest visible solid outer road border.
+    """Structured telemetry describing detected solid road borders and opaque wall occlusion.
 
-    input: boundary_visible (bool), boundary_side (str), boundary_x_norm (float), boundary_slope (float), boundary_margin (float), guardrail_polylines (List[List[Tuple[int, int]]])
+    input: boundary_visible (bool), boundary_side (str), boundary_x_norm (float), boundary_slope (float), boundary_margin (float), guardrail_polylines (List[List[Tuple[int, int]]]), drivable_corridor_mask (Optional[np.ndarray]), front_wall_distance_norm (float), open_corridor_bias (float), left_border_x_norm (Optional[float]), right_border_x_norm (Optional[float])
     output: immutable RoadBoundaryObservation dataclass
     """
 
@@ -203,6 +204,11 @@ class RoadBoundaryObservation:
     boundary_slope: float = 0.0
     boundary_margin: float = settings.BOUNDARY_DEFAULT_MARGIN
     guardrail_polylines: List[List[Tuple[int, int]]] = field(default_factory=list)
+    drivable_corridor_mask: Optional[np.ndarray] = None
+    front_wall_distance_norm: float = settings.BOUNDARY_DEFAULT_MARGIN
+    open_corridor_bias: float = 0.0
+    left_border_x_norm: Optional[float] = None
+    right_border_x_norm: Optional[float] = None
 
 
 @dataclass
@@ -249,6 +255,48 @@ class VisionResult:
             self.tracking.detected
             and len(self.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
         )
+
+    @property
+    def near_dashed_valid(self) -> bool:
+        """Return True only when a valid unoccluded dash chain starts inside the Near-PID zone.
+
+        input: none
+        output: boolean Near-PID dashed tracking validity flag
+        """
+        if self.tracking.near_dashed_valid:
+            return True
+        if not self.tracking.detected or not self.tracking.dashed_points:
+            return False
+        roi_h = max(1, self.frame_height - self.roi_y_start)
+        near_y_min = float(self.roi_y_start) + float(roi_h) * (1.0 - settings.NEAR_PID_ZONE_RATIO)
+        return float(self.tracking.dashed_points[0][1]) >= near_y_min
+
+    @property
+    def drivable_corridor_mask(self) -> Optional[np.ndarray]:
+        """Return the binary opaque-wall visibility mask (255 = unblocked corridor, 0 = blocked).
+
+        input: none
+        output: optional uint8 ROI drivable corridor mask array
+        """
+        return self.boundary.drivable_corridor_mask
+
+    @property
+    def front_wall_distance_norm(self) -> float:
+        """Return normalized distance [0.0, 1.0] to the closest solid wall directly ahead.
+
+        input: none
+        output: normalized distance float (0.0 at bumper, 1.0 clear ahead)
+        """
+        return self.boundary.front_wall_distance_norm
+
+    @property
+    def open_corridor_bias(self) -> float:
+        """Return signed open-space bias [-1.0, +1.0] inside drivable_corridor_mask (<0 left, >0 right).
+
+        input: none
+        output: signed open drivable area bias float
+        """
+        return self.boundary.open_corridor_bias
 
     @property
     def boundary_visible(self) -> bool:

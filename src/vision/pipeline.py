@@ -112,15 +112,18 @@ class ColorAgnosticVisionPipeline:
         step_dt = float(dt) if dt is not None else settings.SIM_DT_SEC
 
         pre = self._preprocessor.process(frame_bgr)
-        raw_tracking = self._tracker.track(
-            pre=pre,
-            frame_width=width,
-            camera_center_offset_pct=self._profile.camera_center_offset_pct,
-        )
+        # 1. Detect solid outer road borders FIRST and build opaque-wall occlusion mask
         boundary = RoadBoundaryObserver.observe(
             pre=pre,
             frame_width=width,
             camera_center_offset_pct=self._profile.camera_center_offset_pct,
+        )
+        # 2. Extract and chain dashes strictly INSIDE the unblocked drivable corridor & Near-PID zone
+        raw_tracking = self._tracker.track(
+            pre=pre,
+            frame_width=width,
+            camera_center_offset_pct=self._profile.camera_center_offset_pct,
+            drivable_corridor_mask=boundary.drivable_corridor_mask,
         )
         raw_slope = SlopeAnalyzer.analyze(
             tracking=raw_tracking,
@@ -134,7 +137,7 @@ class ColorAgnosticVisionPipeline:
             slope=raw_slope,
             dt=step_dt,
         )
-        debug_mask = self._build_debug_mask(pre)
+        debug_mask = self._build_debug_mask(pre, boundary.drivable_corridor_mask)
         elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
 
         return VisionResult(
@@ -152,19 +155,14 @@ class ColorAgnosticVisionPipeline:
         )
 
     @staticmethod
-    def _build_debug_mask(pre: PreprocessOutput) -> np.ndarray:
-        """Compose a color-coded BGR debug visualization of what CV sees in the ROI.
+    def _build_debug_mask(
+        pre: PreprocessOutput,
+        drivable_corridor_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Compose a color-coded BGR debug visualization including the wall-blocked crimson zone.
 
-        Description:
-            Renders the isolated road-mat surface in deep slate blue, Sobel/Canny
-            edges in subtle teal, and extracted lane markings in bright cyan-white
-            so engineers can diagnose thresholding in real time.
-
-        Args:
-            pre (PreprocessOutput): Intermediate preprocessing masks.
-
-        Returns:
-            np.ndarray: Colorized BGR debug image matching ROI dimensions.
+        input: pre (PreprocessOutput), drivable_corridor_mask (Optional[np.ndarray])
+        output: colorized BGR debug image matching ROI dimensions
         """
         roi_h, roi_w = pre.marking_mask.shape[:2]
         debug_bgr = np.zeros((roi_h, roi_w, settings.BGR_CHANNEL_COUNT), dtype=np.uint8)
@@ -176,6 +174,14 @@ class ColorAgnosticVisionPipeline:
         # Subtle teal for Sobel/Canny edges inside ROI
         edge_bool = (pre.edge_mask > 0) & road_bool
         debug_bgr[edge_bool] = settings.COLOR_DEBUG_EDGE_BGR
+
+        # Shade occluded zone behind solid road borders in crimson so wall blocking is unmistakable
+        if (
+            drivable_corridor_mask is not None
+            and drivable_corridor_mask.shape[:2] == (roi_h, roi_w)
+        ):
+            blocked_bool = drivable_corridor_mask == 0
+            debug_bgr[blocked_bool] = settings.COLOR_DEBUG_BLOCKED_BGR
 
         # Bright cyan-white for final extracted lane markings
         mark_bool = pre.marking_mask > 0

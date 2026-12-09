@@ -527,7 +527,7 @@ class AutopilotController:
             else vision.bend_metric
         )
 
-        # 3. Preview-based adaptive longitudinal speed (early high-speed braking + safe corner cap)
+        # 3. Preview-based adaptive longitudinal speed (early high-speed braking + front-wall caution)
         steer_demand_ratio = min(
             1.0,
             abs(hybrid_out.wheel_pct - settings.WHEEL_PERCENT_CENTER)
@@ -538,6 +538,10 @@ class AutopilotController:
             settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
             settings.DRIVE_STATE_REACQUIRE,
         )
+        front_wall_close = (
+            vision.boundary_visible
+            and vision.front_wall_distance_norm < settings.FRONT_WALL_SLOWDOWN_DIST_NORM
+        )
         raw_speed_pct, speed_phase, speed_state = self._speed.compute_preview_speed(
             near_error=vision.e_near,
             far_error=vision.e_far,
@@ -546,7 +550,7 @@ class AutopilotController:
             confidence=vision.confidence,
             dt=safe_dt,
             curvature=curv,
-            lane_detected=vision.tracking.detected,
+            lane_detected=vision.near_dashed_valid,
             using_turn_memory=vision.tracking.using_turn_memory or tm_decision.executing,
             slope_rate=slope_rate,
             near_slope=comp_near_slope,
@@ -555,9 +559,14 @@ class AutopilotController:
             missed_time_sec=vision.missed_time_sec,
             in_recovery=in_recovery_now,
             num_dashes=num_dashes,
-            turn_queued=(tm_decision.upcoming_turn is not None),
+            turn_queued=(tm_decision.upcoming_turn is not None) or front_wall_close,
             turn_executing=tm_decision.executing,
         )
+        if front_wall_close and vision.near_dashed_valid:
+            raw_speed_pct = min(
+                raw_speed_pct,
+                max(self._profile.min_curve_speed_pct, settings.MAX_SAFE_CORNER_SPEED_PCT),
+            )
 
         # 4. Tier 2 BOUNDARY_GUIDED_TURN (remembered turn + solid border guardrail) vs Tier 1 DASHED_TRACK
         boundary_turn_active, tier2_wheel, tier2_speed, tier2_dir = (
@@ -593,7 +602,7 @@ class AutopilotController:
             abs(comp_near_slope) >= settings.FULL_LOCK_SHARP_SLOPE_RAD
         )
         is_calm_straight = (
-            vision.dashed_valid
+            vision.near_dashed_valid
             and not is_sharp_corner
             and self._committed_turn_dir == 0
             and abs(comp_near_slope) <= settings.STRAIGHT_LOCK_MAX_SLOPE_RAD
@@ -640,7 +649,7 @@ class AutopilotController:
             raw_wheel_pct=raw_wheel_pct,
             raw_speed_pct=raw_speed_pct,
             lateral_error=vision.cross_track_error,
-            lane_detected=vision.tracking.detected,
+            lane_detected=vision.near_dashed_valid,
             using_turn_memory=vision.tracking.using_turn_memory or holding_turn,
             near_border_proximity=vision.tracking.near_border_proximity,
             last_known_lane_side=effective_lane_side,
@@ -717,19 +726,54 @@ class AutopilotController:
         tm_speed_factor: float,
         base_speed_pct: float,
     ) -> tuple[bool, float, float, int]:
-        """Execute Tier-2 BOUNDARY_GUIDED_TURN combining remembered turn memory with solid border guardrail.
+        """Execute Priority-2 solid-border wall follow when no valid dashes exist in the Near-PID zone.
 
         input: vision (VisionResult), tm_executing (bool), tm_direction (int), tm_wheel_override (Optional[float]), tm_speed_factor (float), base_speed_pct (float)
         output: tuple of (active, wheel_pct, speed_pct, turn_direction)
         """
-        # Tier 2 activates ONLY when primary dashed tracking is lost/sparse (< 2 dashes)
-        if vision.dashed_valid:
+        # Priority 1 strictly owns control whenever valid dashes exist inside the Near-PID zone
+        if vision.near_dashed_valid and not tm_executing:
             return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
 
-        # Resolve authoritative turn direction: remembered turn > committed turn > inward away from wall
+        floor_spd = min(
+            settings.MAX_SAFE_CORNER_SPEED_PCT,
+            self._profile.min_curve_speed_pct
+            * min(tm_speed_factor, settings.BOUNDARY_TURN_SPEED_FACTOR),
+        )
+        safe_spd = min(
+            settings.MAX_SAFE_CORNER_SPEED_PCT,
+            max(base_speed_pct, floor_spd),
+        )
+
+        # Case 2A: Both LEFT and RIGHT solid borders visible with clear road ahead -> corridor centering
+        left_x = vision.boundary.left_border_x_norm
+        right_x = vision.boundary.right_border_x_norm
+        front_dist = vision.front_wall_distance_norm
+        if (
+            vision.boundary_visible
+            and not tm_executing
+            and left_x is not None
+            and right_x is not None
+            and front_dist >= settings.FRONT_WALL_TURN_DIST_NORM
+        ):
+            corridor_mid = 0.5 * (left_x + right_x)
+            center_wheel = max(
+                settings.WHEEL_PERCENT_MIN,
+                min(
+                    settings.WHEEL_PERCENT_MAX,
+                    settings.WHEEL_PERCENT_CENTER
+                    + settings.CORRIDOR_CENTER_STEER_GAIN_PCT * corridor_mid,
+                ),
+            )
+            mid_dir = 1 if corridor_mid > 0.0 else (-1 if corridor_mid < 0.0 else 0)
+            return (True, center_wheel, safe_spd, mid_dir)
+
+        # Case 2B: Single solid border or front-crossing hairpin wall -> steer decisively toward open road
         turn_dir = tm_direction if tm_direction != 0 else self._committed_turn_dir
         if turn_dir == 0 and vision.boundary_visible:
-            if vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
+            if abs(vision.open_corridor_bias) >= settings.WALL_OPEN_BIAS_THRESHOLD:
+                turn_dir = 1 if vision.open_corridor_bias > 0.0 else -1
+            elif vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
                 turn_dir = 1
             elif vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT:
                 turn_dir = -1
@@ -740,22 +784,22 @@ class AutopilotController:
         if not should_engage or turn_dir == 0:
             return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
 
-        # Compute decisive guardrail steering strictly in turn_dir (NEVER flips opposite!)
-        tight_margin = (
-            vision.boundary_visible
-            and vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
+        # Ramp decisively up to TRUE FULL LOCK (0% / 100%) as front wall distance or margin tightens
+        tight_wall = vision.boundary_visible and (
+            vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
+            or front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
         )
         if tm_executing and tm_wheel_override is not None:
             wheel_pct = tm_wheel_override
-        elif tight_margin:
+        elif tight_wall:
             wheel_pct = (
                 settings.WHEEL_PERCENT_MAX
                 if turn_dir > 0
                 else settings.WHEEL_PERCENT_MIN
             )
         else:
-            margin_val = (
-                vision.boundary_margin
+            clearance = (
+                min(vision.boundary_margin, front_dist)
                 if vision.boundary_visible
                 else settings.BOUNDARY_DEFAULT_MARGIN
             )
@@ -763,7 +807,7 @@ class AutopilotController:
                 0.0,
                 min(
                     1.0,
-                    (settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM - margin_val)
+                    (settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM - clearance)
                     / max(settings.EPSILON_SAFE_DIV, settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM),
                 ),
             )
@@ -779,14 +823,6 @@ class AutopilotController:
                 ),
             )
 
-        floor_spd = min(
-            settings.MAX_SAFE_CORNER_SPEED_PCT,
-            self._profile.min_curve_speed_pct * min(tm_speed_factor, settings.BOUNDARY_TURN_SPEED_FACTOR),
-        )
-        safe_spd = min(
-            settings.MAX_SAFE_CORNER_SPEED_PCT,
-            max(base_speed_pct, floor_spd),
-        )
         return (True, wheel_pct, safe_spd, turn_dir)
 
     def _compute_chain_tip_x_norm(self, vision: VisionResult) -> float:

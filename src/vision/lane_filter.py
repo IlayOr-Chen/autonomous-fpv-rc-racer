@@ -300,6 +300,7 @@ class TemporalLaneFilter:
             near_border_proximity=tracking.near_border_proximity,
             last_known_lane_side=tracking.last_known_lane_side,
             rejected_border_contours=tracking.rejected_border_contours,
+            near_dashed_valid=tracking.near_dashed_valid,
         )
 
     @staticmethod

@@ -1722,3 +1722,70 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         )
         cmd_outlier = autopilot.compute_command(outlier_vision, dt=0.033)
         assert 47.0 <= cmd_outlier.wheel_pct <= 53.0
+
+    @pytest.mark.parametrize("open_side", ["open_right", "open_left"])
+    def test_hairpin_front_wall_follow_commands_full_lock_toward_open_corridor(
+        self,
+        open_side: str,
+    ) -> None:
+        """Verify approaching a front-crossing solid wall commands strong/full lock toward the open road.
+
+        input: open_side (str 'open_right' or 'open_left')
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        bias = 0.58 if open_side == "open_right" else -0.58
+        wall_side = (
+            settings.BOUNDARY_SIDE_LEFT
+            if open_side == "open_right"
+            else settings.BOUNDARY_SIDE_RIGHT
+        )
+
+        hairpin_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=215.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+                near_dashed_valid=False,
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 372),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=wall_side,
+                boundary_x_norm=0.05 if open_side == "open_left" else -0.05,
+                boundary_slope=0.65 if open_side == "open_right" else -0.65,
+                boundary_margin=0.22,
+                front_wall_distance_norm=0.24,
+                open_corridor_bias=bias,
+            ),
+        )
+
+        cmd = autopilot.compute_command(hairpin_vision, dt=0.033)
+        assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
+        assert cmd.allow_reverse is False
+        assert cmd.speed_pct <= settings.MAX_SAFE_CORNER_SPEED_PCT + 0.5
+        if open_side == "open_right":
+            assert cmd.wheel_pct >= 95.0
+        else:
+            assert cmd.wheel_pct <= 5.0

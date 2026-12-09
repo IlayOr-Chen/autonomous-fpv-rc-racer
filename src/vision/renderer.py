@@ -729,7 +729,7 @@ class TeslaOverlayRenderer:
 
         age_part = f"   Age: {frame_age_ms:4.1f} ms" if frame_age_ms is not None else ""
         wall_text = (
-            f"Wall: {vision.boundary_side} (m={vision.boundary_margin:.2f})"
+            f"Wall: {vision.boundary_side} (m={vision.boundary_margin:.2f}, d={vision.front_wall_distance_norm:.2f})"
             if vision.boundary_visible
             else "Wall: NONE"
         )

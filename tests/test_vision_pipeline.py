@@ -724,3 +724,62 @@ class TestTeslaOverlayRenderer:
         assert settings.MIN_ROI_TOP_RATIO <= res.roi_horizon_ratio <= settings.MAX_ROI_TOP_RATIO
         assert 0 < res.cutoff_row_y < res.frame_height
         assert res.dash_samples >= 2
+
+    @pytest.mark.parametrize("is_dark", [False, True], ids=["white_mat", "dark_asphalt"])
+    def test_opaque_solid_wall_occludes_all_dashes_beyond_border(
+        self,
+        is_dark: bool,
+    ) -> None:
+        """Verify solid border acts as an opaque wall erasing all fake dashes located beyond/above it.
+
+        input: is_dark (bool) selecting White Mat or Dark Asphalt synthetic track
+        output: None
+        """
+        road_bgr = (42, 42, 42) if is_dark else (228, 228, 228)
+        line_bgr = (242, 242, 242) if is_dark else (18, 18, 18)
+        frame = np.full((480, 640, 3), road_bgr, dtype=np.uint8)
+        # Classroom header above horizon
+        frame[:250, :] = (110, 108, 105)
+        # Solid front-crossing hairpin wall across the road at y=395..407
+        cv2.line(frame, (30, 405), (610, 392), line_bgr, 12)
+        # Fake dashes placed BEYOND/ABOVE the solid wall (must be 100% erased by drivable_corridor_mask!)
+        for dy in (355, 322, 294):
+            cv2.rectangle(frame, (312, dy - 10), (328, dy + 10), line_bgr, -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+
+        assert vision.boundary_visible is True
+        assert vision.drivable_corridor_mask is not None
+        assert vision.front_wall_distance_norm < 0.70
+        assert vision.near_dashed_valid is False
+        assert len(vision.tracking.dashed_points) == 0
+
+    def test_near_pid_gate_rejects_far_only_dashes_and_activates_wall_follow(self) -> None:
+        """Verify far-only dashes outside Near-PID zone are rejected and trigger BOUNDARY_GUIDED_TURN.
+
+        input: none
+        output: None
+        """
+        from src.control import AutopilotController
+
+        frame = np.full((480, 640, 3), (228, 228, 228), dtype=np.uint8)
+        frame[:250, :] = (115, 112, 108)
+        # Clear solid left and right outer road borders in the lower ROI
+        cv2.line(frame, (95, 479), (195, 275), (20, 20, 20), 10)
+        cv2.line(frame, (545, 479), (445, 275), (20, 20, 20), 10)
+        # Place dashes ONLY in the far upper ROI (y=282..330, strictly above bottom 54% Near-PID zone y>=363)
+        cv2.rectangle(frame, (360, 286), (374, 304), (20, 20, 20), -1)
+        cv2.rectangle(frame, (375, 318), (389, 336), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+        assert vision.near_dashed_valid is False
+        assert len(vision.tracking.dashed_points) == 0
+        assert vision.boundary_visible is True
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        cmd = autopilot.compute_command(vision, dt=0.033)
+        assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
+        assert cmd.allow_reverse is False
+        assert cmd.speed_pct > 0.0
