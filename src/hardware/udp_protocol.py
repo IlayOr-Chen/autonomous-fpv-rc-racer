@@ -167,15 +167,15 @@ class UDPProtocol:
                 settings.THROTTLE_BYTE_MAX_FWD,
             )
 
-        # Manual reverse branch: map [-100, 0) -> [THROTTLE_BYTE_MAX_REV, THROTTLE_BYTE_STOP - 1]
+        # Reverse branch: map (-0, -100] -> [THROTTLE_BYTE_MIN_REV, THROTTLE_BYTE_MAX_REV]
+        # overcoming static motor friction immediately (symmetric with forward mapping)
         rev_ratio = abs(clamped) / abs(settings.SPEED_PERCENT_MIN_REVERSE)
-        max_rev_start = settings.THROTTLE_BYTE_STOP - 1
-        rev_span = max_rev_start - settings.THROTTLE_BYTE_MAX_REV
-        raw_byte = int(round(max_rev_start - rev_ratio * rev_span))
+        rev_span = settings.THROTTLE_BYTE_MIN_REV - settings.THROTTLE_BYTE_MAX_REV
+        raw_byte = int(round(settings.THROTTLE_BYTE_MIN_REV - rev_ratio * rev_span))
         return cls.clamp_int(
             raw_byte,
             settings.THROTTLE_BYTE_MAX_REV,
-            max_rev_start,
+            settings.THROTTLE_BYTE_MIN_REV,
         )
 
     @classmethod

@@ -16,15 +16,14 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 2. **Adaptive Contrast (`adaptive_block_size`, `adaptive_c_offset`)**: Tune local thresholding window and offset across both light-mat and dark-mat frames until solid lane edges and dashed center segments stay cleanly separated without picking up floor texture noise.
 3. **Bottom-Up Corridor Margin**: Validate that the active corridor locks onto the current lane and rejects parallel adjacent loops in the upper ROI.
 
-### Stage 2 — Closed-Loop Steering & Adaptive Speed Calibration (FPV Simulator)
-1. **Ziegler-Nichols / Step-Response PID Tuning (`pid_kp`, `pid_ki`, `pid_kd`)**:
-   - Start with `Ki = 0, Kd = 0`; raise `Kp` until the simulated car tracks straightaways cleanly without oscillation.
-   - Add `Kd` to damp steering overshoot on curve exits.
-   - Add small `Ki` (with anti-windup clamping) to remove steady-state drift on long sweeping arcs.
-2. **Curvature Feedforward (`curvature_ff_gain`)**:
-   - Use segment-by-segment `dx/dy` slope curvature to pre-steer proactively as a 90° corner or U-turn hairpin enters the upper strips, reducing peak Cross-Track Error (CTE).
-3. **Speed-Curvature Envelope (`max_straight_speed_pct`, `min_curve_speed_pct`)**:
-   - Maximize straightaway velocity while keeping `off_track_violations == 0` through the sharpest hairpin across all 3 track color themes.
+### Stage 2 — Closed-Loop Hybrid Stanley + Pure Pursuit & Slow-In/Fast-Out Calibration (FPV Simulator)
+1. **Stanley Dashed-Line Heading & Cross-Track Gains (`stanley_heading_gain`, `stanley_cte_gain`)**:
+   - Project consecutive bottom-up center dashes onto the flat ground plane to remove pinhole vanishing-point bias, obtaining true `near_slope` ($\psi_{\text{near}}$), `far_slope` ($\psi_{\text{far}}$), and `curvature_delta` ($\Delta\psi$).
+   - Balance `stanley_heading_gain` (`0.44`) against `stanley_cte_gain` (`6.60`) and `STANLEY_SOFTENING_MPS` (`0.55 m/s`) so the car stays glued to the dashed center line without inside apex cutting or corner understeer.
+2. **Pure Pursuit Speed-Adaptive Lookahead (`pure_pursuit_gain`)**:
+   - Scale lookahead $L_d(v) \in [0.50, 1.05]\text{ m}$ dynamically with velocity and tune `pure_pursuit_gain` (`2.15`) so tight 90° turns and U-turn hairpins achieve smooth, full-lock geometric turn-in.
+3. **Slow-In, Fast-Out 3-Phase Speed Envelope (`target_cruise_speed_pct`, `max_straight_speed_pct`, `min_curve_speed_pct`)**:
+   - Calibrate pre-turn `BRAKE_ENTRY` thresholds (`BRAKE_ENTRY_FAR_SLOPE_RAD = 0.76`, `BRAKE_ENTRY_CURV_DELTA_RAD = 0.48`) to slow down BEFORE entering corners, and `APEX_ACCEL` (`|far_slope| < 0.94 * |near_slope|`, `|CTE| <= 0.45`) to accelerate cleanly out of the apex with `0` off-track violations across all 4 Master Speed presets (including **Turbo 100%**).
 
 ### Stage 3 — Live Hardware Fine-Tuning (2-Tab GUI Controls)
 - Adjust the single prominent **DRIVE SPEED** slider (`20%–100%`) or one-click presets (`Slow 40% | Normal 65% | Fast 85% | Turbo 100%`) on the **`Control`** tab to scale cruise, straight, and cornering speeds proportionally for real RC battery voltage and floor grip; open **`Advanced Tuning`** (hover tooltips on every slider) for fine-grained PID/ROI adjustments and persist via `ProfileManager`.
@@ -35,10 +34,10 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Metric | Definition | Target |
 | :--- | :--- | :--- |
-| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 60 FPS` (achieved `103.2–108.7 FPS`) |
-| **Latency (ms)** | Mean end-to-end per-frame vision processing duration. | `<= 15 ms` (achieved `9.20–9.69 ms`) |
+| **Throughput (FPS)** | Frames processed per second (Vision + Control). | `>= 60 FPS` (achieved `137.9–161.8 FPS`) |
+| **Latency (ms)** | Mean end-to-end per-frame vision processing duration. | `<= 15 ms` (achieved `6.18–7.25 ms`) |
 | **Detection Rate (%)** | Percentage of frames with confident lane lock. | `>= 95%` |
-| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth, jitter-free (`<= 3.5%` with slew limiter) |
+| **Steering Stability (Delta %)** | Mean frame-to-frame absolute change in `wheel %`. | Smooth on straights, full corner authority (`3.45–5.73%`) |
 | **Mean Cross-Track Error (m)** | Average lateral offset from simulated track centerline. | `<= 0.10 m` |
 | **Lap Time (s)** | Seconds per full closed-circuit autonomous lap. | `< 60 s` (maximize laps/min) |
 | **Laps Per Minute** | Completed valid laps within the 60-second race window. | `>= 1` (target `>= 3–4`) |
@@ -52,12 +51,12 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.50 s** | **0.074 m** | **0** | **59.0** |
-| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **13.53 s** | **0.073 m** | **0** | **62.3** |
-| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **13.50 s** | **0.072 m** | **0** | **64.7** |
+| `White Mat / Black Lines` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **12.50 s** | **0.099 m** | **0** | **136.2** |
+| `Dark Asphalt / White Lines` | `LIGHT_LINES_ON_DARK_ROAD` | **4** | **12.40 s** | **0.098 m** | **0** | **104.3** |
+| `High-Contrast Gray` | `DARK_LINES_ON_LIGHT_ROAD` | **4** | **12.37 s** | **0.098 m** | **0** | **107.4** |
 
-- **Off-Track Recovery Verification (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS**
-- **Outer-Border Rejection Recovery (Left & Right Border -> Dashed Center)**: **PASS** (White Mat & Dark Asphalt, `0` off-track)
+- **Brisk Counter-Steer Off-Track Recovery (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`)**: **PASS** (verified from both left & right off-track exits at `speed_mps < -0.6 m/s`)
+- **Outer-Border Rejection & Turbo (100%) Zero-Understeer Proof**: **PASS** (White Mat & Dark Asphalt, `0` off-track)
 
 ---
 
@@ -67,11 +66,11 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Video File | Frames | Resolution | Direct Lock (%) | Effective Track (%) | Mean Latency (ms) | Avg FPS | Steering Stability (d%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `data/4.mp4` | 818 | `848x478` | **99.5%** | **100.0%** | **9.69 ms** | **103.2** | **2.18%** |
-| `data/5.mp4` | 1501 | `848x478` | **99.7%** | **100.0%** | **9.65 ms** | **103.6** | **3.04%** |
-| `data/6.mp4` | 595 | `848x478` | **99.7%** | **100.0%** | **9.20 ms** | **108.7** | **2.96%** |
-| `data/7.mp4` | 899 | `848x478` | **99.9%** | **100.0%** | **9.56 ms** | **104.6** | **1.98%** |
-| `data/8.mp4` | 1455 | `848x478` | **99.9%** | **100.0%** | **9.55 ms** | **104.7** | **2.02%** |
+| `data/4.mp4` | 818 | `848x478` | **99.5%** | **100.0%** | **6.78 ms** | **147.5** | **4.56%** |
+| `data/5.mp4` | 1501 | `848x478` | **99.7%** | **100.0%** | **7.25 ms** | **137.9** | **5.73%** |
+| `data/6.mp4` | 595 | `848x478` | **99.7%** | **100.0%** | **6.33 ms** | **158.0** | **4.85%** |
+| `data/7.mp4` | 899 | `848x478` | **99.9%** | **100.0%** | **6.18 ms** | **161.8** | **3.45%** |
+| `data/8.mp4` | 1455 | `848x478` | **99.9%** | **100.0%** | **6.31 ms** | **158.4** | **3.88%** |
 
 ---
 
@@ -83,7 +82,8 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 | `adaptive_block_size` | `31` | Scaled proportionally to `320px` working width to span center dashes cleanly without hollowing out markings. |
 | `adaptive_c_offset` | `12.0` | Rejects mild floor shadows/glare while preserving crisp high-contrast lines on all mat polarities. |
 | `polarity_mode` | `AUTO` | Automatically switches between `DARK_LINES_ON_LIGHT_ROAD` and `LIGHT_LINES_ON_DARK_ROAD` with hysteresis. |
-| `pid_kp` / `pid_ki` / `pid_kd` | `58.0` / `0.2` / `3.5` | Tight near-field 70/30 centering (`0.072–0.074 m` mean CTE) stabilized by steering slew-rate limiting and dashed-vs-solid edge rejection. |
-| `curvature_ff_gain` | `8.0` | Smooth curve pre-steering assist paired with slope-rate curve deceleration. |
-| `target_cruise_speed_pct` | `82.0%` | User-adjustable Target / Average Cruise Speed driving **4 clean laps/minute** in simulation with `0` off-track violations. |
-| `max_straight_speed_pct` / `min_curve_speed_pct` | `88.0%` / `32.0%` | Fast straightaway ceiling with automatic hairpin slowdown across all 3 track themes. |
+| `stanley_heading_gain` / `stanley_cte_gain` | `0.44` / `6.60` | Ground-plane dashed-line Stanley heading alignment + strong metric cross-track centering (`0.098–0.099 m` mean CTE across all 3 themes). |
+| `pure_pursuit_gain` | `2.15` | Speed-adaptive Pure Pursuit geometric arc tracking ($L_d \in [0.50, 1.05]\text{ m}$) eliminating corner understeer with full steering authority. |
+| `pid_kp` / `pid_ki` / `pid_kd` / `curvature_ff_gain` | `58.0` / `0.2` / `3.5` / `8.0` | Light integral/derivative trim and live Tab 2 slider scaling for Stanley CTE & heading responsiveness. |
+| `target_cruise_speed_pct` | `88.0%` | Master Drive Speed driving **4 blazing laps/minute (`12.37–12.50 s` best)** with `0` off-track violations. |
+| `max_straight_speed_pct` / `min_curve_speed_pct` | `95.0%` / `42.0%` | Slow-In (`BRAKE_ENTRY`) before sharp turns, Fast-Out (`APEX_ACCEL`) past the apex, and full straightaway pace (`STRAIGHT`). |

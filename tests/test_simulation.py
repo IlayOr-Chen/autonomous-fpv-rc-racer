@@ -9,8 +9,9 @@ Description:
 
 import pytest
 
-from src.config import ProfileManager, settings
+from src.config import ProfileManager, TunableProfile, settings
 from src.control import AutopilotController
+from src.gui.widgets import compute_master_scaled_speeds
 from src.hardware import CarInterface
 from src.simulation import (
     CarKinematics,
@@ -326,3 +327,131 @@ class TestSimCarInterfaceAndAutonomousLaps:
         final_mean_cte = abs(sum(ctes[-20:]) / 20.0)
         assert final_mean_cte < 0.16
         assert snap.state.off_track_violations == 0
+
+    @pytest.mark.parametrize("exit_side", [-1.0, 1.0], ids=["left_off_track", "right_off_track"])
+    def test_brisk_counter_steer_reverse_recovery_from_both_sides(
+        self,
+        exit_side: float,
+    ) -> None:
+        """Verify fast counter-steer reverse recovery works from BOTH left and right exits.
+
+        Description:
+            Places the simulated RC car off-track on either the left or right
+            side angled outward, confirms ``RECOVERY_REVERSE`` achieves brisk
+            reverse speed (``speed_mps < -0.6 m/s``) while counter-steering in
+            the exact direction that swings the nose back onto the dashed center
+            line, and transitions cleanly back to ``NORMAL_DRIVE`` on-track.
+
+        Args:
+            exit_side (float): ``-1.0`` for left off-track exit, ``+1.0`` for right.
+
+        Returns:
+            None.
+        """
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+            auto_recovery_enabled=True,
+        )
+
+        sx, sy, syaw = sim.track.get_start_pose()
+        off_y = sy + exit_side * settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_RECOVERY_TEST_OFFSET_RATIO
+        yaw_tilt = exit_side * settings.SIM_RECOVERY_TEST_YAW_RAD
+
+        min_reverse_mps = 0.0
+        saw_correct_counter_steer = False
+        reentered_track = False
+        resumed_normal = False
+
+        with sim:
+            snap = sim.set_pose(
+                sx + settings.SIM_RECOVERY_TEST_START_X_M,
+                off_y,
+                syaw + yaw_tilt,
+            )
+            assert snap.state.is_off_track is True
+
+            for _ in range(settings.SIM_RECOVERY_TEST_MAX_STEPS):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=settings.SIM_DT_SEC,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                    current_speed_mps=snap.state.speed_mps,
+                )
+                if cmd.drive_state == settings.DRIVE_STATE_RECOVERY_REVERSE:
+                    assert cmd.corner_phase == settings.CORNER_PHASE_REVERSE_RECOVERY
+                    if exit_side > 0.0 and cmd.wheel_pct > settings.WHEEL_PERCENT_CENTER + 20.0:
+                        saw_correct_counter_steer = True
+                    if exit_side < 0.0 and cmd.wheel_pct < settings.WHEEL_PERCENT_CENTER - 20.0:
+                        saw_correct_counter_steer = True
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=settings.SIM_DT_SEC)
+                min_reverse_mps = min(min_reverse_mps, snap.state.speed_mps)
+
+                if min_reverse_mps < -0.5 and not snap.state.is_off_track:
+                    reentered_track = True
+                if reentered_track and cmd.drive_state == settings.DRIVE_STATE_NORMAL:
+                    resumed_normal = True
+                    break
+
+        assert min_reverse_mps < -0.6
+        assert saw_correct_counter_steer is True
+        assert reentered_track is True
+        assert resumed_normal is True
+
+    def test_turbo_master_speed_preset_completes_lap_zero_off_track(self) -> None:
+        """Verify Turbo (100%) Master Speed preset completes a fast lap with 0 off-track.
+
+        Description:
+            Configures the Hybrid Stanley + Pure Pursuit + Slow-In/Fast-Out
+            stack at the maximum ``Turbo (100%)`` Master Speed preset and proves
+            the car never understeers off-track through any 90-degree turn or
+            hairpin while completing a full lap rapidly.
+
+        Args:
+            None.
+
+        Returns:
+            None.
+        """
+        cruise, max_straight, min_curve = compute_master_scaled_speeds(100)
+        profile = TunableProfile(
+            target_cruise_speed_pct=cruise,
+            max_straight_speed_pct=max_straight,
+            min_curve_speed_pct=min_curve,
+        )
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+
+        dt = settings.SIM_DT_SEC
+        max_steps = int(round(30.0 / dt))
+        seen_phases = set()
+        with sim:
+            snap = sim.reset()
+            for _ in range(max_steps):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=dt,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                    current_speed_mps=snap.state.speed_mps,
+                )
+                seen_phases.add(cmd.corner_phase)
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=dt)
+                assert snap.state.off_track_violations == 0
+                if snap.state.laps_completed >= 1:
+                    break
+
+        assert snap.state.laps_completed >= 1
+        assert snap.state.elapsed_time_sec < 20.0
+        assert settings.CORNER_PHASE_STRAIGHT in seen_phases
+        assert settings.CORNER_PHASE_BRAKE_ENTRY in seen_phases
+        assert settings.CORNER_PHASE_APEX_ACCEL in seen_phases
