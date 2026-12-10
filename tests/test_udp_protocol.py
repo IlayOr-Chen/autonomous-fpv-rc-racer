@@ -463,3 +463,50 @@ class TestRCCarDriver:
             assert len(sock.sent) == 2
         finally:
             driver.disconnect()
+
+    def test_asymmetric_knee_steering_and_traction_motor_bounds(self) -> None:
+        """Verify two-stage asymmetric knee steering stays calm below 90% and unlocks hairpin lock past knee.
+
+        input: none
+        output: None
+        """
+        knee_kwargs = dict(
+            steering_normal_left=62,
+            steering_normal_right=64,
+            steering_max_left=127,
+            steering_max_right=96,
+            steering_knee_threshold=0.90,
+        )
+        # Exactly at 90% deflection (wheel 5% left / 95% right) -> hits normal spans (62 left / 64 right)
+        at_knee_left = UDPProtocol.wheel_pct_to_byte(5.0, **knee_kwargs)
+        at_knee_right = UDPProtocol.wheel_pct_to_byte(95.0, **knee_kwargs)
+        assert at_knee_left == settings.STEERING_BYTE_CENTER - 62
+        assert at_knee_right == settings.STEERING_BYTE_CENTER + 64
+
+        # Full lock (0% left / 100% right) jumps sharply past knee to asymmetric max bounds (127 / 96)
+        full_left = UDPProtocol.wheel_pct_to_byte(0.0, **knee_kwargs)
+        full_right = UDPProtocol.wheel_pct_to_byte(100.0, **knee_kwargs)
+        assert full_left == settings.STEERING_BYTE_CENTER - 127 == 0x01
+        assert full_right == settings.STEERING_BYTE_CENTER + 96 == 0xE0
+        assert (at_knee_left - full_left) == (127 - 62)
+        assert (full_right - at_knee_right) == (96 - 64)
+
+        # Full packet preserves valid XOR checksum and calibrated traction floor/cap (0x8E..0xA6)
+        pkt_full_left = UDPProtocol.build_packet(
+            0.0,
+            100.0,
+            throttle_min_move_fwd=settings.THROTTLE_BYTE_MIN_FWD,
+            throttle_max_fwd=settings.THROTTLE_BYTE_MAX_FWD,
+            **knee_kwargs,
+        )
+        assert UDPProtocol.validate_packet(
+            pkt_full_left,
+            steering_max_range=127,
+            throttle_max_fwd=settings.THROTTLE_BYTE_MAX_FWD,
+        )
+        s_b, t_b, a_b, c_b = UDPProtocol.decode_bytes(pkt_full_left)
+        assert s_b == 0x01
+        assert t_b == settings.THROTTLE_BYTE_MAX_FWD == 0xA6
+        assert c_b == (s_b ^ t_b ^ a_b)
+        assert UDPProtocol.speed_pct_to_byte(1.0) >= 0x8E
+        assert UDPProtocol.speed_pct_to_byte(0.0) == settings.THROTTLE_BYTE_STOP

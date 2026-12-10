@@ -80,6 +80,9 @@ class RoadBoundaryObserver:
         left_border_x_norm: Optional[float] = None
         right_border_x_norm: Optional[float] = None
         all_polylines: List[List[Tuple[int, int]]] = []
+        # Store (p_near, p_far, angle_rad, side) for collinear broken-border bridging
+        wall_segments: List[Tuple[Tuple[float, float], Tuple[float, float], float, str]] = []
+        asymmetric_fragments: List[Tuple[int, int, int, int, np.ndarray, str, Tuple[float, float], Tuple[float, float], float]] = []
 
         for cid in range(1, num_labels):
             bx = int(stats[cid, cv2.CC_STAT_LEFT])
@@ -96,16 +99,6 @@ class RoadBoundaryObserver:
             area_ratio = float(area) / roi_area
             approx_perim_ratio = (2.0 * float(bw + bh)) / float(max(1, roi_w))
 
-            # Select strictly continuous solid-border components (never discrete dashes)
-            is_solid = (
-                w_ratio > settings.DASH_MAX_WIDTH_RATIO
-                or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
-                or area_ratio > settings.DASH_MAX_AREA_RATIO
-                or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
-            )
-            if not is_solid:
-                continue
-
             by = by_rel + active_top_y
             y0 = max(0, by)
             y1 = min(roi_h, by + bh)
@@ -113,10 +106,7 @@ class RoadBoundaryObserver:
             if y1 <= y0 or x1 <= bx:
                 continue
 
-            comp_sub = labels[by_rel : by_rel + (y1 - y0), bx:x1] == cid
-            solid_wall_mask[y0:y1, bx:x1][comp_sub] = settings.BINARY_MASK_MAX_VAL
-
-            # Classify LEFT vs RIGHT border by drivable road-flank asymmetry
+            # Compute road-flank asymmetry first so glare-broken outer border fragments can be identified
             lx0 = max(0, bx - probe_px)
             lx1 = max(0, bx)
             rx0 = min(roi_w, bx + bw)
@@ -135,6 +125,7 @@ class RoadBoundaryObserver:
                 else 0.0
             )
             cx = float(centroids[cid, 0])
+            flank_asym = abs(right_road - left_road)
 
             if (right_road - left_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
                 side = settings.BOUNDARY_SIDE_LEFT
@@ -147,9 +138,32 @@ class RoadBoundaryObserver:
                     else settings.BOUNDARY_SIDE_RIGHT
                 )
 
+            # Select continuous solid-border components; hold strongly asymmetric smaller fragments for collinear bridging
+            is_solid = (
+                w_ratio > settings.DASH_MAX_WIDTH_RATIO
+                or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
+                or area_ratio > settings.DASH_MAX_AREA_RATIO
+                or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
+            )
+            comp_sub = labels[by_rel : by_rel + (y1 - y0), bx:x1] == cid
             work_pts = cls._sample_component_spine(comp_sub=comp_sub, bx=bx, by=by)
             if len(work_pts) < settings.MIN_POINTS_FOR_SLOPE:
                 continue
+
+            near_x, near_y = work_pts[0]
+            far_x, far_y = work_pts[-1]
+            dy_up = max(1.0, near_y - far_y)
+            slope_rad = math.atan2(far_x - near_x, dy_up)
+
+            if not is_solid:
+                if flank_asym >= settings.DASH_FLANK_MAX_ASYMMETRY:
+                    asymmetric_fragments.append(
+                        (bx, y0, x1, y1, comp_sub, side, (near_x, near_y), (far_x, far_y), slope_rad)
+                    )
+                continue
+
+            solid_wall_mask[y0:y1, bx:x1][comp_sub] = settings.BINARY_MASK_MAX_VAL
+            wall_segments.append(((near_x, near_y), (far_x, far_y), slope_rad, side))
 
             full_pts: List[Tuple[int, int]] = [
                 (
@@ -160,11 +174,7 @@ class RoadBoundaryObserver:
             ]
             all_polylines.append(full_pts)
 
-            near_x, near_y = work_pts[0]
-            far_x, far_y = work_pts[-1]
             x_norm = float(np.clip((near_x - cal_center_work) / half_roi_w, -1.0, 1.0))
-            dy_up = max(1.0, near_y - far_y)
-            slope_rad = math.atan2(far_x - near_x, dy_up)
 
             if side == settings.BOUNDARY_SIDE_LEFT:
                 margin = max(0.0, min(1.0, -x_norm))
@@ -179,6 +189,21 @@ class RoadBoundaryObserver:
 
             if best_candidate is None or margin < best_candidate[0]:
                 best_candidate = (margin, side, x_norm, slope_rad, float(area))
+
+        # Bridge small glare gaps between collinear solid borders and asymmetric edge fragments
+        if wall_segments or len(asymmetric_fragments) >= settings.MIN_POINTS_FOR_SLOPE:
+            bridged_any = cls._bridge_collinear_wall_gaps(
+                solid_wall_mask=solid_wall_mask,
+                wall_segments=wall_segments,
+                asymmetric_fragments=asymmetric_fragments,
+                roi_w=roi_w,
+            )
+            if bridged_any and best_candidate is None and asymmetric_fragments:
+                # Re-anchor best_candidate when glare split an entire border into collinear fragments
+                _, _, _, _, _, f_side, f_near, _, f_slope = asymmetric_fragments[0]
+                f_x_norm = float(np.clip((f_near[0] - cal_center_work) / half_roi_w, -1.0, 1.0))
+                f_margin = max(0.0, min(1.0, abs(f_x_norm)))
+                best_candidate = (f_margin, f_side, f_x_norm, f_slope, float(settings.BOUNDARY_MIN_AREA_PX))
 
         if best_candidate is None:
             return RoadBoundaryObservation(drivable_corridor_mask=full_open_mask)
@@ -203,6 +228,80 @@ class RoadBoundaryObserver:
             left_border_x_norm=left_border_x_norm,
             right_border_x_norm=right_border_x_norm,
         )
+
+    @staticmethod
+    def _bridge_collinear_wall_gaps(
+        solid_wall_mask: np.ndarray,
+        wall_segments: List[Tuple[Tuple[float, float], Tuple[float, float], float, str]],
+        asymmetric_fragments: List[
+            Tuple[int, int, int, int, np.ndarray, str, Tuple[float, float], Tuple[float, float], float]
+        ],
+        roi_w: int,
+    ) -> bool:
+        """Bridge small glare gaps between collinear solid borders and asymmetric edge fragments.
+
+        input: solid_wall_mask (np.ndarray uint8), wall_segments (list), asymmetric_fragments (list), roi_w (int)
+        output: True if any collinear border gap was bridged into solid_wall_mask
+        """
+        max_gap_px = max(
+            float(settings.BOUNDARY_GAP_BRIDGE_KERNEL_SIZE),
+            float(roi_w) * settings.BOUNDARY_COLLINEAR_MAX_GAP_RATIO,
+        )
+        max_angle_rad = math.radians(settings.BOUNDARY_COLLINEAR_MAX_ANGLE_DIFF_DEG)
+        all_segs: List[Tuple[Tuple[float, float], Tuple[float, float], float, str, int]] = [
+            (p0, p1, ang, sd, -1) for (p0, p1, ang, sd) in wall_segments
+        ]
+        for frag_idx, frag in enumerate(asymmetric_fragments):
+            _, _, _, _, _, f_side, f_near, f_far, f_ang = frag
+            all_segs.append((f_near, f_far, f_ang, f_side, frag_idx))
+
+        bridged = False
+        n_segs = len(all_segs)
+        for i in range(n_segs):
+            p0_a, p1_a, ang_a, side_a, frag_a = all_segs[i]
+            for j in range(i + 1, n_segs):
+                p0_b, p1_b, ang_b, side_b, frag_b = all_segs[j]
+                if side_a != side_b:
+                    continue
+                if abs(ang_a - ang_b) > max_angle_rad:
+                    continue
+                # Find closest endpoint pair between segment A and segment B
+                best_pair: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
+                best_dist = max_gap_px + 1.0
+                for ep_a in (p0_a, p1_a):
+                    for ep_b in (p0_b, p1_b):
+                        dist = math.hypot(ep_b[0] - ep_a[0], ep_b[1] - ep_a[1])
+                        if dist <= max_gap_px and dist < best_dist:
+                            best_dist = dist
+                            best_pair = (ep_a, ep_b)
+                if best_pair is None:
+                    continue
+                ep_a, ep_b = best_pair
+                # Verify connector vector aligns with the segments' shared direction
+                conn_dx = ep_b[0] - ep_a[0]
+                conn_dy = ep_a[1] - ep_b[1]
+                if conn_dy < 0.0:
+                    conn_dx = -conn_dx
+                    conn_dy = -conn_dy
+                conn_ang = math.atan2(conn_dx, max(1.0, conn_dy))
+                avg_ang = 0.5 * (ang_a + ang_b)
+                if abs(conn_ang - avg_ang) > max_angle_rad:
+                    continue
+
+                # Absorb bridged asymmetric fragments and draw connector stroke into solid_wall_mask
+                for f_idx in (frag_a, frag_b):
+                    if f_idx >= 0:
+                        fbx, fy0, fx1, fy1, fsub, _, _, _, _ = asymmetric_fragments[f_idx]
+                        solid_wall_mask[fy0:fy1, fbx:fx1][fsub] = settings.BINARY_MASK_MAX_VAL
+                cv2.line(
+                    solid_wall_mask,
+                    (int(round(ep_a[0])), int(round(ep_a[1]))),
+                    (int(round(ep_b[0])), int(round(ep_b[1]))),
+                    settings.BINARY_MASK_MAX_VAL,
+                    settings.BOUNDARY_COLLINEAR_LINK_THICKNESS_PX,
+                )
+                bridged = True
+        return bridged
 
     @classmethod
     def _build_wall_occlusion_mask(

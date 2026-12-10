@@ -78,6 +78,10 @@ class AutopilotController:
         self._committed_turn_dir: int = 0
         self._turn_commit_frames: int = 0
         self._turn_clear_streak: int = 0
+        self._commit_opposite_streak: int = 0
+        self._straight_dropout_frames: int = 0
+        self._was_calm_straight: bool = False
+        self._is_live_rc_source: bool = False
         self._smooth_near_slope: Optional[float] = None
         self._smooth_far_slope: Optional[float] = None
         self._straight_smooth_wheel: float = settings.WHEEL_PERCENT_CENTER
@@ -196,8 +200,34 @@ class AutopilotController:
         """
         return self._latency_comp
 
+    def configure_source_latency(
+        self,
+        is_live_rc: bool,
+        measured_frame_age_ms: Optional[float] = None,
+    ) -> float:
+        """Select active latency compensation duration automatically for real RC vs simulation.
+
+        input: is_live_rc (bool), measured_frame_age_ms (Optional[float]) live measured frame age in ms
+        output: resulting active latency compensation duration in milliseconds
+        """
+        self._is_live_rc_source = bool(is_live_rc)
+        if self._is_live_rc_source:
+            base_ms = self._profile.real_car_latency_ms
+            if measured_frame_age_ms is not None and measured_frame_age_ms > 0.0:
+                target_ms = max(base_ms, float(measured_frame_age_ms))
+            else:
+                target_ms = base_ms
+        else:
+            target_ms = (
+                self._profile.system_latency_ms
+                if self._profile.system_latency_ms > 0.0
+                else self._profile.sim_latency_ms
+            )
+        self._latency_comp.set_latency_ms(target_ms)
+        return self._latency_comp.latency_ms
+
     def update_profile(self, profile: TunableProfile) -> None:
-        """Propagate live parameter updates to steering, speed, and latency compensator.
+        """Propagate live parameter updates to steering, speed, and source-aware latency compensator.
 
         input: profile (TunableProfile)
         output: None
@@ -206,7 +236,7 @@ class AutopilotController:
         self._hybrid.update_profile(profile)
         self._pid.update_profile(profile)
         self._speed.update_profile(profile)
-        self._latency_comp.set_latency_ms(profile.system_latency_ms)
+        self.configure_source_latency(is_live_rc=self._is_live_rc_source)
 
     def set_mode(self, mode: str) -> None:
         """Switch explicitly to AUTONOMOUS, MANUAL, or STOPPED mode.
@@ -248,6 +278,9 @@ class AutopilotController:
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
+        self._commit_opposite_streak = 0
+        self._straight_dropout_frames = 0
+        self._was_calm_straight = False
         self._smooth_near_slope = None
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
@@ -306,6 +339,9 @@ class AutopilotController:
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
+        self._commit_opposite_streak = 0
+        self._straight_dropout_frames = 0
+        self._was_calm_straight = False
         self._smooth_near_slope = None
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
@@ -351,6 +387,9 @@ class AutopilotController:
         self._committed_turn_dir = 0
         self._turn_commit_frames = 0
         self._turn_clear_streak = 0
+        self._commit_opposite_streak = 0
+        self._straight_dropout_frames = 0
+        self._was_calm_straight = False
         self._smooth_near_slope = None
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
@@ -477,15 +516,24 @@ class AutopilotController:
         comp_near_slope = filt_near - pred_pose.yaw_rad
         comp_far_slope = filt_far - pred_pose.yaw_rad
         comp_delta = comp_far_slope - comp_near_slope
-        comp_cte_m = (
-            float(comp_ground_pts[0][1])
-            if comp_ground_pts and self._latency_comp.latency_ms > 0.0
-            else vision.slope.cross_track_error_m
-        )
+        half_lane_m = max(settings.EPSILON_SAFE_DIV, settings.SIM_TRACK_LANE_WIDTH_M * 0.5)
+        if self._latency_comp.latency_ms > 0.0:
+            comp_cte_m = (
+                float(comp_ground_pts[0][1])
+                if comp_ground_pts
+                else (vision.slope.cross_track_error_m - pred_pose.y_lat_m)
+            )
+            lat_shift = pred_pose.y_lat_m / half_lane_m
+            comp_lat_err = max(-1.0, min(1.0, vision.cross_track_error - lat_shift))
+            comp_far_err = max(-1.0, min(1.0, vision.e_far - lat_shift))
+        else:
+            comp_cte_m = vision.slope.cross_track_error_m
+            comp_lat_err = vision.cross_track_error
+            comp_far_err = vision.e_far
 
         # 1. Light integral/derivative trim via dt-normalized PID + preview-assisted Hybrid Steering
         _, p_term, i_term, d_term, ff_term = self._pid.compute(
-            lateral_error=vision.cross_track_error,
+            lateral_error=comp_lat_err,
             curvature=curv,
             dt=safe_dt,
         )
@@ -497,11 +545,12 @@ class AutopilotController:
             speed_mps=est_speed_mps,
             ground_points=comp_ground_pts,
             pid_trim_pct=i_term + d_term,
-            lateral_error=vision.cross_track_error,
-            far_lateral_error=vision.e_far,
+            lateral_error=comp_lat_err,
+            far_lateral_error=comp_far_err,
+            latency_ms=self._latency_comp.latency_ms,
         )
 
-        # 2. Predictive Turn Memory Planner (buffers upcoming turns before dashes exit FOV)
+        # 2. Predictive Turn Memory Planner (buffers upcoming turns & fast-flips on S-bends)
         num_dashes = len(vision.tracking.dashed_points)
         chain_tip_x_norm = self._compute_chain_tip_x_norm(vision)
         tm_decision = self._turn_memory.update(
@@ -515,6 +564,7 @@ class AutopilotController:
             speed_mps=est_speed_mps,
             dt=safe_dt,
             chain_tip_x_norm=chain_tip_x_norm,
+            far_lateral_error=vision.e_far,
         )
         upcoming_label = (
             tm_decision.upcoming_turn.direction_label
@@ -567,21 +617,74 @@ class AutopilotController:
                 raw_speed_pct,
                 max(self._profile.min_curve_speed_pct, settings.MAX_SAFE_CORNER_SPEED_PCT),
             )
-
-        # 4. Tier 2 BOUNDARY_GUIDED_TURN (remembered turn + solid border guardrail) vs Tier 1 DASHED_TRACK
-        boundary_turn_active, tier2_wheel, tier2_speed, tier2_dir = (
-            self._compute_boundary_guided_turn(
-                vision=vision,
-                tm_executing=tm_decision.executing,
-                tm_direction=tm_decision.active_direction,
-                tm_wheel_override=tm_decision.wheel_override_pct,
-                tm_speed_factor=tm_decision.speed_cap_factor,
-                base_speed_pct=raw_speed_pct,
+        if self._latency_comp.latency_ms > 0.0:
+            lat_units = self._latency_comp.latency_ms / settings.PERCENT_SCALE
+            lat_scale = max(
+                settings.LATENCY_SPEED_MIN_SCALE,
+                1.0 - settings.LATENCY_SPEED_DERATE_PER_100MS * lat_units,
             )
-        )
-        base_wheel = tier2_wheel if boundary_turn_active else hybrid_out.wheel_pct
-        if boundary_turn_active:
-            raw_speed_pct = tier2_speed
+            raw_speed_pct *= lat_scale
+
+        # 4. Straight-Line Dropout Grace (2-3 brief blind frames on a straight hold calm damped wheel)
+        in_straight_dropout_grace = False
+        if vision.near_dashed_valid:
+            self._straight_dropout_frames = 0
+            self._was_calm_straight = (
+                self._committed_turn_dir == 0
+                and not tm_decision.executing
+                and abs(comp_near_slope) <= settings.STRAIGHT_DROPOUT_MAX_SLOPE_RAD
+                and abs(vision.cross_track_error) <= settings.STRAIGHT_LOCK_MAX_LAT_ERR
+            )
+        elif (
+            self._was_calm_straight
+            and self._committed_turn_dir == 0
+            and not tm_decision.executing
+            and tm_decision.upcoming_turn is None
+            and not front_wall_close
+            and (self._straight_dropout_frames + 1) <= settings.STRAIGHT_DROPOUT_GRACE_FRAMES
+        ):
+            self._straight_dropout_frames += 1
+            in_straight_dropout_grace = True
+        else:
+            self._straight_dropout_frames += 1
+            self._was_calm_straight = False
+
+        # 5. Tier 2 BOUNDARY_GUIDED_TURN (remembered turn + solid border guardrail) vs Tier 1 DASHED_TRACK
+        if in_straight_dropout_grace:
+            boundary_turn_active = False
+            tier2_dir = 0
+            damped_offset = (
+                (self._last_wheel_pct - settings.WHEEL_PERCENT_CENTER)
+                * settings.STRAIGHT_DROPOUT_DAMPING_FACTOR
+            )
+            base_wheel = max(
+                settings.WHEEL_PERCENT_MIN,
+                min(settings.WHEEL_PERCENT_MAX, settings.WHEEL_PERCENT_CENTER + damped_offset),
+            )
+            raw_speed_pct = max(raw_speed_pct, self._profile.min_curve_speed_pct)
+        else:
+            boundary_turn_active, tier2_wheel, tier2_speed, tier2_dir = (
+                self._compute_boundary_guided_turn(
+                    vision=vision,
+                    tm_executing=tm_decision.executing,
+                    tm_direction=tm_decision.active_direction,
+                    tm_wheel_override=tm_decision.wheel_override_pct,
+                    tm_speed_factor=tm_decision.speed_cap_factor,
+                    base_speed_pct=raw_speed_pct,
+                )
+            )
+            base_wheel = tier2_wheel if boundary_turn_active else hybrid_out.wheel_pct
+            if boundary_turn_active:
+                raw_speed_pct = tier2_speed
+
+        if boundary_turn_active and (
+            (tier2_dir > 0 and self._committed_turn_dir < 0)
+            or (tier2_dir < 0 and self._committed_turn_dir > 0)
+        ):
+            # Wall-collision / inside-cut guard overrode stale turn commitment -> release old latch
+            self._committed_turn_dir = 0
+            self._turn_commit_frames = 0
+            self._turn_clear_streak = 0
 
         raw_wheel_pct, raw_speed_pct, commit_holding, effective_lane_side = (
             self._apply_turn_commitment(
@@ -589,6 +692,7 @@ class AutopilotController:
                 wheel_pct=base_wheel,
                 speed_pct=raw_speed_pct,
                 near_slope=comp_near_slope,
+                far_slope=comp_far_slope,
             )
         )
         if tier2_dir != 0 and effective_lane_side == 0.0:
@@ -649,7 +753,7 @@ class AutopilotController:
             raw_wheel_pct=raw_wheel_pct,
             raw_speed_pct=raw_speed_pct,
             lateral_error=vision.cross_track_error,
-            lane_detected=vision.near_dashed_valid,
+            lane_detected=vision.near_dashed_valid or in_straight_dropout_grace,
             using_turn_memory=vision.tracking.using_turn_memory or holding_turn,
             near_border_proximity=vision.tracking.near_border_proximity,
             last_known_lane_side=effective_lane_side,
@@ -770,6 +874,28 @@ class AutopilotController:
 
         # Case 2B: Single solid border or front-crossing hairpin wall -> steer decisively toward open road
         turn_dir = tm_direction if tm_direction != 0 else self._committed_turn_dir
+        wall_guard_flipped = False
+        # Wall-collision & inside-cut guard: never steer directly INTO a close visible side border
+        # OR further to the inside when the center line is already strongly on the opposite side!
+        if (
+            vision.boundary_visible
+            and vision.boundary_margin <= settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM
+            and front_dist >= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
+        ):
+            if vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT and turn_dir > 0:
+                turn_dir = -1
+                wall_guard_flipped = True
+            elif vision.boundary_side == settings.BOUNDARY_SIDE_LEFT and turn_dir < 0:
+                turn_dir = 1
+                wall_guard_flipped = True
+        if (
+            not wall_guard_flipped
+            and turn_dir != 0
+            and front_dist >= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
+            and (vision.cross_track_error * float(turn_dir)) <= -settings.TURN_MEMORY_EXIT_MAX_LATERAL
+        ):
+            turn_dir = -turn_dir
+            wall_guard_flipped = True
         if turn_dir == 0 and vision.boundary_visible:
             if abs(vision.open_corridor_bias) >= settings.WALL_OPEN_BIAS_THRESHOLD:
                 turn_dir = 1 if vision.open_corridor_bias > 0.0 else -1
@@ -789,7 +915,7 @@ class AutopilotController:
             vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
             or front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
         )
-        if tm_executing and tm_wheel_override is not None:
+        if tm_executing and tm_wheel_override is not None and not wall_guard_flipped:
             wheel_pct = tm_wheel_override
         elif tight_wall:
             wheel_pct = (
@@ -849,31 +975,36 @@ class AutopilotController:
         wheel_pct: float,
         speed_pct: float,
         near_slope: float,
+        far_slope: float = 0.0,
     ) -> tuple[float, float, bool, float]:
-        """Latch and enforce hard turn commitment so sharp corners NEVER flip direction.
+        """Latch hard turn commitment with fast 2-frame S-turn reversal on opposite curves.
 
-        Description:
-            When near-field dashes angle sharply left/right (or exit the side of
-            the frame mid-corner), latches ``_committed_turn_dir`` (-1 LEFT or
-            +1 RIGHT). If dashes temporarily disappear mid-turn (0–1 dashes),
-            holds strong committed steering lock at controlled cornering speed
-            until >= 2 aligned dashes reappear in the center corridor — never
-            flipping to the opposite side.
-
-        Args:
-            vision (VisionResult): Current frame vision output.
-            wheel_pct (float): Uncommitted steering command in [0, 100]%.
-            speed_pct (float): Uncommitted speed command in [0, 100]%.
-            near_slope (float): Temporally smoothed near-field dash slope (rad).
-
-        Returns:
-            tuple[float, float, bool, float]:
-                ``(wheel_pct, speed_pct, commit_holding, effective_lane_side)``.
+        input: vision (VisionResult), wheel_pct (float), speed_pct (float), near_slope (float), far_slope (float)
+        output: tuple of (wheel_pct, speed_pct, commit_holding, effective_lane_side)
         """
         num_dashes = len(vision.tracking.dashed_points)
         detected = vision.tracking.detected
         near_slp = near_slope
         lat_err = vision.cross_track_error
+
+        # 0. Fast S-Turn Flip: 2 consecutive frames curving strongly opposite immediately release old lock
+        if self._committed_turn_dir != 0 and detected:
+            opp_dir = -self._committed_turn_dir
+            opp_signal = (
+                (far_slope * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_SLOPE_RAD
+                or (vision.e_far * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_ERR
+            )
+            if opp_signal:
+                self._commit_opposite_streak += 1
+                if self._commit_opposite_streak >= settings.S_TURN_FLIP_CONFIRM_FRAMES:
+                    self._committed_turn_dir = 0
+                    self._turn_commit_frames = 0
+                    self._turn_clear_streak = 0
+                    self._commit_opposite_streak = 0
+            else:
+                self._commit_opposite_streak = 0
+        else:
+            self._commit_opposite_streak = 0
 
         # 1. Detect sharp corner entry -> latch committed turn direction
         sharp_right = detected and (

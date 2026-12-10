@@ -98,10 +98,11 @@ class HybridStanleyPurePursuitController:
         pid_trim_pct: float = 0.0,
         lateral_error: Optional[float] = None,
         far_lateral_error: float = 0.0,
+        latency_ms: float = 0.0,
     ) -> HybridSteeringOutput:
         """Compute preview-assisted steering command combining near feedback and speed-adaptive far feedforward.
 
-        input: near_slope (float), far_slope (float), curvature_delta (float), cross_track_error_m (float), speed_mps (float), ground_points (Optional[List[Tuple[float, float]]]), pid_trim_pct (float), lateral_error (Optional[float]), far_lateral_error (float)
+        input: near_slope (float), far_slope (float), curvature_delta (float), cross_track_error_m (float), speed_mps (float), ground_points (Optional[List[Tuple[float, float]]]), pid_trim_pct (float), lateral_error (Optional[float]), far_lateral_error (float), latency_ms (float)
         output: HybridSteeringOutput containing clamped wheel_pct and diagnostic terms
         """
         psi_near = self._safe_finite(near_slope, 0.0)
@@ -141,6 +142,14 @@ class HybridStanleyPurePursuitController:
             settings.HYBRID_GAIN_SCALE_MIN,
             min(settings.HYBRID_GAIN_SCALE_MAX, kp_ratio),
         )
+        # Preserve closed-loop phase margin under real-world actuation delay (>0 ms)
+        if latency_ms > 0.0:
+            lat_units = latency_ms / settings.PERCENT_SCALE
+            gain_damp = max(
+                settings.LATENCY_STEER_GAIN_MIN_SCALE,
+                1.0 - settings.LATENCY_STEER_GAIN_DAMP_PER_100MS * lat_units,
+            )
+            kp_scale *= gain_damp
         ff_ratio = self._profile.curvature_ff_gain / max(
             settings.EPSILON_SAFE_DIV,
             settings.DEFAULT_CURVATURE_FF_GAIN,
@@ -168,12 +177,21 @@ class HybridStanleyPurePursuitController:
             if (near_eff != 0.0 or lat_eff != 0.0 or abs(far_lat_eff) >= settings.SPEED_FAR_ERR_APPROACH_THRESHOLD)
             else 0.0
         )
-        near_dom_pct = (
+        # Normalized image-space PD + speed-adaptive lookahead law:
+        # u = Kp*e_near + Kd*d(e_near)/dt + Kf(v)*e_far
+        image_pd_pct = (
+            (settings.IMAGE_PD_NEAR_KP * kp_scale) * lat_eff
+            + (settings.IMAGE_PD_FAR_KF * ff_scale) * (0.5 + speed_frac) * far_lat_eff
+            + (settings.IMAGE_PD_NEAR_KD * (trim_pct / max(1.0, self._profile.pid_kd + 1.0)))
+        )
+        near_slope_pct = (
             (settings.NEAR_SLOPE_STEER_GAIN * ff_scale) * near_eff
             + (settings.FAR_SLOPE_STEER_GAIN * ff_scale) * far_eff
             + (settings.LATERAL_ERROR_STEER_GAIN * kp_scale) * lat_eff
             + far_ff_pct
         )
+        img_w = settings.IMAGE_PD_BLEND_WEIGHT if (near_eff != 0.0 or lat_eff != 0.0 or far_lat_eff != 0.0) else 0.0
+        near_dom_pct = (1.0 - img_w) * near_slope_pct + img_w * image_pd_pct
         # Convert near-dominant command to equivalent steering angle in radians
         near_dom_rad = (
             near_dom_pct / max(settings.EPSILON_SAFE_DIV, settings.WHEEL_PERCENT_CENTER)

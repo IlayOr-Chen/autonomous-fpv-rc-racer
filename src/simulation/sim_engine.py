@@ -9,8 +9,9 @@ Description:
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Tuple
+from typing import Deque, Optional, Tuple
 
+import cv2
 import numpy as np
 
 from src.config import settings
@@ -53,18 +54,18 @@ class SimCarInterface(CarInterface):
         theme_name (str): Initial visual theme from ``settings.SIM_AVAILABLE_THEMES``.
     """
 
-    def __init__(self, theme_name: str = settings.SIM_THEME_WHITE_MAT) -> None:
-        """Initialize track geometry, vehicle physics, renderer, and active theme.
+    def __init__(
+        self,
+        theme_name: str = settings.SIM_THEME_WHITE_MAT,
+        realistic_mode: bool = False,
+        latency_ms: Optional[float] = None,
+        enable_sensor_noise: Optional[bool] = None,
+        noise_seed: int = settings.SIM_REALISTIC_RNG_SEED,
+    ) -> None:
+        """Initialize track geometry, vehicle physics, renderer, theme, and optional Sim-to-Real fidelity.
 
-        Description:
-            Constructs all simulator components and positions the car cleanly
-            on the start/finish straight.
-
-        Args:
-            theme_name (str): Initial track color theme identifier.
-
-        Returns:
-            None.
+        input: theme_name (str), realistic_mode (bool), latency_ms (Optional[float]), enable_sensor_noise (Optional[bool]), noise_seed (int)
+        output: None
         """
         self._track: RacingTrack = RacingTrack()
         self._kinematics: CarKinematics = CarKinematics(self._track)
@@ -73,8 +74,45 @@ class SimCarInterface(CarInterface):
         self._connected: bool = False
         self._wheel_pct: float = settings.WHEEL_PERCENT_CENTER
         self._speed_pct: float = settings.SPEED_PERCENT_MIN
+        self._realistic_mode: bool = bool(realistic_mode)
+        self._latency_ms: float = (
+            max(0.0, float(latency_ms))
+            if latency_ms is not None
+            else (settings.SIM_REALISTIC_LATENCY_MS if self._realistic_mode else 0.0)
+        )
+        self._sensor_noise_enabled: bool = (
+            bool(enable_sensor_noise)
+            if enable_sensor_noise is not None
+            else self._realistic_mode
+        )
+        self._noise_seed: int = int(noise_seed)
+        self._rng: np.random.Generator = np.random.default_rng(self._noise_seed)
+        self._delay_steps: int = max(
+            0,
+            int(round(self._latency_ms / (settings.MS_PER_SECOND * settings.SIM_DT_SEC))),
+        )
+        self._cmd_delay_queue: Deque[Tuple[float, float]] = deque()
+        self._reset_delay_queue()
         self._trail: Deque[Tuple[float, float]] = deque(maxlen=settings.SIM_TRAIL_MAX_POINTS)
         self._record_trail_point()
+
+    @property
+    def realistic_mode(self) -> bool:
+        """Return True if Sim-to-Real hardware latency and sensor noise mode is active.
+
+        input: none
+        output: boolean realistic fidelity flag
+        """
+        return self._realistic_mode
+
+    @property
+    def latency_ms(self) -> float:
+        """Return simulated end-to-end actuation latency in milliseconds.
+
+        input: none
+        output: simulated latency in milliseconds
+        """
+        return self._latency_ms
 
     @property
     def is_connected(self) -> bool:
@@ -196,6 +234,7 @@ class SimCarInterface(CarInterface):
         """
         self._wheel_pct = settings.WHEEL_PERCENT_CENTER
         self._speed_pct = settings.SPEED_PERCENT_MIN
+        self._reset_delay_queue()
         self._kinematics.immediate_stop()
 
     def get_last_command(self) -> Tuple[float, float]:
@@ -245,6 +284,7 @@ class SimCarInterface(CarInterface):
         """
         self._wheel_pct = settings.WHEEL_PERCENT_CENTER
         self._speed_pct = settings.SPEED_PERCENT_MIN
+        self._reset_delay_queue()
         self._kinematics.set_pose(x_m=x_m, y_m=y_m, yaw_rad=yaw_rad)
         self._trail.clear()
         self._record_trail_point()
@@ -264,6 +304,8 @@ class SimCarInterface(CarInterface):
         """
         self._wheel_pct = settings.WHEEL_PERCENT_CENTER
         self._speed_pct = settings.SPEED_PERCENT_MIN
+        self._rng = np.random.default_rng(self._noise_seed)
+        self._reset_delay_queue()
         self._kinematics.reset()
         self._trail.clear()
         self._record_trail_point()
@@ -282,20 +324,81 @@ class SimCarInterface(CarInterface):
         Returns:
             SimulationSnapshot: Updated FPV image, mini-map, and telemetry.
         """
+        if self._delay_steps > 0:
+            self._cmd_delay_queue.append((self._wheel_pct, self._speed_pct))
+            applied_wheel, applied_speed = self._cmd_delay_queue.popleft()
+        else:
+            applied_wheel, applied_speed = self._wheel_pct, self._speed_pct
+
         state = self._kinematics.step(
-            wheel_pct=self._wheel_pct,
-            speed_pct=self._speed_pct,
+            wheel_pct=applied_wheel,
+            speed_pct=applied_speed,
             dt=dt,
             theme_name=self._theme.name,
         )
         self._trail.append((state.x_m, state.y_m))
         fpv = self._renderer.render_fpv(state, self._theme)
+        if self._sensor_noise_enabled:
+            fpv = self._apply_realistic_sensor_noise(fpv)
         minimap = self._renderer.render_minimap(state, self._theme, list(self._trail))
         return SimulationSnapshot(
             fpv_frame=fpv,
             minimap_frame=minimap,
             state=state,
         )
+
+    def _reset_delay_queue(self) -> None:
+        """Prefill the simulated command latency FIFO with neutral stop+center commands.
+
+        input: none
+        output: None
+        """
+        self._cmd_delay_queue.clear()
+        for _ in range(self._delay_steps):
+            self._cmd_delay_queue.append(
+                (settings.WHEEL_PERCENT_CENTER, settings.SPEED_PERCENT_MIN)
+            )
+
+    def _apply_realistic_sensor_noise(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Apply reproducible indoor camera glare, Gaussian sensor noise, and micro-jitter.
+
+        input: frame_bgr (np.ndarray) clean rendered simulator BGR image
+        output: degraded BGR uint8 frame modeling real mini FPV camera conditions
+        """
+        h, w = frame_bgr.shape[:2]
+        noisy = frame_bgr.astype(np.float32)
+
+        # Subtle overhead ceiling glare ramp across upper-center mat region
+        glare_row = np.linspace(
+            settings.SIM_REALISTIC_GLARE_ALPHA * float(settings.BINARY_MASK_MAX_VAL),
+            0.0,
+            h,
+            dtype=np.float32,
+        )[:, None, None]
+        noisy += glare_row
+
+        # Per-pixel Gaussian sensor readout noise
+        gauss = self._rng.normal(
+            0.0,
+            settings.SIM_REALISTIC_NOISE_STD,
+            size=frame_bgr.shape,
+        ).astype(np.float32)
+        noisy = np.clip(noisy + gauss, 0.0, float(settings.BINARY_MASK_MAX_VAL)).astype(np.uint8)
+
+        # Micro mechanical camera vibration jitter (+/- 1..2 px)
+        max_jit = settings.SIM_REALISTIC_JITTER_MAX_PX
+        if max_jit > 0:
+            dx = int(self._rng.integers(-max_jit, max_jit + 1))
+            dy = int(self._rng.integers(-max_jit, max_jit + 1))
+            if dx != 0 or dy != 0:
+                trans = np.float32([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]])
+                noisy = cv2.warpAffine(
+                    noisy,
+                    trans,
+                    (w, h),
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+        return noisy
 
     def render_snapshot(self) -> SimulationSnapshot:
         """Render the current pose without advancing simulation time.

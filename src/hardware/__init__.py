@@ -13,12 +13,14 @@ from src.hardware.frame_grabber import (
     LatestFrameGrabber,
     VideoFilePlayer,
 )
+from src.hardware.isolated_grabber import IsolatedStreamGrabber
 from src.hardware.rc_car_driver import RCCarDriver
 from src.hardware.udp_protocol import UDPProtocol
 
 __all__ = [
     "CarInterface",
     "FramePacket",
+    "IsolatedStreamGrabber",
     "LatestFrameGrabber",
     "RCCarDriver",
     "UDPProtocol",

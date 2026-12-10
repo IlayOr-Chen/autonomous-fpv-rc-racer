@@ -1789,3 +1789,250 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
             assert cmd.wheel_pct >= 95.0
         else:
             assert cmd.wheel_pct <= 5.0
+
+    def test_fast_s_turn_reversal_cancels_old_lock_in_two_opposite_frames(self) -> None:
+        """Verify 2 consecutive opposite-curving frames immediately cancel an old LEFT lock on S-bends.
+
+        input: none
+        output: None
+        """
+        from src.control import TurnMemoryPlanner
+
+        planner = TurnMemoryPlanner()
+        # 1. Queue and engage a LEFT turn lock
+        for _ in range(settings.TURN_MEMORY_CONFIRM_FRAMES + 1):
+            planner.update(
+                detected=True,
+                num_dashes=3,
+                near_slope=-0.25,
+                far_slope=-0.72,
+                bend_metric=0.65,
+                lateral_error=-0.10,
+                confidence=0.90,
+                speed_mps=1.4,
+                dt=0.033,
+            )
+        dec_hold = planner.update(
+            detected=False,
+            num_dashes=0,
+            near_slope=0.0,
+            far_slope=0.0,
+            bend_metric=0.0,
+            lateral_error=0.0,
+            confidence=0.1,
+            speed_mps=1.0,
+            dt=0.033,
+        )
+        assert dec_hold.executing is True
+        assert dec_hold.active_direction == -1
+
+        # 2. Two consecutive frames showing S-bend curving strongly RIGHT -> immediately flips lock!
+        for _ in range(settings.S_TURN_FLIP_CONFIRM_FRAMES):
+            dec_flip = planner.update(
+                detected=True,
+                num_dashes=2,
+                near_slope=-0.05,
+                far_slope=0.58,
+                bend_metric=0.52,
+                lateral_error=0.05,
+                confidence=0.85,
+                speed_mps=1.2,
+                dt=0.033,
+                far_lateral_error=0.55,
+            )
+        assert dec_flip.executing is False
+        assert planner.upcoming_turn is not None
+        assert planner.upcoming_turn.direction == 1
+
+    def test_straight_line_dropout_grace_holds_calm_damped_steering(self) -> None:
+        """Verify 2-3 brief blind frames on a straightaway hold damped center steering without panic lock.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+        straight_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=215.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.95,
+                center_points=[(320, 440), (320, 380), (320, 320)],
+                dashed_points=[(320, 440), (320, 380), (320, 320)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (320, 380), 0.0, 0.0)],
+                near_slope=0.01,
+                far_slope=0.01,
+                curvature=0.01,
+                lateral_error=0.01,
+                target_point=(320, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+        )
+        for _ in range(3):
+            cmd_s = autopilot.compute_command(straight_vision, dt=0.033)
+            assert 48.0 <= cmd_s.wheel_pct <= 52.0
+
+        # Brief 2-frame dash dropout with a noisy side border -> must stay calm near center, NOT snap to 0%/100%
+        dropout_vision = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=264,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=215.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.2,
+                center_points=[],
+                dashed_points=[],
+                near_dashed_valid=False,
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                boundary_x_norm=-0.65,
+                boundary_margin=0.65,
+                front_wall_distance_norm=0.95,
+            ),
+        )
+        for _ in range(2):
+            cmd_drop = autopilot.compute_command(dropout_vision, dt=0.033)
+            assert 44.0 <= cmd_drop.wheel_pct <= 56.0
+            assert cmd_drop.speed_pct > 0.0
+
+    def test_decoupled_driving_engine_runs_independently_of_slow_gui_consumer(self) -> None:
+        """Verify AutonomousEngineLoop executes Vision->Control->UDP cycles even while GUI thread stalls.
+
+        input: none
+        output: None
+        """
+        import time
+        import cv2
+        import numpy as np
+        from src.control import AutonomousEngineLoop
+        from src.hardware import FramePacket
+        from src.vision import ColorAgnosticVisionPipeline
+
+        frame = np.full((360, 640, 3), (225, 225, 225), dtype=np.uint8)
+        frame[:185, :] = (110, 108, 106)
+        cv2.line(frame, (125, 359), (210, 195), (20, 20, 20), 8)
+        cv2.line(frame, (515, 359), (430, 195), (20, 20, 20), 8)
+        for dy in (220, 265, 315):
+            cv2.rectangle(frame, (313, dy), (327, dy + 22), (20, 20, 20), -1)
+
+        class _StubGrabber:
+            """Fast in-memory grabber yielding fresh numbered frames on every call.
+
+            input: none
+            output: initialized stub grabber
+            """
+
+            def __init__(self) -> None:
+                """Initialize frame counter.
+
+                input: none
+                output: None
+                """
+                self._fid = 0
+                self.stale_frames_dropped = 0
+
+            def read_fresh(self, copy: bool = True) -> FramePacket:
+                """Return a fresh synthetic FramePacket with incremented frame_id.
+
+                input: copy (bool)
+                output: FramePacket with age 0 ms
+                """
+                self._fid += 1
+                return FramePacket(
+                    frame=frame.copy() if copy else frame,
+                    timestamp=time.monotonic(),
+                    frame_id=self._fid,
+                    source_fps=30.0,
+                    frame_age_ms=1.0,
+                )
+
+        class _StubCar:
+            """Minimal CarInterface recording dispatched commands.
+
+            input: none
+            output: initialized stub car
+            """
+
+            def __init__(self) -> None:
+                """Initialize command counter and connected state.
+
+                input: none
+                output: None
+                """
+                self.is_connected = True
+                self.commands: list[tuple[float, float]] = []
+
+            def send_control(
+                self,
+                wheel_pct: float,
+                speed_pct: float,
+                allow_reverse: bool = False,
+            ) -> None:
+                """Record outgoing steering and speed commands.
+
+                input: wheel_pct (float), speed_pct (float), allow_reverse (bool)
+                output: None
+                """
+                self.commands.append((wheel_pct, speed_pct))
+
+            def emergency_stop(self) -> None:
+                """Record neutral emergency stop command.
+
+                input: none
+                output: None
+                """
+                self.commands.append((50.0, 0.0))
+
+        car = _StubCar()
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        engine = AutonomousEngineLoop(
+            grabber=_StubGrabber(),
+            vision=ColorAgnosticVisionPipeline(),
+            autopilot=autopilot,
+            car=car,
+            is_live_rc=True,
+            loop_interval_sec=0.010,
+        )
+        engine.start()
+        try:
+            # Simulate a stalled GUI thread sleeping 0.16 s without ever polling the engine
+            time.sleep(0.16)
+            assert engine.cycles_executed >= 4
+            assert len(car.commands) >= 4
+            # Live RC mode automatically activates real_car_latency_ms (~170 ms)
+            assert autopilot.latency_compensator.latency_ms >= settings.DEFAULT_REAL_CAR_LATENCY_MS
+            snap = engine.get_latest_snapshot()
+            assert snap is not None
+            assert snap.frame_id >= 4
+        finally:
+            engine.stop()
+        assert engine.is_running is False

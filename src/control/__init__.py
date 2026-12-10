@@ -8,6 +8,7 @@ Description:
 """
 
 from src.control.autopilot import AutopilotController
+from src.control.driving_engine import AutonomousEngineLoop, EngineDisplaySnapshot
 from src.control.hybrid_controller import (
     HybridStanleyPurePursuitController,
     HybridSteeringOutput,
@@ -21,10 +22,12 @@ from src.control.turn_memory import BufferedTurn, TurnMemoryDecision, TurnMemory
 
 __all__ = [
     "AdaptiveSpeedController",
+    "AutonomousEngineLoop",
     "AutopilotController",
     "BufferedTurn",
     "ControlCommand",
     "DrivingStateMachine",
+    "EngineDisplaySnapshot",
     "HybridStanleyPurePursuitController",
     "HybridSteeringOutput",
     "LatencyCompensator",

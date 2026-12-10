@@ -141,6 +141,7 @@ class ColorAgnosticPreprocessor:
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
+        sat_mask = self._compute_saturation_deviation_mask(roi_work_bgr, roi_gray, road_luma)
         edge_mask = (
             self._compute_edge_mask(roi_clahe)
             if compute_edges
@@ -153,6 +154,7 @@ class ColorAgnosticPreprocessor:
             polarity=polarity,
             road_mask=road_mask,
             edge_mask=edge_mask,
+            sat_mask=sat_mask,
         )
 
         return PreprocessOutput(
@@ -402,6 +404,41 @@ class ColorAgnosticPreprocessor:
         combined_edges = cv2.bitwise_or(sobel_bin, canny_bin)
         return cv2.dilate(combined_edges, self._open_kernel, iterations=1)
 
+    @staticmethod
+    def _compute_saturation_deviation_mask(
+        roi_bgr: np.ndarray,
+        roi_gray: np.ndarray,
+        road_luma: float,
+    ) -> np.ndarray:
+        """Compute color-agnostic HSV saturation deviation mask to detect colored ink lines.
+
+        input: roi_bgr (np.ndarray BGR or gray ROI), roi_gray (np.ndarray blurred gray ROI), road_luma (float)
+        output: binary uint8 mask (0/255) highlighting pixels whose saturation strongly deviates from their band median
+        """
+        roi_h, roi_w = roi_gray.shape[:2]
+        if roi_bgr.ndim != settings.BGR_CHANNEL_COUNT:
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        sat = hsv[:, :, 1]
+        n_bands = max(1, min(roi_h, settings.SATURATION_BAND_COUNT))
+        edges = np.linspace(0, roi_h, n_bands + 1, dtype=np.int32)
+        sat_dev = np.empty((roi_h, roi_w), dtype=np.uint8)
+        for idx in range(n_bands):
+            y0 = int(edges[idx])
+            y1 = int(edges[idx + 1])
+            if y1 <= y0:
+                continue
+            band = sat[y0:y1, :]
+            med_sat = int(np.median(band[::2, ::2]))
+            sat_dev[y0:y1, :] = cv2.absdiff(band, med_sat)
+
+        luma_diff = cv2.absdiff(roi_gray, int(round(road_luma)))
+        valid = (sat_dev >= int(settings.SATURATION_DEVIATION_THRESHOLD)) & (
+            luma_diff >= int(settings.SATURATION_CONTRAST_GATE_MIN)
+        )
+        return valid.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+
     def _extract_markings(
         self,
         roi_gray: np.ndarray,
@@ -410,26 +447,12 @@ class ColorAgnosticPreprocessor:
         polarity: str,
         road_mask: np.ndarray,
         edge_mask: np.ndarray,
+        sat_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Extract clean polarity-symmetric lane markings inside the isolated road mask.
+        """Extract clean polarity-symmetric lane markings fused with saturation deviation.
 
-        Description:
-            Applies symmetric Gaussian adaptive thresholding (inverting the
-            luminance image for ``LIGHT_LINES_ON_DARK_ROAD`` so both polarities
-            use identical math), gates by relative contrast against ``road_luma``
-            and gradient edge support, intersects with ``road_mask``, and cleans
-            speckle noise morphologically.
-
-        Args:
-            roi_gray (np.ndarray): Blurred grayscale ROI image.
-            roi_clahe (np.ndarray): CLAHE-normalized grayscale ROI image.
-            road_luma (float): Median luminance of the road surface.
-            polarity (str): Resolved polarity mode.
-            road_mask (np.ndarray): Binary isolated road-mat mask.
-            edge_mask (np.ndarray): Binary Sobel/Canny gradient edge mask.
-
-        Returns:
-            np.ndarray: Clean binary uint8 marking mask (0 or 255).
+        input: roi_gray (np.ndarray), roi_clahe (np.ndarray), road_luma (float), polarity (str), road_mask (np.ndarray), edge_mask (np.ndarray), sat_mask (Optional[np.ndarray])
+        output: clean binary uint8 marking mask (0 or 255)
         """
         if polarity == settings.POLARITY_DARK_ON_LIGHT:
             working_clahe = roi_clahe
@@ -469,8 +492,11 @@ class ColorAgnosticPreprocessor:
             0,
         ).astype(np.uint8)
 
-        # Markings must stand out locally (adaptive) AND differ meaningfully from the road surface
+        # Markings must stand out locally (adaptive) AND differ meaningfully from the road surface,
+        # OR stand out strongly in color-agnostic HSV saturation deviation (colored ink on neutral mat)
         strong_markings = cv2.bitwise_and(adaptive_mask, contrast_gate)
+        if sat_mask is not None and sat_mask.shape[:2] == strong_markings.shape[:2]:
+            strong_markings = cv2.bitwise_or(strong_markings, sat_mask)
 
         # Restrict strictly to the isolated road mat surface
         masked = cv2.bitwise_and(strong_markings, road_mask)

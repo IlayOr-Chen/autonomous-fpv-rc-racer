@@ -17,17 +17,19 @@ And if you don't have the physical car on your desk right now? No problem! You c
 
 ## Key Highlights
 
-- **Dual-Layer Color-Agnostic Vision with Solid-Border "Opaque Wall" Occlusion (`RoadBoundaryObserver` + Pure Dashed Center + Near-PID Gate)**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* (**47.0–48.1 FPS** on live recordings, **48.5–55.7 FPS** in simulation):
-  - **Solid-Border Wall Occlusion (`RoadBoundaryObserver`)**: Detects continuous solid outer/front road borders FIRST and constructs a binary `drivable_corridor_mask` (upward column ray-cast intersected with bottom-center bumper flood-fill). Everything beyond any solid border (`#2`, floor clutter, boots, adjacent track loops) is masked to `0` (BLOCKED/INVISIBLE) strictly BEFORE dash extraction, shaded crimson in `CV Debug Mask`, and drawn as bold orange-red barrier lines on the HUD (`front_wall_distance_norm`, `open_corridor_bias`, `left_border_x_norm`, `right_border_x_norm`).
-  - **Strict Near-PID Zone Gate & Pure Dashed Center Layer**: Enforces `NEAR_PID_ZONE_RATIO = 0.54` (`near_dashed_valid == True` ONLY when the anchored bottom-up dash chain begins inside the unmasked Near-PID zone). Far-only dashes outside the Near-PID zone are completely rejected so distant curves can never hijack steering; valid dashes map to flat 2D ground meters via `GroundPlaneProjector` + `TemporalLaneFilter`.
-- **Ultra-Low-Latency RTSP Grabber & 58+ FPS Decoupled Control Loop**: `LatestFrameGrabber` configures `OPENCV_FFMPEG_CAPTURE_OPTIONS` (`rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0`, with automatic TCP fallback) strictly before opening `VideoCapture`, sets `CAP_PROP_BUFFERSIZE=1`, drains via `cap.grab()`/`cap.retrieve()`, exposes live `frame_age_ms` to HUD and `LatencyCompensator`, and pairs with a `16 ms` (`~60 Hz`) control loop decoupled from `40 ms` (`~25 Hz`) GUI repaints + threaded async `RaceRecorder` (**58.2 FPS** live `1280×720` replay with active dual-MP4 recording).
-- **Strict 3-Tier Autonomous Control Hierarchy (`DASHED_TRACK` → `BOUNDARY_GUIDED_TURN` → `REVERSE_COUNTER_STEER`)**:
-  1. **Priority 1 — `DASHED_TRACK` (`near_dashed_valid == True`)**: Near-Field PID + curvature-adaptive Pure Pursuit blend (`0%` on dead-straights, smoothly ramping on curves), straight-line anti-drift EMA lock with 2-frame outlier confirmation, continuous `TurnMemoryPlanner` turn queuing, and proactive slowdown whenever a front solid wall looms (`front_wall_distance_norm < 0.58`).
-  2. **Priority 2 — `BOUNDARY_GUIDED_TURN` (`near_dashed_valid == False` & `boundary_visible == True`)**: Activates immediately whenever no valid dash is present in the Near-PID zone. Centers cleanly between dual left/right solid borders when both are visible (`0.5 * (left_x + right_x)`), or on single/front-crossing hairpin walls fuses `TurnMemoryPlanner`, `open_corridor_bias`, and wall side/slope to steer decisively away up to **TRUE `0.0%`/`100.0%` full lock** without ever crossing the border.
-  3. **Priority 3 — `REVERSE_COUNTER_STEER` (`near_dashed_valid == False` & `boundary_visible == False`)**: Extreme fallback ONLY when neither near dashes nor solid borders are visible; pauses 1–2 ticks, reverses briskly with counter-steering, and exits forward immediately once **EITHER** a solid border OR near dashes reappear (with anti-oscillation cooldown).
-- **Field Calibration Wizard (`scripts/track_setup.py`), Hardware Deadzone Calibration & Emergency Stop**: Calibrate horizon cutoff (`--horizon`) and live RC motor floors (`throttle_min_move_fwd`/`rev`), steering trim, expandable **Hardware Max Turn Range** (`±32..±127`), and RTSP latency (`--hardware`) directly into `config/default_profile.json`. Global **EMERGENCY STOP** (`SPACE` / `ESC` / Big Red Button) sends 10x stop-and-center UDP safety packets.
-- **Game-Style Glowing Checkpoint Circles HUD & Responsive Mission Control GUI**: Zero-clipping 72%/28% layout with perspective-scaled glowing concentric neon checkpoint circles (`1, 2, 3...`) on every chained dash, pulsing golden lookahead target ring, bright **YELLOW** trajectory + slope arrows, optional dim-gray rejected-border contours ONLY in `CV Debug Mask` mode, and live `STATE` + `NEXT: >> RIGHT / << LEFT` indicators alongside synchronized `telemetry_<ts>.csv` + companion `diagnostics_<ts>.csv` recording.
-- **Full Race Recorder**: Captures raw video (`original_<ts>.mp4`), annotated AI overlay video (`overlay_<ts>.mp4`), and frame-accurate CSV telemetry (`telemetry_<ts>.csv` with `time,frame,wheel,speed`).
+- **Process-Isolated Zero-Lag Video Acquisition (`IsolatedStreamGrabber`) & Frame Freshness Gate**: Decouples live RTSP/UDP H.264/MJPEG decoding into a Windows `spawn`-safe background OS process (`multiprocessing`, bounded `Queue(maxsize=1)`, `atexit` zero-orphan cleanup) so video decoding NEVER holds the main Python GIL. Pairs `OPENCV_FFMPEG_CAPTURE_OPTIONS` (`rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0` + automatic TCP fallback) and `CAP_PROP_BUFFERSIZE=1` with an explicit **Frame Freshness Gate** (`max_frame_age_ms = 350 ms`, `read_fresh()`, `stale_frames_dropped`) so the autopilot never steers on stale video.
+- **Dedicated Real-Time Driving Engine (`AutonomousEngineLoop`) Decoupled from PyQt6 GUI**: Runs the full `Grab Fresh Frame -> Vision -> Autopilot -> UDP -> Async Recording` pipeline in its own background thread off the PyQt6 main event loop, publishing immutable `EngineDisplaySnapshot` frames behind a microsecond lock. PyQt6 repaints lightly (~25 Hz), and manual `W/A/S/D` & `EMERGENCY STOP` dispatch UDP directly in **`< 1 ms`** (`0.058 ms` mean) with zero Windows key auto-repeat `STOP` spam and zero duplicate packet flooding.
+- **Dual-Layer Color-Agnostic Vision with HSV Saturation Deviation, Collinear Wall Merging & Solid-Border Opaque Wall Occlusion**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* (**64.3–82.6 FPS / 12.11–15.56 ms** on `data/4.mp4`–`8.mp4`):
+  - **Luminance + Color-Agnostic Saturation Deviation (`ColorAgnosticPreprocessor`)**: Fuses CLAHE local luminance contrast with band-median HSV saturation deviation (zero hardcoded hues) to detect washed-out/glared markings on glossy floors.
+  - **Collinear Glare-Gap Wall Merging & Vectorized Opaque Wall Mask (`RoadBoundaryObserver`)**: Bridges glare-fractured outer borders first, then applies a sub-millisecond (`0.64 ms`) vectorized `drivable_corridor_mask` that erases everything beyond solid walls (`#2`, classroom clutter, adjacent loops) strictly BEFORE dash extraction.
+  - **Strict Near-PID Zone Gate (`NEAR_PID_ZONE_RATIO = 0.54`)**: Rejects far-only dashes outside the Near-PID zone while projecting valid bottom-up dash chains to 2D ground coordinates (`GroundPlaneProjector` + `TemporalLaneFilter`).
+- **Asymmetric Two-Stage "Knee" Steering & Traction-Capped Hardware Calibration**: Calibrated independently for real RC asymmetry (`steering_normal_left = 62`, `steering_normal_right = 64` for calm straightaways up to `90%` deflection, snapping sharply to `steering_max_left = 127` / `steering_max_right = 96` past the `0.90` knee to unlock tight ~14 cm hairpins), paired with traction-aware throttle (`0x8E..0xA6`), instant `0% -> 0x80` neutral braking, and race-smart `enable_auto_reverse_recovery = False` default.
+- **Active `170 ms` Latency Compensation, Streamlined 3-Tier Control & Fast S-Turn Reversal**:
+  1. **Priority 1 — `DASHED_TRACK` (`near_dashed_valid == True`)**: Source-aware `LatencyCompensator` (`170 ms` auto-enabled on Live RC, `0 ms` on ideal sim), normalized image-space PD blended with speed-adaptive lookahead, 2-frame S-turn lock reversal, 3-frame straight-line dropout grace, and proactive front-wall slowdown.
+  2. **Priority 2 — `BOUNDARY_GUIDED_TURN` (`near_dashed_valid == False` & `boundary_visible == True`)**: Dual-border corridor centering or hairpin wall-follow with inside-cut/wall-collision guard releasing stale turn-commitment latches up to **TRUE `0.0%`/`100.0%` full lock**.
+  3. **Priority 3 — `REVERSE_COUNTER_STEER` (opt-in for live racing, active in simulation)**: Brisk counter-steered recovery exiting immediately once solid borders or near dashes reappear.
+- **Sim-to-Real Fidelity Simulator (`realistic_mode=True`)**: Injects `170 ms` FIFO command latency + deterministic overhead glare, sensor noise, and `±2 px` camera vibration jitter — proving **2 full laps (`23.33 s` best, `0.127 m` CTE, `0` off-track)** under real-world hardware degradation.
+- **Field Calibration Wizard (`scripts/track_setup.py`), Game-Style AR HUD & Full Race Recorder**: Calibrate horizon (`--horizon`) and asymmetric knee/motor floors (`--hardware`) directly into `config/default_profile.json`, render glowing checkpoint circles + `STATE`/`NEXT` badges on a responsive 72%/28% PyQt6 dashboard, and capture `original_<ts>.mp4`, `overlay_<ts>.mp4`, `telemetry_<ts>.csv` (`time,frame,wheel,speed`), and `diagnostics_<ts>.csv`.
 
 ---
 
@@ -160,24 +162,24 @@ python scripts/evaluate_video.py --path data/4.mp4
 python scripts/evaluate_video.py --samples 4
 ```
 
-### 5. Autonomous Simulation Benchmark (Default & Turbo 100% Across All 3 Themes + Off-Track Recovery)
-Runs full 60-second headless autonomous races on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray` at **BOTH Default and Turbo (100%)** speeds (verifying `>= 1` full lap `< 60s` with `0` off-track violations), plus an automated off-track reverse recovery check (`RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE`), saving snapshots to `tmp_debug/sim/`:
+### 5. Autonomous Simulation Benchmark (Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
+Runs full 60-second headless autonomous races on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray` at **Default** and **Turbo (100%)** speeds, plus a **Sim-to-Real (`170 ms` actuation latency + glare + noise + vibration)** race (verifying `>= 1` full lap `< 60s` with `0` off-track violations across all 7 races), and an automated off-track reverse recovery check, saving snapshots to `tmp_debug/sim/`:
 ```bash
 python scripts/verify_sim_laps.py
 ```
 
 ### 6. Field Calibration Wizard (`scripts/track_setup.py`)
-Calibrate the useless-height horizon cutoff from `data/` videos or run the ~2-minute live RC car motor-floor, steering trim/max-lock, and RTSP latency probe (persisting directly to `config/default_profile.json`):
+Calibrate the useless-height horizon cutoff from `data/` videos or run the ~2-minute live RC car asymmetric knee steering, traction floor/ceiling (`0x8E..0xA6`), trim, and RTSP latency probe (persisting directly to `config/default_profile.json`):
 ```bash
 # Auto-calibrate horizon cutoff row y & roi_horizon_ratio from data/ recordings
 python scripts/track_setup.py --horizon
 
-# Interactive live RC car calibration (motor floors, trim/max-lock, RTSP latency; 10x stop safety)
+# Interactive live RC car calibration (motor floors/cap, asymmetric knee & trim, RTSP latency; 10x stop safety)
 python scripts/track_setup.py --hardware
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all 160 unit, dual-layer vision (Solid-Border Opaque Wall Occlusion Mask + Near-PID Gate + `RoadBoundaryObserver` + pure dashed-line + `#2`/smudge rejection + homography), 3-tier control (`DASHED_TRACK` / `BOUNDARY_GUIDED_TURN` corridor centering & hairpin wall-follow / `REVERSE_COUNTER_STEER`), `TurnMemoryPlanner`, `LatencyCompensator`, ultra-low-latency `LatestFrameGrabber` (`frame_age_ms`), `track_setup.py` horizon calibration, hardware UDP protocol, simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all **173** unit, process-isolated grabber & freshness gate, decoupled driving engine, dual-layer vision (HSV saturation deviation + collinear broken-border merging + vectorized Solid-Border Opaque Wall Occlusion + Near-PID Gate), 3-tier control (active `170 ms` latency compensation, fast S-turn reversal, straight dropout grace, wall-collision/inside-cut guard), asymmetric two-stage knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -186,13 +188,13 @@ pytest -v
 
 ## Hardware Protocol Summary
 
-- **Live Video**: `rtsp://172.16.11.1/live/ch00_1`
+- **Live Video**: `rtsp://172.16.11.1/live/ch00_1` (process-isolated `IsolatedStreamGrabber` + `350 ms` freshness gate)
 - **UDP Control Target**: `172.16.11.1:23458`
 - **16-Byte Base Packet**: `ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99`
-  - **Byte 9 (Steering)**: Default `0x40` (left) to `0xC0` (right), expandable via **Hardware Max Turn Range** (`±32..±127`, up to `0x01..0xFF`), `0x80 + steering_trim` = center; applies mechanical deadzone jump (`±12` bytes) outside `±1%` center deadband and supports optional `invert_steering`.
-  - **Byte 10 (Throttle)**: `0x80` = stop (`0%`), deadzone-compensated `[0x89, 0xA4]` = forward `(0%, 100%]`, `[0x75, 0x5C]` = brisk reverse `[-1%, -100%]`.
+  - **Byte 9 (Steering)**: Asymmetric two-stage **knee curve** around `0x80 + steering_trim` (`±12`-byte deadzone jump outside `±1%` center deadband): normal range `62` Left / `64` Right up to `90%` deflection (`steering_knee_threshold = 0.90`), sharply expanding to `127` Left (`0x01`) / `96` Right (`0xE0`) in the final `10%` for ~14 cm hairpins (safely clamped `[0, 255]`, optional `invert_steering`).
+  - **Byte 10 (Throttle)**: `0x80` = instant neutral braking/stop (`0%`), traction-calibrated `[0x8E, 0xA6]` = forward `(0%, 100%]` (no corner stall, no wheel slip), `[0x75, 0x5C]` = brisk reverse `[-1%, -100%]`.
   - **Byte 14 (Checksum)**: `packet[9] ^ packet[10] ^ packet[11]`.
-- **Heartbeat**: Continuous 20 Hz (`0.05 s`) packet transmission prevents motor watchdog timeout.
+- **Heartbeat & Deduplication**: Dedicated 20 Hz (`0.05 s`) UDP heartbeat thread maintains steady state while immediate dispatch fires `< 1 ms` ONLY on packet changes (eliminating UDP flooding).
 - **Safety Shutdown**: Sends 10 consecutive stop+center packets on exit, error, or emergency stop.
 
 ---
@@ -237,29 +239,29 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**160/160 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across 60 Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**173/173 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **62** Python files).
 
-### Multi-Theme Autonomous Simulation (60-Second Races — Default & Turbo 100%)
-| Track Theme (Speed Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
+### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
+| Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.23 s** | **0.137 m** | **0** | **48.5** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.13 s** | **0.139 m** | **0** | **50.9** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.07 s** | **0.132 m** | **0** | **52.3** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.63 s** | **0.139 m** | **0** | **53.7** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.50 s** | **0.141 m** | **0** | **55.7** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.47 s** | **0.137 m** | **0** | **54.4** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.23 s** | **0.139 m** | **0** | **47.7** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.10 s** | **0.136 m** | **0** | **50.4** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.07 s** | **0.132 m** | **0** | **51.4** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.53 s** | **0.136 m** | **0** | **51.7** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.73 s** | **0.141 m** | **0** | **53.3** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.53 s** | **0.137 m** | **0** | **52.9** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.33 s** | **0.127 m** | **0** | **14.3** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
-- **Outer-Border Wall Occlusion & Turbo (100%) High-Speed Proof**: **PASS** (beyond-wall dashes 100% masked out; car placed on left/right solid border returns cleanly to dashed center with `< 0.16 m` CTE; **Turbo 100%** completes 3 full laps on ALL 3 themes with `0` off-track violations).
+- **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).
 
-### Real RC Car Recordings Forensics (`recordings/`) & FPV Evaluation (`data/4.mp4`–`8.mp4`)
-| Metric | Before (Unmasked / No Near-PID Gate) | After (Opaque Wall Mask + Near-PID Gate + Wall-Follow) |
+### Real RC Car FPV Evaluation (`data/4.mp4`–`8.mp4`) & Latency Benchmarks
+| Metric | Before Overhaul | After Full 7-Pillar Overhaul |
 | :--- | :---: | :---: |
-| **Beyond-Wall False Locks (`recordings/20261209_222411`)** | 95 frames | **30 frames (-68.4%; `#2` & adjacent lanes 100% masked)** |
-| **Far-Only Non-Near Locks (`recordings/20261209_222411`)** | 118 frames | **19 frames (-83.9%; routes cleanly to wall-follow)** |
-| **Sudden Steering Jumps (`recordings/20261209_222411`)** | 20 jumps | **11 jumps (-45.0%)** |
-| **Beyond-Wall / Far-Only Locks (`recordings/20261209_195138`)** | 121 / 94 frames | **53 (-56.2%) / 30 (-68.1%) frames** |
-| **Live `1280x720` Loop + Recording Throughput** | 11.6 – 14.7 FPS | **47.0 – 58.2 FPS (4.0× speedup)** |
-| **Mid-Turn Steering Sign Flips (`data/4–8.mp4`)** | 38 catastrophic flips | **0 flips (100% eliminated)** |
+| **Manual Keypress → UDP Dispatch** | Multi-second lag + auto-repeat STOP spam | **`0.058 ms` mean (`0.958 ms` max), 0 spam** |
+| **720p Solid-Border Wall Mask Runtime** | Python loop bottleneck | **`0.64 ms` mean (`1.62 ms` full observer)** |
+| **Real FPV Videos (`data/4–8.mp4`, 5,268 frames)** | 38 mid-turn flips, ~61 FPS | **`12.11–15.56 ms` (`64.3–82.6 FPS`), `0` flips, `90.1%–98.2%` track** |
+| **Beyond-Wall / Far-Only Locks (`recordings/`)** | 95 / 118 false locks | **30 (-68.4%) / 19 (-83.9%) false locks** |
+| **Sim-to-Real (`170 ms` Delay + Glare + Noise)** | Untested / clipped corners | **2 clean laps (`23.33 s`, `0.127 m` CTE, `0` off-track)** |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

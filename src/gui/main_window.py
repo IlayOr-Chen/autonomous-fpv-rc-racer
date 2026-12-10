@@ -34,7 +34,12 @@ from PyQt6.QtWidgets import (
 )
 
 from src.config import ProfileManager, TunableProfile, settings
-from src.control import AutopilotController, ControlCommand, ManualInputState
+from src.control import (
+    AutonomousEngineLoop,
+    AutopilotController,
+    ControlCommand,
+    ManualInputState,
+)
 from src.gui import theme
 from src.gui.widgets import (
     MasterSpeedPanel,
@@ -43,7 +48,11 @@ from src.gui.widgets import (
     TelemetryPanel,
     TuningPanel,
 )
-from src.hardware import LatestFrameGrabber, RCCarDriver, VideoFilePlayer
+from src.hardware import (
+    IsolatedStreamGrabber,
+    RCCarDriver,
+    VideoFilePlayer,
+)
 from src.recorder import RaceRecorder
 from src.simulation import SimCarInterface, SimulationSnapshot
 from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer, VisionResult
@@ -104,7 +113,8 @@ class MissionControlWindow(QMainWindow):
         self._sim: SimCarInterface = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
         self._sim.connect()
         self._video_player: Optional[VideoFilePlayer] = None
-        self._live_grabber: Optional[LatestFrameGrabber] = None
+        self._live_grabber: Optional[IsolatedStreamGrabber] = None
+        self._driving_engine: Optional[AutonomousEngineLoop] = None
         self._rc_driver: Optional[RCCarDriver] = None
 
         # Runtime loop & UI state
@@ -471,6 +481,7 @@ class MissionControlWindow(QMainWindow):
             self._last_source_fps = settings.DEFAULT_VIDEO_FPS
             self._recovery_chk.setChecked(True)
             self._autopilot.set_auto_recovery_enabled(True)
+            self._autopilot.configure_source_latency(is_live_rc=False)
             self._autopilot.set_mode(settings.MODE_AUTONOMOUS)
             self._render_current_sim_frame(step_sim=False)
             self._set_status(f"Switched to Simulation ({self._sim.theme.name})")
@@ -479,14 +490,16 @@ class MissionControlWindow(QMainWindow):
             self._minimap_widget.set_standby("Mini-Map active in Simulation Mode")
             self._recovery_chk.setChecked(False)
             self._autopilot.set_auto_recovery_enabled(False)
+            self._autopilot.configure_source_latency(is_live_rc=False)
             self._refresh_video_list()
             self._open_selected_video()
 
         elif source_name == settings.SOURCE_LIVE_RC_CAR:
-            self._minimap_widget.set_standby("Live FPV Telemetry Active (RTSP + UDP)")
-            # Safety-first: start live hardware in MANUAL with reverse recovery opt-in
-            self._recovery_chk.setChecked(False)
-            self._autopilot.set_auto_recovery_enabled(False)
+            self._minimap_widget.set_standby("Live FPV Telemetry Active (Isolated RTSP + Engine)")
+            # Safety-first: start live hardware in MANUAL with race-smart recovery policy & 170ms latency comp
+            self._recovery_chk.setChecked(self._profile.enable_auto_reverse_recovery)
+            self._autopilot.set_auto_recovery_enabled(self._profile.enable_auto_reverse_recovery)
+            self._autopilot.configure_source_latency(is_live_rc=True)
             self._autopilot.set_mode(settings.MODE_MANUAL)
             self._reconnect_live_rc()
 
@@ -759,41 +772,44 @@ class MissionControlWindow(QMainWindow):
                 self._timer.start(next_delay)
 
     def _tick_live_rc_source(self, now: float, wall_dt: float) -> None:
-        """Process fresh live RTSP frames or enforce manual/watchdog safety.
+        """Read latest decoupled driving-engine snapshot for lightweight GUI repaint & watchdog safety.
 
-        Description:
-            Deduplicates incoming RTSP frames by ``frame_id`` so recordings do
-            not duplicate frames when the UI timer ticks faster than camera FPS.
-            Allows manual ``WASD`` driving over UDP even while RTSP connects,
-            and enforces a stale-frame safety watchdog in ``AUTONOMOUS`` mode
-            so a frozen WiFi stream immediately commands neutral stop+center.
-
-        Args:
-            now (float): Current monotonic timestamp in seconds.
-            wall_dt (float): Elapsed time since previous tick in seconds.
-
-        Returns:
-            None.
+        input: now (float) monotonic timestamp in seconds, wall_dt (float) elapsed tick duration
+        output: None
         """
-        pkt = (
-            self._live_grabber.read_latest(copy=True)
-            if self._live_grabber is not None
-            else None
-        )
-        if pkt is not None and pkt.frame_id != self._last_live_frame_id:
-            self._last_live_frame_id = pkt.frame_id
-            self._last_live_frame_mono = now
-            self._live_watchdog_tripped = False
-            self._last_source_fps = pkt.source_fps
-            self._process_external_frame(
-                pkt.frame,
-                dt=wall_dt,
-                drive_live_car=True,
-                frame_age_ms=pkt.frame_age_ms,
+        if self._driving_engine is not None:
+            self._driving_engine.set_overlay_flags(
+                show_horizon=self._horizon_chk.isChecked(),
+                show_debug_mask=self._debug_chk.isChecked(),
             )
-            return
+            self._driving_engine.set_manual_input(self._manual_keys)
+            snap = self._driving_engine.get_latest_snapshot()
+            if snap is not None and snap.frame_id != self._last_live_frame_id:
+                self._last_live_frame_id = snap.frame_id
+                self._last_live_frame_mono = snap.timestamp_mono
+                self._live_watchdog_tripped = False
+                self._last_source_fps = snap.source_fps
+                self._smoothed_fps = snap.fps
+                self._last_command = snap.command
+                self._last_raw_frame = snap.raw_frame
+                self._last_overlay_frame = snap.overlay_frame
+                if snap.vision is not None and self._is_ui_paint_due():
+                    self._display_and_record(
+                        raw_frame=snap.raw_frame,
+                        overlay_frame=snap.overlay_frame,
+                        vision=snap.vision,
+                        cmd=snap.command,
+                        remaining_sec=settings.RACE_DURATION_SEC,
+                        laps=0,
+                        off_track_count=0,
+                        best_lap_sec=None,
+                        elapsed_for_csv=None,
+                        record_frame=False,
+                        paint_now=True,
+                    )
+                return
 
-        # No new RTSP frame this tick: surface offline/reconnecting status cleanly
+        # No new fresh RTSP frame this tick: surface offline/reconnecting status cleanly
         if self._live_grabber is not None and not self._live_grabber.is_opened:
             err = self._live_grabber.last_error
             rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
@@ -1172,18 +1188,10 @@ class MissionControlWindow(QMainWindow):
         self._set_status(f"Loaded video: {Path(file_path_str).name} ({player.source_fps:.1f} FPS)")
 
     def _reconnect_live_rc(self) -> None:
-        """Connect zero-lag ``LatestFrameGrabber`` (RTSP) and ``RCCarDriver`` (UDP).
+        """Connect process-isolated stream grabber, decoupled driving engine, and asymmetric UDP driver.
 
-        Description:
-            Launches ``LatestFrameGrabber`` asynchronously (``blocking=False``)
-            so the Qt UI thread NEVER freezes while negotiating RTSP over WiFi,
-            and surfaces clean offline/reconnecting feedback automatically.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: none
+        output: None
         """
         self._teardown_non_sim_sources()
         rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
@@ -1195,6 +1203,12 @@ class MissionControlWindow(QMainWindow):
             steering_max_range=self._profile.steering_max_range,
             throttle_min_move_fwd=self._profile.throttle_min_move_fwd,
             throttle_min_move_rev=self._profile.throttle_min_move_rev,
+            throttle_max_fwd=self._profile.throttle_max_fwd,
+            steering_normal_left=self._profile.steering_normal_left,
+            steering_normal_right=self._profile.steering_normal_right,
+            steering_max_left=self._profile.steering_max_left,
+            steering_max_right=self._profile.steering_max_right,
+            steering_knee_threshold=self._profile.steering_knee_threshold,
         )
         driver.connect()
         self._rc_driver = driver
@@ -1203,28 +1217,43 @@ class MissionControlWindow(QMainWindow):
         self._last_live_frame_mono = time.monotonic()
         self._live_watchdog_tripped = False
 
-        grabber = LatestFrameGrabber(source=rtsp_url)
+        grabber = IsolatedStreamGrabber(source=rtsp_url, use_process=True)
         grabber.start(blocking=False)
         self._live_grabber = grabber
+
+        engine = AutonomousEngineLoop(
+            grabber=grabber,
+            vision=self._vision,
+            autopilot=self._autopilot,
+            car=driver,
+            renderer=self._renderer,
+            recorder=self._recorder,
+            is_live_rc=True,
+        )
+        engine.set_overlay_flags(
+            show_horizon=self._horizon_chk.isChecked(),
+            show_debug_mask=self._debug_chk.isChecked(),
+        )
+        engine.start()
+        self._driving_engine = engine
+
         self._video_label.setText(
             f"Connecting to Live RTSP Stream...\n({rtsp_url})\n"
-            "UDP 20 Hz ready in MANUAL mode — connect laptop to RC Car WiFi"
+            "Isolated Decoder + Decoupled Engine Ready (MANUAL)"
         )
-        self._set_status(f"Connecting to Live RC Car RTSP ({rtsp_url}) & UDP 20Hz (MANUAL)")
+        self._set_status(
+            f"Live RC: Isolated Decoder + Decoupled Engine + {self._profile.real_car_latency_ms:.0f}ms Latency Comp (MANUAL)"
+        )
 
     def _teardown_non_sim_sources(self) -> None:
-        """Safely release VideoFilePlayer, LatestFrameGrabber, and RCCarDriver.
+        """Safely release driving engine, VideoFilePlayer, IsolatedStreamGrabber, and RCCarDriver.
 
-        Description:
-            Guarantees 10x stop+center UDP packets are sent whenever leaving
-            Live RC Car mode.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: none
+        output: None
         """
+        if self._driving_engine is not None:
+            self._driving_engine.stop()
+            self._driving_engine = None
         if self._video_player is not None:
             self._video_player.close()
             self._video_player = None
@@ -1327,8 +1356,11 @@ class MissionControlWindow(QMainWindow):
             None.
         """
         self._profile = profile
-        self._vision.update_profile(profile)
-        self._autopilot.update_profile(profile)
+        if self._driving_engine is not None:
+            self._driving_engine.update_profile(profile)
+        else:
+            self._vision.update_profile(profile)
+            self._autopilot.update_profile(profile)
         if self._rc_driver is not None:
             self._rc_driver.update_calibration(
                 steering_trim=profile.steering_trim,
@@ -1336,6 +1368,12 @@ class MissionControlWindow(QMainWindow):
                 steering_max_range=profile.steering_max_range,
                 throttle_min_move_fwd=profile.throttle_min_move_fwd,
                 throttle_min_move_rev=profile.throttle_min_move_rev,
+                throttle_max_fwd=profile.throttle_max_fwd,
+                steering_normal_left=profile.steering_normal_left,
+                steering_normal_right=profile.steering_normal_right,
+                steering_max_left=profile.steering_max_left,
+                steering_max_right=profile.steering_max_right,
+                steering_knee_threshold=profile.steering_knee_threshold,
             )
         self._master_speed_panel.set_master_speed(
             int(round(profile.target_cruise_speed_pct)),
@@ -1427,6 +1465,8 @@ class MissionControlWindow(QMainWindow):
         input: none
         output: None
         """
+        if self._driving_engine is not None:
+            self._driving_engine.set_manual_input(self._manual_keys)
         if (
             self._active_source != settings.SOURCE_LIVE_RC_CAR
             or self._autopilot.mode != settings.MODE_MANUAL

@@ -71,6 +71,7 @@ class TurnMemoryPlanner:
         self._executing: bool = False
         self._exec_elapsed_sec: float = 0.0
         self._exit_aligned_streak: int = 0
+        self._opposite_flip_streak: int = 0
 
     @property
     def upcoming_turn(self) -> Optional[BufferedTurn]:
@@ -103,6 +104,7 @@ class TurnMemoryPlanner:
         self._executing = False
         self._exec_elapsed_sec = 0.0
         self._exit_aligned_streak = 0
+        self._opposite_flip_streak = 0
 
     def update(
         self,
@@ -116,10 +118,11 @@ class TurnMemoryPlanner:
         speed_mps: float,
         dt: float,
         chain_tip_x_norm: float = 0.0,
+        far_lateral_error: float = 0.0,
     ) -> TurnMemoryDecision:
-        """Queue upcoming 90-degree turns and enforce 100% full-lock hold until exit dashes re-align.
+        """Queue upcoming turns, fast-flip on S-bends, and hold full lock until exit dashes align.
 
-        input: detected (bool), num_dashes (int), near_slope (float), far_slope (float), bend_metric (float), lateral_error (float), confidence (float), speed_mps (float), dt (float), chain_tip_x_norm (float)
+        input: detected (bool), num_dashes (int), near_slope (float), far_slope (float), bend_metric (float), lateral_error (float), confidence (float), speed_mps (float), dt (float), chain_tip_x_norm (float), far_lateral_error (float)
         output: TurnMemoryDecision specifying queued turn and full-lock execution override
         """
         safe_dt = max(
@@ -130,9 +133,62 @@ class TurnMemoryPlanner:
         psi_far = float(far_slope) if math.isfinite(far_slope) else 0.0
         bend = max(0.0, min(1.0, float(bend_metric) if math.isfinite(bend_metric) else 0.0))
         lat = float(lateral_error) if math.isfinite(lateral_error) else 0.0
+        far_lat = float(far_lateral_error) if math.isfinite(far_lateral_error) else 0.0
         tip_x = float(chain_tip_x_norm) if math.isfinite(chain_tip_x_norm) else 0.0
         conf = max(0.0, min(1.0, float(confidence) if math.isfinite(confidence) else 0.0))
         v_mps = max(settings.STANLEY_SOFTENING_MPS, float(speed_mps) if math.isfinite(speed_mps) else 0.0)
+
+        # 0. Fast S-Turn Reversal: 2 consecutive frames showing upcoming curve in opposite direction
+        #    IMMEDIATELY cancel stale turn lock and flip cleanly into the new S-bend direction
+        if self._buffered_turn is not None and detected:
+            opp_dir = -self._buffered_turn.direction
+            opp_far_curve = (
+                (psi_far * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_SLOPE_RAD
+                or (far_lat * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_ERR
+            )
+            if opp_far_curve:
+                self._opposite_flip_streak += 1
+                if self._opposite_flip_streak >= settings.S_TURN_FLIP_CONFIRM_FRAMES:
+                    new_sharpness = max(
+                        0.0,
+                        min(
+                            1.0,
+                            max(
+                                bend,
+                                abs(psi_far)
+                                / max(settings.EPSILON_SAFE_DIV, settings.BEND_SLOPE_NORMALIZER_RAD),
+                                abs(far_lat),
+                            ),
+                        ),
+                    )
+                    est_tte = settings.HOMOGRAPHY_DST_FAR_Z_M / max(
+                        settings.EPSILON_SAFE_DIV,
+                        v_mps * 2.0,
+                    )
+                    self._buffered_turn = BufferedTurn(
+                        direction=opp_dir,
+                        sharpness=new_sharpness,
+                        estimated_time_to_entry=est_tte,
+                        confidence=conf,
+                    )
+                    self._executing = False
+                    self._exec_elapsed_sec = 0.0
+                    self._buffer_age_sec = 0.0
+                    self._exit_aligned_streak = 0
+                    self._opposite_flip_streak = 0
+                    self._candidate_dir = opp_dir
+                    self._candidate_streak = settings.TURN_MEMORY_CONFIRM_FRAMES
+                    return TurnMemoryDecision(
+                        executing=False,
+                        wheel_override_pct=None,
+                        speed_cap_factor=1.0,
+                        upcoming_turn=self._buffered_turn,
+                        active_direction=opp_dir,
+                    )
+            else:
+                self._opposite_flip_streak = 0
+        elif self._buffered_turn is None:
+            self._opposite_flip_streak = 0
 
         # 1. Queue upcoming sharp turns from upper-ROI slope OR chain terminating at ROI side edge
         if detected and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES:

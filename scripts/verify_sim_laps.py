@@ -66,27 +66,19 @@ def run_theme_race(
     profile: TunableProfile,
     duration_sec: float = settings.RACE_DURATION_SEC,
     save_snapshot: bool = True,
+    realistic_mode: bool = False,
 ) -> ThemeVerificationReport:
     """Run one deterministic headless autonomous race on the requested track theme.
 
-    Description:
-        Steps ``SimCarInterface``, ``ColorAgnosticVisionPipeline``, and
-        ``AutopilotController`` in closed loop for ``duration_sec`` simulated
-        seconds and collects lap, CTE, off-track, polarity, and FPS metrics.
-
-    Args:
-        theme_name (str): Track theme from ``settings.SIM_AVAILABLE_THEMES``.
-        profile (TunableProfile): Active vision & PID tuning profile.
-        duration_sec (float): Simulated race length in seconds (default 60.0).
-        save_snapshot (bool): Export an annotated FPV + mini-map JPEG to ``tmp_debug/sim/``.
-
-    Returns:
-        ThemeVerificationReport: Complete benchmark and pass/fail metrics.
+    input: theme_name (str), profile (TunableProfile), duration_sec (float), save_snapshot (bool), realistic_mode (bool)
+    output: ThemeVerificationReport with lap, CTE, off-track, polarity, and FPS metrics
     """
-    sim = SimCarInterface(theme_name=theme_name)
+    sim = SimCarInterface(theme_name=theme_name, realistic_mode=realistic_mode)
     sim.connect()
     pipeline = ColorAgnosticVisionPipeline(profile=profile)
     autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+    if realistic_mode:
+        autopilot.latency_compensator.set_latency_ms(sim.latency_ms)
     renderer = TeslaOverlayRenderer()
 
     dt = settings.SIM_DT_SEC
@@ -271,15 +263,16 @@ def main() -> int:
 
     all_passed = True
     speed_modes = (
-        ("Default", profile, True),
-        ("Turbo 100%", turbo_profile, False),
+        ("Default", profile, True, False),
+        ("Turbo 100%", turbo_profile, False, False),
     )
-    for speed_label, active_prof, save_snap in speed_modes:
+    for speed_label, active_prof, save_snap, is_real in speed_modes:
         for theme_name in settings.SIM_AVAILABLE_THEMES:
             rep = run_theme_race(
                 theme_name=theme_name,
                 profile=active_prof,
                 save_snapshot=save_snap,
+                realistic_mode=is_real,
             )
             pol_short = (
                 "DARK_ON_LIGHT"
@@ -299,11 +292,36 @@ def main() -> int:
             ):
                 all_passed = False
 
+    # Sim-to-Real 170ms latency + camera noise verification
+    real_rep = run_theme_race(
+        theme_name=settings.SIM_THEME_WHITE_MAT,
+        profile=profile,
+        save_snapshot=False,
+        realistic_mode=True,
+    )
+    real_pol = (
+        "DARK_ON_LIGHT"
+        if real_rep.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        else "LIGHT_ON_DARK"
+    )
+    real_label = "White Mat [Sim-to-Real 170ms+Noise]"
+    print(
+        f"{real_label:<36} {real_pol:<18} {real_rep.laps_completed:>5d} "
+        f"{real_rep.best_lap_sec:>7.2f}s {real_rep.mean_cte_m:>7.3f}m "
+        f"{real_rep.off_track_violations:>7d} {real_rep.avg_fps:>7.1f}"
+    )
+    if not (
+        real_rep.polarity_matched
+        and real_rep.laps_completed >= 1
+        and real_rep.off_track_violations == 0
+    ):
+        all_passed = False
+
     recovery_ok = verify_off_track_recovery(profile=profile)
     print(f"\nOff-Track Recovery (RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE): {'PASS' if recovery_ok else 'FAIL'}")
 
     if all_passed and recovery_ok:
-        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes (Default & Turbo 100%) + verified off-track recovery!")
+        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes (Default, Turbo 100%, & Sim-to-Real 170ms+Noise) + verified off-track recovery!")
         return 0
 
     print("FAIL: One or more simulator themes or off-track recovery checks failed.")

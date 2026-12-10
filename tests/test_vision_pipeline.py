@@ -811,3 +811,53 @@ class TestTeslaOverlayRenderer:
             assert res.near_dashed_valid is True
         mean_ms = ((time.perf_counter() - t0) * settings.MS_PER_SECOND) / float(n_frames)
         assert mean_ms < 20.0
+
+    @pytest.mark.parametrize(
+        "ink_bgr",
+        [(215, 130, 35), (45, 70, 225)],
+        ids=["bright_blue_ink", "bright_red_ink"],
+    )
+    def test_color_agnostic_saturation_channel_detects_colored_marker_lines(
+        self,
+        ink_bgr: tuple[int, int, int],
+    ) -> None:
+        """Verify saturation-deviation fusion detects bright colored ink dashes on a white mat.
+
+        input: ink_bgr (tuple[int, int, int]) bright colored marker BGR color
+        output: None
+        """
+        # White mat (luma ~ 225) with high-saturation colored marker whose grayscale luma is high (~140..170)
+        frame = np.full((480, 640, 3), (228, 228, 228), dtype=np.uint8)
+        frame[:240, :] = (115, 112, 110)
+        cv2.line(frame, (110, 479), (205, 255), ink_bgr, 10)
+        cv2.line(frame, (530, 479), (435, 255), ink_bgr, 10)
+        for dy in (285, 340, 405):
+            cv2.rectangle(frame, (312, dy), (328, dy + 28), ink_bgr, -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+        assert vision.near_dashed_valid is True
+        assert len(vision.tracking.dashed_points) >= 2
+        for px, _ in vision.tracking.dashed_points:
+            assert abs(px - 320) < 30
+
+    def test_collinear_glare_broken_solid_border_merges_and_blocks_beyond_wall(self) -> None:
+        """Verify a glare-fractured outer solid border bridges collinearly into one opaque wall.
+
+        input: none
+        output: None
+        """
+        frame = np.full((480, 640, 3), (228, 228, 228), dtype=np.uint8)
+        frame[:250, :] = (112, 110, 108)
+        # Solid front-crossing wall broken in the middle by a 16px bright glare patch
+        cv2.line(frame, (20, 405), (292, 400), (20, 20, 20), 12)
+        cv2.line(frame, (318, 400), (620, 395), (20, 20, 20), 12)
+        # Fake dashes placed directly above the glare gap beyond the wall
+        for dy in (350, 315, 285):
+            cv2.rectangle(frame, (298, dy - 9), (314, dy + 9), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vision = pipeline.process(frame)
+        assert vision.boundary_visible is True
+        assert vision.near_dashed_valid is False
+        assert len(vision.tracking.dashed_points) == 0

@@ -41,6 +41,7 @@ class FramePacket:
     frame_id: int
     source_fps: float
     frame_age_ms: float = 0.0
+    is_stale: bool = False
 
 
 CaptureFactory = Callable[[Union[str, int]], Any]
@@ -97,6 +98,7 @@ class LatestFrameGrabber:
         self._unread_flag: bool = False
         self._frames_grabbed: int = 0
         self._dropped_frames: int = 0
+        self._stale_frames_dropped: int = 0
         self._reconnect_attempts: int = 0
         self._last_error: Optional[str] = None
         self._source_fps: float = settings.DEFAULT_VIDEO_FPS
@@ -239,6 +241,16 @@ class LatestFrameGrabber:
             return self._dropped_frames
 
     @property
+    def stale_frames_dropped(self) -> int:
+        """Return number of frames rejected by the freshness age gate.
+
+        input: none
+        output: integer count of frames dropped for exceeding max_frame_age_ms
+        """
+        with self._lock:
+            return self._stale_frames_dropped
+
+    @property
     def last_error(self) -> Optional[str]:
         """Return the most recent stream open/read error message, if any.
 
@@ -314,6 +326,7 @@ class LatestFrameGrabber:
             self._unread_flag = False
             self._frames_grabbed = 0
             self._dropped_frames = 0
+            self._stale_frames_dropped = 0
             self._reconnect_attempts = 0
             self._last_error = None
             self._stop_event.clear()
@@ -416,13 +429,34 @@ class LatestFrameGrabber:
             self._unread_flag = False
 
         age_ms = max(0.0, (time.monotonic() - packet.timestamp) * settings.MS_PER_SECOND)
+        is_stale = age_ms > settings.MAX_FRESH_FRAME_AGE_MS
         return FramePacket(
             frame=packet.frame.copy() if copy else packet.frame,
             timestamp=packet.timestamp,
             frame_id=packet.frame_id,
             source_fps=packet.source_fps,
             frame_age_ms=age_ms,
+            is_stale=is_stale,
         )
+
+    def read_fresh(
+        self,
+        copy: bool = True,
+        max_age_ms: float = settings.MAX_FRESH_FRAME_AGE_MS,
+    ) -> Optional[FramePacket]:
+        """Return the latest frame ONLY if its age is within the freshness gate.
+
+        input: copy (bool), max_age_ms (float) maximum permitted frame age in milliseconds
+        output: fresh FramePacket or None if unavailable or rejected as stale
+        """
+        pkt = self.read_latest(copy=copy)
+        if pkt is None:
+            return None
+        if pkt.frame_age_ms > max_age_ms:
+            with self._lock:
+                self._stale_frames_dropped += 1
+            return None
+        return pkt
 
     def get_latest_frame(self, copy: bool = True) -> Optional[FramePacket]:
         """Return the newest buffered frame packet without blocking on capture I/O.

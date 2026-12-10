@@ -69,14 +69,24 @@ MAX_STEERING_TRIM: int = 20
 DEFAULT_STEERING_MAX_RANGE: int = 64  # Default 0x80 +/- 64 -> 0x40..0xC0; tunable up to 127 (0x01..0xFF)
 MIN_STEERING_MAX_RANGE: int = 32
 MAX_STEERING_MAX_RANGE: int = 127
+# Asymmetric two-stage "knee" hardware steering calibration (smooth straight + tight hairpin lock)
+DEFAULT_STEERING_NORMAL_LEFT: int = 62
+DEFAULT_STEERING_NORMAL_RIGHT: int = 64
+DEFAULT_STEERING_MAX_LEFT: int = 127
+DEFAULT_STEERING_MAX_RIGHT: int = 96
+DEFAULT_STEERING_KNEE_THRESHOLD: float = 0.90
+MIN_STEERING_KNEE_THRESHOLD: float = 0.50
+MAX_STEERING_KNEE_THRESHOLD: float = 0.99
 DEFAULT_INVERT_STEERING: bool = False
-THROTTLE_BYTE_STOP: int = 0x80        # 128 = stop
-THROTTLE_BYTE_MIN_FWD: int = 0x89     # 137 = overcome real RC motor stall threshold (forward)
-THROTTLE_BYTE_MAX_FWD: int = 0xA4     # 164 = crisp safe indoor max forward speed (+36)
+THROTTLE_BYTE_STOP: int = 0x80        # 128 = stop (<0.25 s fast neutral braking)
+THROTTLE_BYTE_MIN_FWD: int = 0x8E     # 142 (0x80 + 14) = calibrated forward motor floor preventing corner stall
+THROTTLE_BYTE_MAX_FWD: int = 0xA6     # 166 (0x80 + 38) = traction-safe indoor forward ceiling preventing spinout
 THROTTLE_BYTE_MIN_REV: int = 0x75     # 117 = overcome real RC motor stall threshold (reverse)
 THROTTLE_BYTE_MAX_REV: int = 0x5C     # 92  = crisp safe indoor max reverse speed (-36)
 THROTTLE_FLOOR_FWD_MIN_BYTE: int = 0x81
 THROTTLE_FLOOR_FWD_MAX_BYTE: int = 0x9C
+THROTTLE_CEIL_FWD_MIN_BYTE: int = 0x8A
+THROTTLE_CEIL_FWD_MAX_BYTE: int = 0xC0
 THROTTLE_FLOOR_REV_MIN_BYTE: int = 0x62
 THROTTLE_FLOOR_REV_MAX_BYTE: int = 0x7F
 
@@ -96,6 +106,12 @@ RTSP_FFMPEG_AUTO_OPTIONS: str = "fflags;nobuffer|flags;low_delay|max_delay;0"
 RTSP_FFMPEG_TCP_OPTIONS: str = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
 RTSP_FFMPEG_UDP_OPTIONS: str = "rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0"
 RTSP_MAX_DRAIN_GRABS: int = 2
+MAX_FRESH_FRAME_AGE_MS: float = 350.0
+ISOLATED_STREAM_QUEUE_MAXSIZE: int = 1
+ISOLATED_STREAM_POLL_TIMEOUT_SEC: float = 0.005
+ISOLATED_STREAM_TERMINATE_TIMEOUT_SEC: float = 1.0
+DRIVING_ENGINE_LOOP_INTERVAL_SEC: float = 0.012
+DRIVING_ENGINE_IDLE_SLEEP_SEC: float = 0.003
 LIVE_LATENCY_EMA_ALPHA: float = 0.25
 FRAME_GRABBER_POLL_SLEEP_SEC: float = 0.002
 FRAME_GRABBER_RECONNECT_DELAY_SEC: float = 0.5
@@ -151,6 +167,15 @@ DEFAULT_ADAPTIVE_C_OFFSET: float = 12.0
 MIN_ADAPTIVE_C_OFFSET: float = 2.0
 MAX_ADAPTIVE_C_OFFSET: float = 30.0
 MIN_RELATIVE_CONTRAST: float = 24.0
+# Color-agnostic HSV saturation deviation channel (detects colored markers without hue hardcoding)
+SATURATION_BAND_COUNT: int = 6
+SATURATION_DEVIATION_THRESHOLD: float = 55.0
+SATURATION_CONTRAST_GATE_MIN: float = 8.0
+# Collinear broken-border bridging before wall occlusion mask
+BOUNDARY_GAP_BRIDGE_KERNEL_SIZE: int = 7
+BOUNDARY_COLLINEAR_MAX_GAP_RATIO: float = 0.14
+BOUNDARY_COLLINEAR_MAX_ANGLE_DIFF_DEG: float = 24.0
+BOUNDARY_COLLINEAR_LINK_THICKNESS_PX: int = 3
 
 # Polarity sampling patch (relative to ROI dimensions, centered near bottom)
 ROAD_PATCH_Y_START_RATIO: float = 0.68
@@ -536,12 +561,33 @@ TURN_MEMORY_EXIT_MAX_SLOPE_RAD: float = 0.24
 TURN_MEMORY_EXIT_STREAK: int = 2
 TURN_MEMORY_EXEC_SPEED_FACTOR: float = 0.88
 
-# System Latency Compensation (kinematic bicycle forward pose predictor)
+# System Latency Compensation (separate real-car vs simulator defaults)
 DEFAULT_SYSTEM_LATENCY_MS: float = 0.0
+DEFAULT_REAL_CAR_LATENCY_MS: float = 170.0
+DEFAULT_SIM_LATENCY_MS: float = 0.0
 MIN_SYSTEM_LATENCY_MS: float = 0.0
 MAX_SYSTEM_LATENCY_MS: float = 300.0
 LATENCY_COMP_SUBSTEP_SEC: float = 0.015
 LATENCY_HISTORY_MAX_LEN: int = 40
+LATENCY_SPEED_DERATE_PER_100MS: float = 0.14
+LATENCY_SPEED_MIN_SCALE: float = 0.60
+LATENCY_STEER_GAIN_DAMP_PER_100MS: float = 0.08
+LATENCY_STEER_GAIN_MIN_SCALE: float = 0.70
+
+# Race-smart recovery & fast S-turn flip / straight dropout grace parameters
+DEFAULT_ENABLE_AUTO_REVERSE_RECOVERY: bool = False
+S_TURN_FLIP_CONFIRM_FRAMES: int = 2
+S_TURN_FLIP_MIN_FAR_SLOPE_RAD: float = 0.34
+S_TURN_FLIP_MIN_FAR_ERR: float = 0.32
+STRAIGHT_DROPOUT_GRACE_FRAMES: int = 3
+STRAIGHT_DROPOUT_MAX_SLOPE_RAD: float = 0.20
+STRAIGHT_DROPOUT_DAMPING_FACTOR: float = 0.50
+# Normalized image-space PD + lookahead lane-width compensation constants
+IMAGE_PD_NEAR_KP: float = 128.0
+IMAGE_PD_NEAR_KD: float = 3.2
+IMAGE_PD_FAR_KF: float = 14.0
+IMAGE_PD_KNEE_CURVATURE_BOOST: float = 1.35
+IMAGE_PD_BLEND_WEIGHT: float = 0.20
 
 DEFAULT_STANLEY_HEADING_GAIN: float = 0.44
 DEFAULT_STANLEY_CTE_GAIN: float = 6.60
@@ -800,6 +846,13 @@ SIM_MINIMAP_SPAN_EPSILON: float = 1e-3
 COLOR_OFF_TRACK_BGR: Tuple[int, int, int] = (45, 60, 255)
 COLOR_MINIMAP_FRAME_BGR: Tuple[int, int, int] = (70, 95, 120)
 
+# Simulator Sim-to-Real hardware fidelity mode (170 ms latency queue + camera glare/jitter)
+SIM_REALISTIC_LATENCY_MS: float = 170.0
+SIM_REALISTIC_NOISE_STD: float = 5.5
+SIM_REALISTIC_GLARE_ALPHA: float = 0.14
+SIM_REALISTIC_JITTER_MAX_PX: int = 2
+SIM_REALISTIC_RNG_SEED: int = 42
+
 # Simulator visual theme identifiers
 SIM_THEME_WHITE_MAT: str = "White Mat / Black Lines"
 SIM_THEME_DARK_ASPHALT: str = "Dark Asphalt / White Lines"
@@ -901,6 +954,15 @@ SLIDER_LATENCY_DEFAULT_MS: int = int(round(DEFAULT_SYSTEM_LATENCY_MS))
 SLIDER_MAX_RANGE_MIN: int = MIN_STEERING_MAX_RANGE
 SLIDER_MAX_RANGE_MAX: int = MAX_STEERING_MAX_RANGE
 SLIDER_MAX_RANGE_DEFAULT: int = DEFAULT_STEERING_MAX_RANGE
+SLIDER_STEER_NORMAL_MIN: int = MIN_STEERING_MAX_RANGE
+SLIDER_STEER_NORMAL_MAX: int = MAX_STEERING_MAX_RANGE
+SLIDER_STEER_KNEE_MIN_PCT: int = int(round(MIN_STEERING_KNEE_THRESHOLD * PERCENT_SCALE))
+SLIDER_STEER_KNEE_MAX_PCT: int = int(round(MAX_STEERING_KNEE_THRESHOLD * PERCENT_SCALE))
+SLIDER_STEER_KNEE_DEFAULT_PCT: int = int(round(DEFAULT_STEERING_KNEE_THRESHOLD * PERCENT_SCALE))
+SLIDER_THROTTLE_FLOOR_MIN: int = THROTTLE_FLOOR_FWD_MIN_BYTE
+SLIDER_THROTTLE_FLOOR_MAX: int = THROTTLE_FLOOR_FWD_MAX_BYTE
+SLIDER_THROTTLE_CEIL_MIN: int = THROTTLE_CEIL_FWD_MIN_BYTE
+SLIDER_THROTTLE_CEIL_MAX: int = THROTTLE_CEIL_FWD_MAX_BYTE
 
 # Source identifiers
 SOURCE_SIMULATION: str = "Simulation"

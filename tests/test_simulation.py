@@ -455,3 +455,43 @@ class TestSimCarInterfaceAndAutonomousLaps:
         assert settings.CORNER_PHASE_STRAIGHT in seen_phases
         assert settings.CORNER_PHASE_BRAKE_ENTRY in seen_phases
         assert settings.CORNER_PHASE_APEX_ACCEL in seen_phases
+
+    def test_sim_to_real_170ms_latency_and_sensor_noise_completes_lap_zero_off_track(self) -> None:
+        """Verify autonomous driving completes >=1 lap with 0 off-track under 170ms latency and camera noise.
+
+        input: none
+        output: None
+        """
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(
+            theme_name=settings.SIM_THEME_WHITE_MAT,
+            realistic_mode=True,
+        )
+        assert sim.realistic_mode is True
+        assert sim.latency_ms == pytest.approx(settings.SIM_REALISTIC_LATENCY_MS)
+
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        autopilot.latency_compensator.set_latency_ms(sim.latency_ms)
+
+        dt = settings.SIM_DT_SEC
+        max_steps = int(round(35.0 / dt))
+        with sim:
+            snap = sim.reset()
+            for _ in range(max_steps):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=dt,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                    current_speed_mps=snap.state.speed_mps,
+                )
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=dt)
+                assert snap.state.off_track_violations == 0
+                if snap.state.laps_completed >= 1:
+                    break
+
+        assert snap.state.laps_completed >= 1
+        assert snap.state.off_track_violations == 0

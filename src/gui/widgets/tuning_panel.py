@@ -255,6 +255,9 @@ class TuningPanel(QFrame):
         self._stanley_heading_gain: float = settings.DEFAULT_STANLEY_HEADING_GAIN
         self._stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
         self._pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
+        self._throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
+        self._sim_latency_ms: float = settings.DEFAULT_SIM_LATENCY_MS
+        self._enable_auto_reverse_recovery: bool = settings.DEFAULT_ENABLE_AUTO_REVERSE_RECOVERY
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
@@ -383,6 +386,69 @@ class TuningPanel(QFrame):
             ),
             "Expands hardware UDP max steering byte range around 0x80 (default ±64 = 0x40..0xC0, up to ±127 = 0x01..0xFF) for tight 90° turns.",
         )
+        self._steer_norm_left_slider, self._steer_norm_left_lbl = self._add_slider(
+            layout,
+            "Steer Normal Left",
+            settings.SLIDER_STEER_NORMAL_MIN,
+            settings.SLIDER_STEER_NORMAL_MAX,
+            settings.DEFAULT_STEERING_NORMAL_LEFT,
+            lambda v: f"-{v}",
+            "Gentle left steering span up to the knee point for calm straightaway corrections.",
+        )
+        self._steer_norm_right_slider, self._steer_norm_right_lbl = self._add_slider(
+            layout,
+            "Steer Normal Right",
+            settings.SLIDER_STEER_NORMAL_MIN,
+            settings.SLIDER_STEER_NORMAL_MAX,
+            settings.DEFAULT_STEERING_NORMAL_RIGHT,
+            lambda v: f"+{v}",
+            "Gentle right steering span up to the knee point for asymmetric left/right tuning.",
+        )
+        self._steer_max_left_slider, self._steer_max_left_lbl = self._add_slider(
+            layout,
+            "Steer Max Left (Hairpin)",
+            settings.SLIDER_STEER_NORMAL_MIN,
+            settings.SLIDER_STEER_NORMAL_MAX,
+            settings.DEFAULT_STEERING_MAX_LEFT,
+            lambda v: f"-{v}",
+            "Full hairpin left lock byte span engaged past the steering knee threshold.",
+        )
+        self._steer_max_right_slider, self._steer_max_right_lbl = self._add_slider(
+            layout,
+            "Steer Max Right (Hairpin)",
+            settings.SLIDER_STEER_NORMAL_MIN,
+            settings.SLIDER_STEER_NORMAL_MAX,
+            settings.DEFAULT_STEERING_MAX_RIGHT,
+            lambda v: f"+{v}",
+            "Full hairpin right lock byte span engaged past the steering knee threshold.",
+        )
+        self._steer_knee_slider, self._steer_knee_lbl = self._add_slider(
+            layout,
+            "Steering Knee",
+            settings.SLIDER_STEER_KNEE_MIN_PCT,
+            settings.SLIDER_STEER_KNEE_MAX_PCT,
+            settings.SLIDER_STEER_KNEE_DEFAULT_PCT,
+            lambda v: f"{v}%",
+            "Deflection fraction where smooth steering transitions into full hairpin lock.",
+        )
+        self._motor_floor_slider, self._motor_floor_lbl = self._add_slider(
+            layout,
+            "Motor Floor (Fwd)",
+            settings.SLIDER_THROTTLE_FLOOR_MIN,
+            settings.SLIDER_THROTTLE_FLOOR_MAX,
+            settings.THROTTLE_BYTE_MIN_FWD,
+            lambda v: f"0x{v:02X} (+{v - settings.THROTTLE_BYTE_STOP})",
+            "Minimum forward UDP throttle byte overcoming motor static friction in slow corners.",
+        )
+        self._motor_cap_slider, self._motor_cap_lbl = self._add_slider(
+            layout,
+            "Motor Cap (Traction)",
+            settings.SLIDER_THROTTLE_CEIL_MIN,
+            settings.SLIDER_THROTTLE_CEIL_MAX,
+            settings.THROTTLE_BYTE_MAX_FWD,
+            lambda v: f"0x{v:02X} (+{v - settings.THROTTLE_BYTE_STOP})",
+            "Traction-safe hardware throttle ceiling preventing wheel spin on smooth racing mats.",
+        )
         self._cam_offset_slider, self._cam_offset_lbl = self._add_slider(
             layout,
             "Camera Center Offset",
@@ -394,12 +460,12 @@ class TuningPanel(QFrame):
         )
         self._latency_slider, self._latency_lbl = self._add_slider(
             layout,
-            "Latency Comp",
+            "Real-Car Latency Comp",
             settings.SLIDER_LATENCY_MIN_MS,
             settings.SLIDER_LATENCY_MAX_MS,
-            settings.SLIDER_LATENCY_DEFAULT_MS,
+            int(round(settings.DEFAULT_REAL_CAR_LATENCY_MS)),
             lambda v: f"{v} ms",
-            "Projects the car pose forward across RTSP+CV+UDP system delay (0 ms in sim, ~120-160 ms on live WiFi RC).",
+            "Projects the real RC car pose forward across RTSP+CV+UDP delay (default 170 ms on hardware).",
         )
         self._invert_steer_chk = QCheckBox("Invert Hardware Steering")
         self._invert_steer_chk.setChecked(settings.DEFAULT_INVERT_STEERING)
@@ -542,6 +608,9 @@ class TuningPanel(QFrame):
             self._stanley_heading_gain = profile.stanley_heading_gain
             self._stanley_cte_gain = profile.stanley_cte_gain
             self._pure_pursuit_gain = profile.pure_pursuit_gain
+            self._throttle_min_move_rev = profile.throttle_min_move_rev
+            self._sim_latency_ms = profile.sim_latency_ms
+            self._enable_auto_reverse_recovery = profile.enable_auto_reverse_recovery
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
@@ -561,8 +630,17 @@ class TuningPanel(QFrame):
             self._contrast_slider.setValue(int(round(profile.adaptive_c_offset)))
             self._trim_slider.setValue(int(profile.steering_trim))
             self._max_range_slider.setValue(int(profile.steering_max_range))
+            self._steer_norm_left_slider.setValue(int(profile.steering_normal_left))
+            self._steer_norm_right_slider.setValue(int(profile.steering_normal_right))
+            self._steer_max_left_slider.setValue(int(profile.steering_max_left))
+            self._steer_max_right_slider.setValue(int(profile.steering_max_right))
+            self._steer_knee_slider.setValue(
+                int(round(profile.steering_knee_threshold * settings.PERCENT_SCALE))
+            )
+            self._motor_floor_slider.setValue(int(profile.throttle_min_move_fwd))
+            self._motor_cap_slider.setValue(int(profile.throttle_max_fwd))
             self._cam_offset_slider.setValue(int(round(profile.camera_center_offset_pct)))
-            self._latency_slider.setValue(int(round(profile.system_latency_ms)))
+            self._latency_slider.setValue(int(round(profile.real_car_latency_ms)))
             self._invert_steer_chk.setChecked(bool(profile.invert_steering))
         finally:
             self._suppress_emit = False
@@ -587,6 +665,12 @@ class TuningPanel(QFrame):
             settings.MIN_TARGET_CRUISE_SPEED_PCT,
             min(settings.MAX_TARGET_CRUISE_SPEED_PCT, self._target_cruise_speed_pct),
         )
+        norm_left = int(self._steer_norm_left_slider.value())
+        norm_right = int(self._steer_norm_right_slider.value())
+        max_left = max(norm_left, int(self._steer_max_left_slider.value()))
+        max_right = max(norm_right, int(self._steer_max_right_slider.value()))
+        motor_floor = int(self._motor_floor_slider.value())
+        motor_cap = max(motor_floor + 1, int(self._motor_cap_slider.value()))
         return TunableProfile(
             roi_top_ratio=float(self._roi_slider.value()) / settings.PERCENT_SCALE,
             adaptive_block_size=self._adaptive_block_size,
@@ -604,9 +688,20 @@ class TuningPanel(QFrame):
             pure_pursuit_gain=self._pure_pursuit_gain,
             steering_trim=int(self._trim_slider.value()),
             steering_max_range=int(self._max_range_slider.value()),
+            steering_normal_left=norm_left,
+            steering_normal_right=norm_right,
+            steering_max_left=max_left,
+            steering_max_right=max_right,
+            steering_knee_threshold=float(self._steer_knee_slider.value()) / settings.PERCENT_SCALE,
+            throttle_min_move_fwd=motor_floor,
+            throttle_max_fwd=motor_cap,
+            throttle_min_move_rev=self._throttle_min_move_rev,
             camera_center_offset_pct=float(self._cam_offset_slider.value()),
             invert_steering=bool(self._invert_steer_chk.isChecked()),
-            system_latency_ms=float(self._latency_slider.value()),
+            system_latency_ms=self._sim_latency_ms,
+            real_car_latency_ms=float(self._latency_slider.value()),
+            sim_latency_ms=self._sim_latency_ms,
+            enable_auto_reverse_recovery=self._enable_auto_reverse_recovery,
         )
 
     def _on_any_control_changed(self) -> None:

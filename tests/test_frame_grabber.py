@@ -489,6 +489,54 @@ class TestLatestFrameGrabber:
             release_grab.set()
             grabber.stop()
 
+    def test_isolated_stream_grabber_freshness_gate_and_clean_spawn_shutdown(self) -> None:
+        """Verify freshness gate drops stale frames and Windows spawn-safe IsolatedStreamGrabber stops cleanly.
+
+        input: none
+        output: None
+        """
+        from src.hardware import IsolatedStreamGrabber
+
+        # 1. Freshness gate drops stale frame exceeding max_age_ms
+        mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
+        grabber_fb = IsolatedStreamGrabber(
+            source="rtsp://freshness-test",
+            use_process=False,
+            capture_factory=lambda _s: mock_cap,
+            max_frame_age_ms=250.0,
+        )
+        assert grabber_fb.start(blocking=True) is True
+        try:
+            deadline = time.monotonic() + 1.0
+            fresh_pkt = None
+            while fresh_pkt is None and time.monotonic() < deadline:
+                fresh_pkt = grabber_fb.read_fresh(copy=True, max_age_ms=250.0)
+                time.sleep(0.005)
+            assert fresh_pkt is not None
+            assert fresh_pkt.is_stale is False
+
+            # Ultra-tight 0.0 ms freshness gate rejects aged frame cleanly
+            time.sleep(0.015)
+            stale_res = grabber_fb.read_fresh(copy=True, max_age_ms=0.001)
+            assert stale_res is None
+            assert grabber_fb.stale_frames_dropped >= 1
+        finally:
+            grabber_fb.stop()
+
+        # 2. Real Windows spawn-safe OS process starts non-blockingly and terminates with zero orphans
+        proc_grabber = IsolatedStreamGrabber(
+            source="rtsp://127.0.0.1:1/unreachable",
+            use_process=True,
+            reconnect_delay_sec=0.05,
+        )
+        t0 = time.monotonic()
+        assert proc_grabber.start(blocking=False) is True
+        assert (time.monotonic() - t0) < 0.5
+        assert proc_grabber.is_running is True
+        proc_grabber.stop()
+        assert proc_grabber.is_running is False
+        assert proc_grabber._proc is None
+
 
 class TestVideoFilePlayer:
     """Tests local video playback controls (Play, Pause, Step, Replay, Loop).

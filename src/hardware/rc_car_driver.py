@@ -78,7 +78,13 @@ class RCCarDriver(CarInterface):
         self._speed_pct: float = settings.SPEED_PERCENT_MIN
         self._steering_trim: int = settings.DEFAULT_STEERING_TRIM
         self._steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
+        self._steering_normal_left: Optional[int] = None
+        self._steering_normal_right: Optional[int] = None
+        self._steering_max_left: Optional[int] = None
+        self._steering_max_right: Optional[int] = None
+        self._steering_knee_threshold: float = settings.DEFAULT_STEERING_KNEE_THRESHOLD
         self._throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD
+        self._throttle_max_fwd: int = settings.THROTTLE_BYTE_MAX_FWD
         self._throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
         self._invert_steering: bool = settings.DEFAULT_INVERT_STEERING
         self._current_packet: bytes = UDPProtocol.build_stop_packet()
@@ -202,10 +208,16 @@ class RCCarDriver(CarInterface):
         steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE,
         throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD,
         throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV,
+        throttle_max_fwd: int = settings.THROTTLE_BYTE_MAX_FWD,
+        steering_normal_left: Optional[int] = None,
+        steering_normal_right: Optional[int] = None,
+        steering_max_left: Optional[int] = None,
+        steering_max_right: Optional[int] = None,
+        steering_knee_threshold: float = settings.DEFAULT_STEERING_KNEE_THRESHOLD,
     ) -> None:
-        """Update real RC hardware steering trim, inversion, max turn range, and motor floors live.
+        """Update real RC steering trim, asymmetric knee bounds, inversion, and motor floor/cap live.
 
-        input: steering_trim (int), invert_steering (bool), steering_max_range (int), throttle_min_move_fwd (int), throttle_min_move_rev (int)
+        input: steering_trim (int), invert_steering (bool), steering_max_range (int), throttle_min_move_fwd (int), throttle_min_move_rev (int), throttle_max_fwd (int), steering_normal_left (Optional[int]), steering_normal_right (Optional[int]), steering_max_left (Optional[int]), steering_max_right (Optional[int]), steering_knee_threshold (float)
         output: None
         """
         with self._lock:
@@ -219,10 +231,57 @@ class RCCarDriver(CarInterface):
                 settings.MIN_STEERING_MAX_RANGE,
                 settings.MAX_STEERING_MAX_RANGE,
             )
+            self._steering_normal_left = (
+                None
+                if steering_normal_left is None
+                else UDPProtocol.clamp_int(
+                    steering_normal_left,
+                    settings.MIN_STEERING_MAX_RANGE,
+                    settings.MAX_STEERING_MAX_RANGE,
+                )
+            )
+            self._steering_normal_right = (
+                None
+                if steering_normal_right is None
+                else UDPProtocol.clamp_int(
+                    steering_normal_right,
+                    settings.MIN_STEERING_MAX_RANGE,
+                    settings.MAX_STEERING_MAX_RANGE,
+                )
+            )
+            self._steering_max_left = (
+                None
+                if steering_max_left is None
+                else UDPProtocol.clamp_int(
+                    steering_max_left,
+                    settings.MIN_STEERING_MAX_RANGE,
+                    settings.MAX_STEERING_MAX_RANGE,
+                )
+            )
+            self._steering_max_right = (
+                None
+                if steering_max_right is None
+                else UDPProtocol.clamp_int(
+                    steering_max_right,
+                    settings.MIN_STEERING_MAX_RANGE,
+                    settings.MAX_STEERING_MAX_RANGE,
+                )
+            )
+            self._steering_knee_threshold = UDPProtocol.clamp_float(
+                steering_knee_threshold,
+                settings.MIN_STEERING_KNEE_THRESHOLD,
+                settings.MAX_STEERING_KNEE_THRESHOLD,
+                nan_default=settings.DEFAULT_STEERING_KNEE_THRESHOLD,
+            )
             self._throttle_min_move_fwd = UDPProtocol.clamp_int(
                 throttle_min_move_fwd,
                 settings.THROTTLE_FLOOR_FWD_MIN_BYTE,
                 settings.THROTTLE_FLOOR_FWD_MAX_BYTE,
+            )
+            self._throttle_max_fwd = UDPProtocol.clamp_int(
+                throttle_max_fwd,
+                settings.THROTTLE_CEIL_FWD_MIN_BYTE,
+                settings.THROTTLE_CEIL_FWD_MAX_BYTE,
             )
             self._throttle_min_move_rev = UDPProtocol.clamp_int(
                 throttle_min_move_rev,
@@ -297,7 +356,13 @@ class RCCarDriver(CarInterface):
             trim = self._steering_trim
             invert = self._invert_steering
             max_range = self._steering_max_range
+            norm_left = self._steering_normal_left
+            norm_right = self._steering_normal_right
+            max_left = self._steering_max_left
+            max_right = self._steering_max_right
+            knee = self._steering_knee_threshold
             min_fwd = self._throttle_min_move_fwd
+            max_fwd = self._throttle_max_fwd
             min_rev = self._throttle_min_move_rev
         packet = UDPProtocol.build_packet(
             clamped_wheel,
@@ -308,6 +373,12 @@ class RCCarDriver(CarInterface):
             steering_max_range=max_range,
             throttle_min_move_fwd=min_fwd,
             throttle_min_move_rev=min_rev,
+            throttle_max_fwd=max_fwd,
+            steering_normal_left=norm_left,
+            steering_normal_right=norm_right,
+            steering_max_left=max_left,
+            steering_max_right=max_right,
+            steering_knee_threshold=knee,
         )
 
         with self._lock:

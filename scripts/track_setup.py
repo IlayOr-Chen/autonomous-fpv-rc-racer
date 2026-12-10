@@ -180,6 +180,12 @@ class TrackSetupWizard:
             steering_max_range=profile.steering_max_range,
             throttle_min_move_fwd=profile.throttle_min_move_fwd,
             throttle_min_move_rev=profile.throttle_min_move_rev,
+            throttle_max_fwd=profile.throttle_max_fwd,
+            steering_normal_left=profile.steering_normal_left,
+            steering_normal_right=profile.steering_normal_right,
+            steering_max_left=profile.steering_max_left,
+            steering_max_right=profile.steering_max_right,
+            steering_knee_threshold=profile.steering_knee_threshold,
         )
 
         print("\n=== RC CAR FIELD HARDWARE CALIBRATION WIZARD ===")
@@ -213,16 +219,18 @@ class TrackSetupWizard:
             # Step C: Live RTSP Latency Probe
             measured_latency = self._probe_rtsp_latency(grabber=grabber, profile=profile)
             if measured_latency is not None:
-                profile.system_latency_ms = measured_latency
+                profile.real_car_latency_ms = measured_latency
 
             ProfileManager.save(profile, self._profile_path)
             print(f"\n[Saved] Updated hardware calibration in {self._profile_path}:")
             print(
                 f"  throttle_min_move_fwd=0x{profile.throttle_min_move_fwd:02X}, "
+                f"throttle_max_fwd=0x{profile.throttle_max_fwd:02X}, "
                 f"throttle_min_move_rev=0x{profile.throttle_min_move_rev:02X}, "
                 f"steering_trim={profile.steering_trim:+d}, "
-                f"steering_max_range=+/-{profile.steering_max_range}, "
-                f"system_latency_ms={profile.system_latency_ms:.1f} ms"
+                f"knee_L={profile.steering_normal_left}/{profile.steering_max_left}, "
+                f"knee_R={profile.steering_normal_right}/{profile.steering_max_right}, "
+                f"real_car_latency_ms={profile.real_car_latency_ms:.1f} ms"
             )
             return profile
         except KeyboardInterrupt:

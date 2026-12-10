@@ -60,11 +60,20 @@ class TunableProfile:
     pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
     steering_trim: int = settings.DEFAULT_STEERING_TRIM
     steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
+    steering_normal_left: int = settings.DEFAULT_STEERING_NORMAL_LEFT
+    steering_normal_right: int = settings.DEFAULT_STEERING_NORMAL_RIGHT
+    steering_max_left: int = settings.DEFAULT_STEERING_MAX_LEFT
+    steering_max_right: int = settings.DEFAULT_STEERING_MAX_RIGHT
+    steering_knee_threshold: float = settings.DEFAULT_STEERING_KNEE_THRESHOLD
     throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD
+    throttle_max_fwd: int = settings.THROTTLE_BYTE_MAX_FWD
     throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
     camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
     invert_steering: bool = settings.DEFAULT_INVERT_STEERING
     system_latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS
+    real_car_latency_ms: float = settings.DEFAULT_REAL_CAR_LATENCY_MS
+    sim_latency_ms: float = settings.DEFAULT_SIM_LATENCY_MS
+    enable_auto_reverse_recovery: bool = settings.DEFAULT_ENABLE_AUTO_REVERSE_RECOVERY
 
     @property
     def roi_horizon_ratio(self) -> float:
@@ -189,6 +198,39 @@ class TunableProfile:
                 f"{settings.MAX_STEERING_MAX_RANGE}], got {self.steering_max_range}."
             )
 
+        for name, val in (
+            ("steering_normal_left", self.steering_normal_left),
+            ("steering_normal_right", self.steering_normal_right),
+            ("steering_max_left", self.steering_max_left),
+            ("steering_max_right", self.steering_max_right),
+        ):
+            if not (settings.MIN_STEERING_MAX_RANGE <= val <= settings.MAX_STEERING_MAX_RANGE):
+                raise ValueError(
+                    f"{name} must be in [{settings.MIN_STEERING_MAX_RANGE}, "
+                    f"{settings.MAX_STEERING_MAX_RANGE}], got {val}."
+                )
+
+        if self.steering_max_left < self.steering_normal_left:
+            raise ValueError(
+                f"steering_max_left ({self.steering_max_left}) cannot be less than "
+                f"steering_normal_left ({self.steering_normal_left})."
+            )
+        if self.steering_max_right < self.steering_normal_right:
+            raise ValueError(
+                f"steering_max_right ({self.steering_max_right}) cannot be less than "
+                f"steering_normal_right ({self.steering_normal_right})."
+            )
+
+        if not (
+            settings.MIN_STEERING_KNEE_THRESHOLD
+            <= self.steering_knee_threshold
+            <= settings.MAX_STEERING_KNEE_THRESHOLD
+        ):
+            raise ValueError(
+                f"steering_knee_threshold must be in [{settings.MIN_STEERING_KNEE_THRESHOLD}, "
+                f"{settings.MAX_STEERING_KNEE_THRESHOLD}], got {self.steering_knee_threshold}."
+            )
+
         if not (
             settings.THROTTLE_FLOOR_FWD_MIN_BYTE
             <= self.throttle_min_move_fwd
@@ -197,6 +239,22 @@ class TunableProfile:
             raise ValueError(
                 f"throttle_min_move_fwd must be in [{settings.THROTTLE_FLOOR_FWD_MIN_BYTE}, "
                 f"{settings.THROTTLE_FLOOR_FWD_MAX_BYTE}], got {self.throttle_min_move_fwd}."
+            )
+
+        if not (
+            settings.THROTTLE_CEIL_FWD_MIN_BYTE
+            <= self.throttle_max_fwd
+            <= settings.THROTTLE_CEIL_FWD_MAX_BYTE
+        ):
+            raise ValueError(
+                f"throttle_max_fwd must be in [{settings.THROTTLE_CEIL_FWD_MIN_BYTE}, "
+                f"{settings.THROTTLE_CEIL_FWD_MAX_BYTE}], got {self.throttle_max_fwd}."
+            )
+
+        if self.throttle_max_fwd <= self.throttle_min_move_fwd:
+            raise ValueError(
+                f"throttle_max_fwd ({self.throttle_max_fwd}) must exceed "
+                f"throttle_min_move_fwd ({self.throttle_min_move_fwd})."
             )
 
         if not (
@@ -220,16 +278,21 @@ class TunableProfile:
                 f"{settings.MAX_CAMERA_CENTER_OFFSET_PCT}], got {self.camera_center_offset_pct}."
             )
 
-        if not (
-            settings.MIN_SYSTEM_LATENCY_MS
-            <= self.system_latency_ms
-            <= settings.MAX_SYSTEM_LATENCY_MS
+        for lat_name, lat_val in (
+            ("system_latency_ms", self.system_latency_ms),
+            ("real_car_latency_ms", self.real_car_latency_ms),
+            ("sim_latency_ms", self.sim_latency_ms),
         ):
-            raise ValueError(
-                f"system_latency_ms must be in "
-                f"[{settings.MIN_SYSTEM_LATENCY_MS}, "
-                f"{settings.MAX_SYSTEM_LATENCY_MS}], got {self.system_latency_ms}."
-            )
+            if not (
+                settings.MIN_SYSTEM_LATENCY_MS
+                <= lat_val
+                <= settings.MAX_SYSTEM_LATENCY_MS
+            ):
+                raise ValueError(
+                    f"{lat_name} must be in "
+                    f"[{settings.MIN_SYSTEM_LATENCY_MS}, "
+                    f"{settings.MAX_SYSTEM_LATENCY_MS}], got {lat_val}."
+                )
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the tunable profile into a plain dictionary.
