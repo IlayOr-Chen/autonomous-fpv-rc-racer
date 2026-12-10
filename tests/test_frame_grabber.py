@@ -462,11 +462,13 @@ class TestLatestFrameGrabber:
                 """
                 return (self._cached is not None, self._cached)
 
-        # Confirm default RTSP options do not force stalled UDP transport
+        # Confirm default RTSP options include zero-delay UDP-first with TCP fallback
         default_opts = LatestFrameGrabber._resolve_rtsp_option_candidates(
             settings.RTSP_DEFAULT_TRANSPORT
         )
-        assert "rtsp_transport;udp" not in default_opts[0]
+        assert "max_delay;0" in default_opts[0]
+        assert "rtsp_transport;udp" in default_opts[0]
+        assert "rtsp_transport;tcp" in default_opts[1]
 
         cap = _SlowGrabCapture()
         grabber = LatestFrameGrabber(

@@ -435,3 +435,31 @@ class TestRCCarDriver:
             assert "Simulated WiFi drop" in driver.last_error
         finally:
             driver.disconnect()
+
+    def test_unchanged_send_control_does_not_flood_duplicate_udp_packets(self) -> None:
+        """Verify repeated identical send_control calls do not flood UDP beyond the 20 Hz heartbeat.
+
+        input: none
+        output: None
+        """
+        sock = MockUDPSocket()
+        driver = RCCarDriver(
+            heartbeat_interval_sec=1.0,
+            safety_stop_interval_sec=0.0,
+            sock=sock,
+        )
+        driver.connect()
+        try:
+            sock.sent.clear()
+            # First change transmits immediately
+            driver.send_control(50.0, 60.0)
+            assert len(sock.sent) == 1
+            # 20 identical calls must NOT flood extra UDP packets
+            for _ in range(20):
+                driver.send_control(50.0, 60.0)
+            assert len(sock.sent) == 1
+            # Next real change transmits immediately
+            driver.send_control(80.0, 60.0)
+            assert len(sock.sent) == 2
+        finally:
+            driver.disconnect()

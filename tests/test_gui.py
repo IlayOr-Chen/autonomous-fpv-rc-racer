@@ -383,7 +383,20 @@ class TestMissionControlGUI:
             assert len(sock.packets) >= 1
             assert sock.packets[-1][settings.UDP_THROTTLE_BYTE_INDEX] > settings.THROTTLE_BYTE_STOP
 
-            # Release W -> neutral stop packet must also dispatch immediately in < 10 ms
+            # OS key auto-repeat Release/Press while holding W must be ignored (never send STOP!)
+            sock.packets.clear()
+            w_repeat_rel = QKeyEvent(
+                QEvent.Type.KeyRelease,
+                Qt.Key.Key_W,
+                Qt.KeyboardModifier.NoModifier,
+                "",
+                True,
+            )
+            win.eventFilter(win, w_repeat_rel)
+            assert win._manual_keys.forward is True
+            assert len(sock.packets) == 0
+
+            # Real Release W -> neutral stop packet must dispatch immediately in < 10 ms
             sock.packets.clear()
             w_up = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier)
             t1 = time.perf_counter()

@@ -313,8 +313,9 @@ class RCCarDriver(CarInterface):
         with self._lock:
             self._wheel_pct = clamped_wheel
             self._speed_pct = clamped_speed
+            packet_changed = packet != self._current_packet
             self._current_packet = packet
-            sock = self._socket if self._connected else None
+            sock = self._socket if (self._connected and packet_changed) else None
         if sock is not None:
             self._transmit_packet(sock, packet)
 

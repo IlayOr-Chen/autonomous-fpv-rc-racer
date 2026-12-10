@@ -1478,6 +1478,20 @@ class MissionControlWindow(QMainWindow):
             self._dispatch_manual_live_udp_immediately()
             return True
 
+        if key in (
+            Qt.Key.Key_W,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_S,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_A,
+            Qt.Key.Key_Left,
+            Qt.Key.Key_D,
+            Qt.Key.Key_Right,
+        ):
+            # Ignore OS key-repeat Release/Press pairs so holding a drive key never stutters STOP/GO
+            if event.isAutoRepeat():
+                return True
+
         changed = False
         if key in (Qt.Key.Key_W, Qt.Key.Key_Up):
             changed = self._manual_keys.forward != is_press
