@@ -482,6 +482,7 @@ class MissionControlWindow(QMainWindow):
             self._recovery_chk.setChecked(True)
             self._autopilot.set_auto_recovery_enabled(True)
             self._autopilot.configure_source_latency(is_live_rc=False)
+            self._vision.configure_source_roi(is_live_rc=False)
             self._autopilot.set_mode(settings.MODE_AUTONOMOUS)
             self._render_current_sim_frame(step_sim=False)
             self._set_status(f"Switched to Simulation ({self._sim.theme.name})")
@@ -491,6 +492,7 @@ class MissionControlWindow(QMainWindow):
             self._recovery_chk.setChecked(False)
             self._autopilot.set_auto_recovery_enabled(False)
             self._autopilot.configure_source_latency(is_live_rc=False)
+            self._vision.configure_source_roi(is_live_rc=False)
             self._refresh_video_list()
             self._open_selected_video()
 
@@ -500,6 +502,7 @@ class MissionControlWindow(QMainWindow):
             self._recovery_chk.setChecked(self._profile.enable_auto_reverse_recovery)
             self._autopilot.set_auto_recovery_enabled(self._profile.enable_auto_reverse_recovery)
             self._autopilot.configure_source_latency(is_live_rc=True)
+            self._vision.configure_source_roi(is_live_rc=True)
             self._autopilot.set_mode(settings.MODE_MANUAL)
             self._reconnect_live_rc()
 

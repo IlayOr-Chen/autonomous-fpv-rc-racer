@@ -174,6 +174,11 @@ class BottomUpLaneTracker:
                 / max(settings.EPSILON_SAFE_DIV, scale_y),
             )
 
+        prev_slope_rad: Optional[float] = (
+            math.atan(self._last_slope_dx_dy)
+            if self._last_chain_len >= settings.MIN_POINTS_FOR_SLOPE
+            else None
+        )
         chain = self._chain_dashes_bottom_up(
             blobs=dash_blobs,
             cal_center_work=cal_center_work,
@@ -183,6 +188,7 @@ class BottomUpLaneTracker:
             active_top_y=active_top_y,
             road_bool=road_bool,
             solid_border_bool=solid_border_bool,
+            prev_slope_rad=prev_slope_rad,
         )
         if not chain:
             fallback = self._build_turn_memory_fallback(frame_width)
@@ -441,6 +447,11 @@ class BottomUpLaneTracker:
                 if peak_contrast < settings.DASH_MIN_PEAK_CONTRAST:
                     continue
 
+            # Reject ragged/hollow multi-stroke characters (#2) and irregular floor smudges
+            fill_ratio = float(area) / float(max(1, bw * bh))
+            if area >= min_solidity_area and fill_ratio < settings.DASH_MIN_FILL_RATIO:
+                continue
+
             # Convex-hull solidity filter: reject handwritten '#2' multi-stroke characters & clutter
             if area >= min_solidity_area and np.any(comp_mask):
                 sub_u8 = comp_mask.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
@@ -650,29 +661,12 @@ class BottomUpLaneTracker:
         active_top_y: int,
         road_bool: Optional[np.ndarray] = None,
         solid_border_bool: Optional[np.ndarray] = None,
+        prev_slope_rad: Optional[float] = None,
     ) -> List[DashBlob]:
         """Select the closest active-lane anchor dash P_0 and chain upward dash-by-dash.
 
-        Description:
-            Evaluates candidate bottom-zone anchor dashes using proximity to the
-            calibrated camera center (plus temporal anchor continuity and
-            multi-dash chain support), then chains consecutive upward dashes
-            within a perspective-scaled step radius, lateral corridor step,
-            and road-corridor bridge check so neighboring loops or outer marks
-            are never linked.
-
-        Args:
-            blobs (List[DashBlob]): Filtered dash blobs sorted bottom-to-top.
-            cal_center_work (float): Calibrated camera horizontal center in ROI px.
-            prev_anchor_work (Optional[Tuple[float, float]]): Previous frame anchor.
-            roi_h (int): Full working ROI height in pixels.
-            roi_w (int): Full working ROI width in pixels.
-            active_top_y (int): Top row of active band in pixels.
-            road_bool (Optional[np.ndarray]): Optional boolean road surface mask.
-            solid_border_bool (Optional[np.ndarray]): Optional boolean solid border mask.
-
-        Returns:
-            List[DashBlob]: Ordered bottom-to-top chained center dashes.
+        input: blobs (List[DashBlob]), cal_center_work (float), prev_anchor_work (Optional[Tuple[float, float]]), roi_h (int), roi_w (int), active_top_y (int), road_bool (Optional[np.ndarray]), solid_border_bool (Optional[np.ndarray]), prev_slope_rad (Optional[float])
+        output: ordered bottom-to-top list of chained center DashBlob objects
         """
         if not blobs:
             return []
@@ -690,6 +684,7 @@ class BottomUpLaneTracker:
                 active_top_y=active_top_y,
                 road_bool=road_bool,
                 solid_border_bool=solid_border_bool,
+                prev_slope_rad=prev_slope_rad,
             )
 
             # Anchor preference: close to bottom + near camera center (or previous anchor)
@@ -739,30 +734,21 @@ class BottomUpLaneTracker:
         active_top_y: int,
         road_bool: Optional[np.ndarray] = None,
         solid_border_bool: Optional[np.ndarray] = None,
+        prev_slope_rad: Optional[float] = None,
     ) -> List[DashBlob]:
-        """Grow one greedy bottom-up nearest-neighbor chain starting at ``blobs[start_idx]``.
+        """Grow one greedy bottom-up nearest-neighbor chain starting at blobs[start_idx].
 
-        Description:
-            Iteratively links the nearest unused blob strictly above the current
-            dash (y_next < y_curr) inside the perspective-scaled step radius,
-            lateral jump bound, forward cone angle, and unbroken road-corridor
-            bridge (never crossing a solid outer border).
-
-        Args:
-            blobs (List[DashBlob]): All candidate dash blobs.
-            start_idx (int): Index of the starting anchor dash P_0.
-            roi_h (int): Working ROI height in pixels.
-            roi_w (int): Working ROI width in pixels.
-            active_top_y (int): Top row of active band in pixels.
-            road_bool (Optional[np.ndarray]): Optional boolean road mask.
-            solid_border_bool (Optional[np.ndarray]): Optional boolean solid border mask.
-
-        Returns:
-            List[DashBlob]: Chained dashes from P_0 upward.
+        input: blobs (List[DashBlob]), start_idx (int), roi_h (int), roi_w (int), active_top_y (int), road_bool (Optional[np.ndarray]), solid_border_bool (Optional[np.ndarray]), prev_slope_rad (Optional[float])
+        output: bottom-to-top list of sequentially chained DashBlob objects
         """
         chain: List[DashBlob] = [blobs[start_idx]]
         used: set[int] = {start_idx}
         prev_angle_rad: Optional[float] = None
+        expected_first_rad = (
+            settings.DASH_CHAIN_PREV_SLOPE_PRIOR_WEIGHT * prev_slope_rad
+            if prev_slope_rad is not None
+            else 0.0
+        )
         first_max_rad = math.radians(settings.DASH_CHAIN_FIRST_MAX_ANGLE_DEG)
         turn_max_rad = math.radians(settings.DASH_CHAIN_MAX_TURN_DELTA_DEG)
         active_span = float(max(1, roi_h - active_top_y))
@@ -800,11 +786,16 @@ class BottomUpLaneTracker:
                 if dist > max_step_px:
                     continue
 
+                # Perspective area gate: only reject sudden ballooning when curr is not bottom-clipped
+                curr_is_complete = curr.cy < (float(roi_h) - settings.DASH_CHAIN_BOTTOM_CLIP_MARGIN_PX)
+                if curr_is_complete and cand.area > (curr.area * settings.DASH_CHAIN_MAX_AREA_GROWTH):
+                    continue
+
                 seg_angle = math.atan2(dx, dy)
                 if prev_angle_rad is None:
-                    angle_diff = abs(seg_angle)
-                    if angle_diff > first_max_rad:
+                    if abs(seg_angle) > first_max_rad:
                         continue
+                    angle_diff = abs(seg_angle - expected_first_rad)
                 else:
                     angle_diff = abs(seg_angle - prev_angle_rad)
                     if angle_diff > turn_max_rad:
@@ -829,7 +820,14 @@ class BottomUpLaneTracker:
                     ):
                         continue
 
-                cost = dist * (1.0 + settings.DASH_CHAIN_ANGLE_COST_WEIGHT * angle_diff)
+                # Penalize tiny stray specks compared to consistent-sized dashes
+                area_ratio = min(curr.area, cand.area) / max(1.0, max(curr.area, cand.area))
+                size_penalty = settings.DASH_CHAIN_SIZE_PENALTY_WEIGHT * (1.0 - area_ratio)
+                cost = dist * (
+                    1.0
+                    + settings.DASH_CHAIN_ANGLE_COST_WEIGHT * angle_diff
+                    + size_penalty
+                )
                 if cost < best_cost:
                     best_cost = cost
                     best_idx = idx

@@ -50,6 +50,7 @@ class ColorAgnosticPreprocessor:
             tileGridSize=settings.CLAHE_TILE_GRID_SIZE,
         )
         self._last_polarity: Optional[str] = None
+        self._roi_top_override: Optional[float] = None
         self._open_kernel: np.ndarray = cv2.getStructuringElement(
             cv2.MORPH_RECT,
             (settings.MORPH_OPEN_KERNEL_SIZE, settings.MORPH_OPEN_KERNEL_SIZE),
@@ -66,20 +67,36 @@ class ColorAgnosticPreprocessor:
             cv2.MORPH_ELLIPSE,
             (settings.ROAD_ERODE_KERNEL_SIZE, settings.ROAD_ERODE_KERNEL_SIZE),
         )
+        self._border_horiz_open_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.BORDER_HORIZ_OPEN_W, settings.BORDER_HORIZ_OPEN_H),
+        )
+        self._border_horiz_close_kernel: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.BORDER_HORIZ_CLOSE_W, settings.BORDER_HORIZ_CLOSE_H),
+        )
+
+    def set_roi_top_override(self, ratio: Optional[float]) -> None:
+        """Override the active vertical ROI horizon ratio for live-camera vs simulator geometry.
+
+        input: ratio (Optional[float]) normalized top crop ratio, or None to use profile.roi_top_ratio
+        output: None
+        """
+        if ratio is None:
+            self._roi_top_override = None
+        else:
+            self._roi_top_override = float(
+                max(settings.MIN_ROI_TOP_RATIO, min(settings.MAX_ROI_TOP_RATIO, ratio))
+            )
 
     def update_profile(self, profile: TunableProfile) -> None:
         """Apply updated runtime tuning parameters cleanly.
 
-        Description:
-            Allows live GUI sliders (ROI horizon, adaptive contrast, polarity
-            override) to take effect on the very next frame.
-
-        Args:
-            profile (TunableProfile): Validated tuning profile.
-
-        Returns:
-            None.
+        input: profile (TunableProfile) validated tuning profile
+        output: None
         """
+        if abs(profile.roi_top_ratio - self._profile.roi_top_ratio) > settings.EPSILON_SAFE_DIV:
+            self._roi_top_override = None
         self._profile = profile
 
     def reset(self) -> None:
@@ -104,7 +121,12 @@ class ColorAgnosticPreprocessor:
         output: PreprocessOutput containing structured masks, ROI geometry, and polarity metadata
         """
         height, width = frame_bgr.shape[:2]
-        roi_y_start = int(round(height * self._profile.roi_top_ratio))
+        active_roi_top = (
+            self._roi_top_override
+            if self._roi_top_override is not None
+            else self._profile.roi_top_ratio
+        )
+        roi_y_start = int(round(height * active_roi_top))
         roi_y_end = max(roi_y_start + 1, int(round(height * settings.ROI_BOTTOM_MARGIN_RATIO)))
         roi_bgr = frame_bgr[roi_y_start:roi_y_end, 0:width]
         roi_h = roi_y_end - roi_y_start
@@ -147,7 +169,7 @@ class ColorAgnosticPreprocessor:
             if compute_edges
             else np.zeros_like(roi_clahe)
         )
-        marking_mask = self._extract_markings(
+        marking_mask, border_marking_mask = self._extract_markings(
             roi_gray=roi_gray,
             roi_clahe=roi_clahe,
             road_luma=road_luma,
@@ -169,6 +191,7 @@ class ColorAgnosticPreprocessor:
             road_luminance=road_luma,
             scale_x=scale_x,
             scale_y=scale_y,
+            border_marking_mask=border_marking_mask,
         )
 
     def _sample_road_statistics(
@@ -235,7 +258,13 @@ class ColorAgnosticPreprocessor:
         if dark_tail > (bright_tail + margin):
             self._last_polarity = settings.POLARITY_DARK_ON_LIGHT
             return self._last_polarity
-        if bright_tail > (dark_tail + margin):
+        if (
+            bright_tail > (dark_tail + margin)
+            and (
+                self._last_polarity != settings.POLARITY_DARK_ON_LIGHT
+                or bright_tail >= settings.POLARITY_BARE_FLOOR_BRIGHT_MIN_TAIL
+            )
+        ):
             self._last_polarity = settings.POLARITY_LIGHT_ON_DARK
             return self._last_polarity
 
@@ -448,11 +477,11 @@ class ColorAgnosticPreprocessor:
         road_mask: np.ndarray,
         edge_mask: np.ndarray,
         sat_mask: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        """Extract clean polarity-symmetric lane markings fused with saturation deviation.
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract polarity-symmetric dash mask and thin-border-preserving wall mask.
 
         input: roi_gray (np.ndarray), roi_clahe (np.ndarray), road_luma (float), polarity (str), road_mask (np.ndarray), edge_mask (np.ndarray), sat_mask (Optional[np.ndarray])
-        output: clean binary uint8 marking mask (0 or 255)
+        output: tuple of (cleaned_dash_mask, border_preserving_wall_mask) uint8 binary masks
         """
         if polarity == settings.POLARITY_DARK_ON_LIGHT:
             working_clahe = roi_clahe
@@ -501,7 +530,23 @@ class ColorAgnosticPreprocessor:
         # Restrict strictly to the isolated road mat surface
         masked = cv2.bitwise_and(strong_markings, road_mask)
 
-        # Clean isolated dust speckles and close minor dash fractures
+        # Clean isolated dust speckles and close minor dash fractures for discrete dash extraction
         cleaned = cv2.morphologyEx(masked, cv2.MORPH_OPEN, self._open_kernel)
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, self._close_kernel)
-        return cleaned
+
+        # Preserve ONLY already-continuous long thin 1-2px horizontal corner walls (OPEN first so dashes never merge!)
+        horiz_opened = cv2.morphologyEx(
+            masked,
+            cv2.MORPH_OPEN,
+            self._border_horiz_open_kernel,
+        )
+        horiz_preserved = cv2.morphologyEx(
+            horiz_opened,
+            cv2.MORPH_CLOSE,
+            self._border_horiz_close_kernel,
+        )
+        horiz_cut_y = int(round(float(masked.shape[0]) * settings.BORDER_HORIZ_MAX_Y_RATIO))
+        if horiz_cut_y < masked.shape[0]:
+            horiz_preserved[horiz_cut_y:, :] = 0
+        border_mask = cv2.bitwise_or(cleaned, horiz_preserved)
+        return (cleaned, border_mask)

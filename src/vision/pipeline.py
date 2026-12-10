@@ -52,6 +52,7 @@ class ColorAgnosticVisionPipeline:
         )
         self._tracker: BottomUpLaneTracker = BottomUpLaneTracker()
         self._lane_filter: TemporalLaneFilter = TemporalLaneFilter()
+        self._is_live_rc_source: bool = False
 
     @property
     def profile(self) -> TunableProfile:
@@ -68,21 +69,35 @@ class ColorAgnosticVisionPipeline:
         """
         return self._profile
 
+    def configure_source_roi(self, is_live_rc: bool) -> float:
+        """Select lowered red ROI horizon automatically for upward-pitched Live RC camera vs simulator.
+
+        input: is_live_rc (bool) True when connected to the physical RC car RTSP camera
+        output: active vertical ROI top crop ratio float
+        """
+        self._is_live_rc_source = bool(is_live_rc)
+        if self._is_live_rc_source:
+            active_ratio = self._profile.real_car_roi_top_ratio
+            self._preprocessor.set_roi_top_override(active_ratio)
+        else:
+            active_ratio = self._profile.roi_top_ratio
+            self._preprocessor.set_roi_top_override(None)
+        return active_ratio
+
     def update_profile(self, profile: TunableProfile) -> None:
         """Apply updated live tuning parameters to all vision stages.
 
-        Description:
-            Propagates live slider adjustments (ROI horizon, contrast offset,
-            polarity override) to the preprocessor immediately.
-
-        Args:
-            profile (TunableProfile): Validated tunable parameter profile.
-
-        Returns:
-            None.
+        input: profile (TunableProfile) validated tunable parameter profile
+        output: None
         """
+        roi_changed = (
+            abs(profile.roi_top_ratio - self._profile.roi_top_ratio)
+            > settings.EPSILON_SAFE_DIV
+        )
         self._profile = profile
         self._preprocessor.update_profile(profile)
+        if self._is_live_rc_source and not roi_changed:
+            self._preprocessor.set_roi_top_override(profile.real_car_roi_top_ratio)
 
     def reset(self) -> None:
         """Clear temporal tracking, lane filter, and polarity hysteresis state.

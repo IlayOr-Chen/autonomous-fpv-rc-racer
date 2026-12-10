@@ -41,7 +41,11 @@ class RoadBoundaryObserver:
         input: pre (PreprocessOutput), frame_width (int), camera_center_offset_pct (float)
         output: RoadBoundaryObservation with wall side, margin, front_wall_distance_norm, open_corridor_bias, and drivable_corridor_mask
         """
-        marking_mask = pre.marking_mask
+        marking_mask = (
+            pre.border_marking_mask
+            if pre.border_marking_mask is not None
+            else pre.marking_mask
+        )
         road_mask = pre.road_mask
         roi_h, roi_w = marking_mask.shape[:2]
         if roi_h <= 1 or roi_w <= 1:
@@ -91,13 +95,18 @@ class RoadBoundaryObserver:
             bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
             area = int(stats[cid, cv2.CC_STAT_AREA])
 
-            if area < settings.BOUNDARY_MIN_AREA_PX:
-                continue
-
             w_ratio = float(bw) / float(max(1, roi_w))
             h_ratio = float(bh) / float(max(1, active_h))
             area_ratio = float(area) / roi_area
             approx_perim_ratio = (2.0 * float(bw + bh)) / float(max(1, roi_w))
+
+            is_thin_horiz_wall = (
+                w_ratio >= settings.BOUNDARY_HORIZ_WALL_MIN_WIDTH_RATIO
+                and float(bw) >= float(max(1, bh)) * settings.BOUNDARY_HORIZ_WALL_MIN_ASPECT
+                and area >= settings.BOUNDARY_HORIZ_WALL_MIN_AREA_PX
+            )
+            if area < settings.BOUNDARY_MIN_AREA_PX and not is_thin_horiz_wall:
+                continue
 
             by = by_rel + active_top_y
             y0 = max(0, by)
@@ -138,9 +147,10 @@ class RoadBoundaryObserver:
                     else settings.BOUNDARY_SIDE_RIGHT
                 )
 
-            # Select continuous solid-border components; hold strongly asymmetric smaller fragments for collinear bridging
+            # Select continuous solid-border components (including thin foreshortened horizontal corner walls)
             is_solid = (
-                w_ratio > settings.DASH_MAX_WIDTH_RATIO
+                is_thin_horiz_wall
+                or w_ratio > settings.DASH_MAX_WIDTH_RATIO
                 or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
                 or area_ratio > settings.DASH_MAX_AREA_RATIO
                 or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO

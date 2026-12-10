@@ -861,3 +861,40 @@ class TestTeslaOverlayRenderer:
         assert vision.boundary_visible is True
         assert vision.near_dashed_valid is False
         assert len(vision.tracking.dashed_points) == 0
+
+    def test_thin_foreshortened_horizontal_corner_border_blocks_beyond_wall_clutter(self) -> None:
+        """Verify thin 3px horizontal corner solid borders survive preprocessing and block beyond-wall clutter.
+
+        input: none
+        output: None
+        """
+        frame = np.full((720, 1280, 3), (225, 225, 225), dtype=np.uint8)
+        frame[:390, :] = (115, 112, 110)
+        # Thin foreshortened horizontal solid border (4px tall in 720p -> ~1px tall at 320px width)
+        cv2.line(frame, (80, 560), (1200, 558), (22, 22, 22), 4)
+        # Fake dashes / '#2' clutter placed above the thin horizontal wall
+        for dy in (510, 470, 435):
+            cv2.rectangle(frame, (620, dy - 10), (655, dy + 10), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.configure_source_roi(is_live_rc=True)
+        vision = pipeline.process(frame)
+        assert vision.boundary_visible is True
+        assert vision.near_dashed_valid is False
+        assert len(vision.tracking.dashed_points) == 0
+
+    def test_configure_source_roi_lowers_red_horizon_for_live_rc_camera(self) -> None:
+        """Verify Live RC mode automatically lowers the red ROI horizon below classroom clutter.
+
+        input: none
+        output: None
+        """
+        frame = np.full((720, 1280, 3), (225, 225, 225), dtype=np.uint8)
+        pipeline = ColorAgnosticVisionPipeline()
+        sim_ratio = pipeline.configure_source_roi(is_live_rc=False)
+        vis_sim = pipeline.process(frame)
+        live_ratio = pipeline.configure_source_roi(is_live_rc=True)
+        vis_live = pipeline.process(frame)
+        assert live_ratio > sim_ratio
+        assert vis_live.roi_y_start > vis_sim.roi_y_start
+        assert vis_live.roi_y_start == int(round(720 * settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO))

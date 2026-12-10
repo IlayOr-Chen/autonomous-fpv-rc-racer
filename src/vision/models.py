@@ -49,6 +49,7 @@ class PreprocessOutput:
     road_luminance: float
     scale_x: float = 1.0
     scale_y: float = 1.0
+    border_marking_mask: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True)

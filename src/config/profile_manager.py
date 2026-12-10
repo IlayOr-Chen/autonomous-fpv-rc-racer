@@ -45,6 +45,7 @@ class TunableProfile:
     """
 
     roi_top_ratio: float = settings.DEFAULT_ROI_TOP_RATIO
+    real_car_roi_top_ratio: float = settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO
     adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
     adaptive_c_offset: float = settings.DEFAULT_ADAPTIVE_C_OFFSET
     polarity_mode: str = settings.POLARITY_AUTO
@@ -117,6 +118,16 @@ class TunableProfile:
             raise ValueError(
                 f"roi_top_ratio must be in [{settings.MIN_ROI_TOP_RATIO}, "
                 f"{settings.MAX_ROI_TOP_RATIO}], got {self.roi_top_ratio}."
+            )
+
+        if not (
+            settings.MIN_ROI_TOP_RATIO
+            <= self.real_car_roi_top_ratio
+            <= settings.MAX_ROI_TOP_RATIO
+        ):
+            raise ValueError(
+                f"real_car_roi_top_ratio must be in [{settings.MIN_ROI_TOP_RATIO}, "
+                f"{settings.MAX_ROI_TOP_RATIO}], got {self.real_car_roi_top_ratio}."
             )
 
         if (

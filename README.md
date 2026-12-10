@@ -21,8 +21,8 @@ And if you don't have the physical car on your desk right now? No problem! You c
 - **Dedicated Real-Time Driving Engine (`AutonomousEngineLoop`) Decoupled from PyQt6 GUI**: Runs the full `Grab Fresh Frame -> Vision -> Autopilot -> UDP -> Async Recording` pipeline in its own background thread off the PyQt6 main event loop, publishing immutable `EngineDisplaySnapshot` frames behind a microsecond lock. PyQt6 repaints lightly (~25 Hz), and manual `W/A/S/D` & `EMERGENCY STOP` dispatch UDP directly in **`< 1 ms`** (`0.058 ms` mean) with zero Windows key auto-repeat `STOP` spam and zero duplicate packet flooding.
 - **Dual-Layer Color-Agnostic Vision with HSV Saturation Deviation, Collinear Wall Merging & Solid-Border Opaque Wall Occlusion**: Works on *white mats with black lines*, *dark asphalt mats with white lines*, or *gray tracks* (**64.3–82.6 FPS / 12.11–15.56 ms** on `data/4.mp4`–`8.mp4`):
   - **Luminance + Color-Agnostic Saturation Deviation (`ColorAgnosticPreprocessor`)**: Fuses CLAHE local luminance contrast with band-median HSV saturation deviation (zero hardcoded hues) to detect washed-out/glared markings on glossy floors.
-  - **Collinear Glare-Gap Wall Merging & Vectorized Opaque Wall Mask (`RoadBoundaryObserver`)**: Bridges glare-fractured outer borders first, then applies a sub-millisecond (`0.64 ms`) vectorized `drivable_corridor_mask` that erases everything beyond solid walls (`#2`, classroom clutter, adjacent loops) strictly BEFORE dash extraction.
-  - **Strict Near-PID Zone Gate (`NEAR_PID_ZONE_RATIO = 0.54`)**: Rejects far-only dashes outside the Near-PID zone while projecting valid bottom-up dash chains to 2D ground coordinates (`GroundPlaneProjector` + `TemporalLaneFilter`).
+  - **Collinear Glare-Gap Wall Merging, Thin Horizontal Corner-Wall Preservation & Vectorized Opaque Wall Mask (`RoadBoundaryObserver`)**: Preserves foreshortened `1–2 px` horizontal solid outer borders (`19×1` horizontal open-then-close in upper/mid ROI) without merging discrete dashes, bridges glare-fractured outer borders, and applies a sub-millisecond (`0.64 ms`) vectorized `drivable_corridor_mask` that erases everything beyond solid walls (`#2`, classroom clutter, adjacent loops) strictly BEFORE dash extraction.
+  - **Lowered Live-RC Red Horizon (`real_car_roi_top_ratio = 0.61`) & Sequential Dash-Chain Continuity (`BottomUpLaneTracker`)**: Automatically lowers the red ROI horizon when connected to the upward-pitched physical RC camera to chop off stairs, backpacks, blue mat edges, and upper `#2`, while enforcing perspective area consistency, previous-slope continuity, and strict Near-PID gating (`NEAR_PID_ZONE_RATIO = 0.54`).
 - **Asymmetric Two-Stage "Knee" Steering & Traction-Capped Hardware Calibration**: Calibrated independently for real RC asymmetry (`steering_normal_left = 62`, `steering_normal_right = 64` for calm straightaways up to `90%` deflection, snapping sharply to `steering_max_left = 127` / `steering_max_right = 96` past the `0.90` knee to unlock tight ~14 cm hairpins), paired with traction-aware throttle (`0x8E..0xA6`), instant `0% -> 0x80` neutral braking, and race-smart `enable_auto_reverse_recovery = False` default.
 - **Active `170 ms` Latency Compensation, Streamlined 3-Tier Control & Fast S-Turn Reversal**:
   1. **Priority 1 — `DASHED_TRACK` (`near_dashed_valid == True`)**: Source-aware `LatencyCompensator` (`170 ms` auto-enabled on Live RC, `0 ms` on ideal sim), normalized image-space PD blended with speed-adaptive lookahead, 2-frame S-turn lock reversal, 3-frame straight-line dropout grace, and proactive front-wall slowdown.
@@ -179,7 +179,7 @@ python scripts/track_setup.py --hardware
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **173** unit, process-isolated grabber & freshness gate, decoupled driving engine, dual-layer vision (HSV saturation deviation + collinear broken-border merging + vectorized Solid-Border Opaque Wall Occlusion + Near-PID Gate), 3-tier control (active `170 ms` latency compensation, fast S-turn reversal, straight dropout grace, wall-collision/inside-cut guard), asymmetric two-stage knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all **175** unit, process-isolated grabber & freshness gate, decoupled driving engine, dual-layer vision (HSV saturation deviation + thin horizontal corner-wall preservation + lowered Live-RC red horizon + collinear broken-border merging + vectorized Solid-Border Opaque Wall Occlusion + Near-PID Gate), 3-tier control (active `170 ms` latency compensation, fast S-turn reversal, straight dropout grace, wall-collision/inside-cut guard), asymmetric two-stage knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -239,7 +239,7 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**173/173 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **62** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**175/175 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **62** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
