@@ -169,6 +169,7 @@ class AutonomousEngineLoop:
             backward=manual_input.backward,
             left=manual_input.left,
             right=manual_input.right,
+            speed_override_pct=manual_input.speed_override_pct,
         )
         with self._state_lock:
             self._manual_input = copied

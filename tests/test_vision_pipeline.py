@@ -1047,3 +1047,33 @@ class TestTeslaOverlayRenderer:
 
         assert res_n.estimated_lane_width_ratio < res_w.estimated_lane_width_ratio
         assert res_n.estimated_lane_width_m < initial_w_m < res_w.estimated_lane_width_m
+
+    def test_local_background_subtraction_ignores_table_shadow_and_erases_warm_floor(self) -> None:
+        """Verify local boxFilter background subtraction ignores heavy mat shadows while locking centered dashes.
+
+        input: none
+        output: None
+        """
+        frame = np.full((480, 640, 3), (182, 180, 178), dtype=np.uint8)
+        frame[:240, :] = (110, 108, 106)
+        # Warm beige floor outside the track mat on left and right margins (BGR ~(110, 165, 200), high S)
+        frame[240:, :75] = (110, 165, 200)
+        frame[240:, 565:] = (110, 165, 200)
+        # Heavy smooth table/leg shadow across the left third of the white mat (V=148 vs V=180 -> 32-luma shadow)
+        for col in range(75, 270):
+            blend = min(1.0, max(0.0, float(col - 220) / 50.0))
+            val = int(round(148.0 + blend * (180.0 - 148.0)))
+            frame[240:, col] = (val, val, val)
+        # Crisp black outer solid borders and 3 centered dashes
+        cv2.line(frame, (115, 479), (200, 268), (22, 22, 22), 10)
+        cv2.line(frame, (525, 479), (440, 268), (22, 22, 22), 10)
+        for dy in (295, 355, 420):
+            cv2.rectangle(frame, (313, dy), (327, dy + 24), (22, 22, 22), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame)
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.dashed_points) >= 2
+        assert abs(vis.slope.lateral_error) < 0.15
+        assert vis.boundary.left_border_x_norm is not None
+        assert vis.boundary.right_border_x_norm is not None

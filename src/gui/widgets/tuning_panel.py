@@ -65,6 +65,39 @@ def compute_master_scaled_speeds(master_speed_pct: float) -> Tuple[float, float,
     return (float(cruise), float(max_straight), float(min_curve))
 
 
+def compute_real_master_scaled_speeds(
+    master_speed_pct: float,
+) -> Tuple[float, float, float, float]:
+    """Scale physical mini-RC cruise, straightaway boost, curve floor, and corner cap from Master Speed.
+
+    input: master_speed_pct (float) desired drive speed percentage in [20.0, 100.0]
+    output: tuple of (real_cruise_pct, real_max_straight_pct, real_min_curve_pct, real_corner_cap_pct)
+    """
+    cruise = max(
+        settings.MIN_TARGET_CRUISE_SPEED_PCT,
+        min(settings.MAX_TARGET_CRUISE_SPEED_PCT, float(master_speed_pct)),
+    )
+    max_straight = min(
+        settings.SPEED_PERCENT_MAX,
+        max(cruise, round(cruise * settings.REAL_MASTER_STRAIGHT_RATIO)),
+    )
+    min_curve = max(
+        settings.REAL_MASTER_MIN_CURVE_FLOOR_PCT,
+        min(
+            min(cruise, settings.REAL_MASTER_MIN_CURVE_CAP_PCT),
+            float(round(cruise * settings.REAL_MASTER_CURVE_RATIO)),
+        ),
+    )
+    corner_cap = max(
+        max(min_curve, settings.REAL_MASTER_CORNER_CAP_FLOOR_PCT),
+        min(
+            min(max_straight, settings.REAL_MASTER_CORNER_CAP_MAX_PCT),
+            float(round(cruise * settings.REAL_MASTER_CORNER_CAP_RATIO)),
+        ),
+    )
+    return (float(cruise), float(max_straight), float(min_curve), float(corner_cap))
+
+
 class MasterSpeedPanel(QFrame):
     """Single prominent Master Drive Speed slider with 4 one-click speed presets.
 
@@ -568,20 +601,28 @@ class TuningPanel(QFrame):
         parent.addWidget(slider)
         return (slider, val_lbl)
 
-    def apply_master_speed(self, master_speed_pct: float) -> TunableProfile:
-        """Proportionally scale cruise, straight, and curve speeds from Tab 1's Master Speed.
+    def apply_master_speed(
+        self,
+        master_speed_pct: float,
+        is_live_rc: bool = False,
+    ) -> TunableProfile:
+        """Proportionally scale simulator OR real-RC speed envelopes from Tab 1's Master Speed slider.
 
-        Description:
-            Computes scaled speed targets via ``compute_master_scaled_speeds``,
-            syncs ``Max Straight Spd`` and ``Min Curve Spd`` sliders cleanly,
-            and emits one updated ``TunableProfile``.
-
-        Args:
-            master_speed_pct (float): Master Drive Speed percentage in [20, 100]%.
-
-        Returns:
-            TunableProfile: Updated validated parameter profile.
+        input: master_speed_pct (float) desired speed in [20, 100]%, is_live_rc (bool) True when scaling physical RC car speeds
+        output: updated validated TunableProfile emitted via profile_changed
         """
+        if is_live_rc:
+            r_cruise, r_straight, r_curve, r_cap = compute_real_master_scaled_speeds(
+                master_speed_pct
+            )
+            self._real_target_cruise_speed_pct = r_cruise
+            self._real_max_straight_speed_pct = r_straight
+            self._real_min_curve_speed_pct = r_curve
+            self._real_max_safe_corner_speed_pct = r_cap
+            profile = self.build_profile()
+            self.profile_changed.emit(profile)
+            return profile
+
         cruise, max_straight, min_curve = compute_master_scaled_speeds(master_speed_pct)
         self._suppress_emit = True
         try:

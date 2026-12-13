@@ -37,20 +37,20 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 
 ### 3.1 Multi-Theme Autonomous Simulation (640px Vision — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 - **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`18.00 s` Default / `17.70 s` Turbo 100%) | **0.144 m / 0.144 m** mean CTE | **0 off-track violations** | **88.8 / 90.3 FPS**
-- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`18.00 s` Default / `17.53 s` Turbo 100%) | **0.149 m / 0.147 m** mean CTE | **0 off-track violations** | **88.4 / 87.9 FPS**
-- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **2 laps in 60s** (`25.23 s` Default / `22.03 s` Turbo 100%) | **0.062 m / 0.067 m** mean CTE | **0 off-track violations** | **86.5 / 90.3 FPS**
-- **White Mat (`Sim-to-Real 170 ms + Noise`)**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **2 laps in 60s** (`23.20 s` best) | **0.136 m** mean CTE | **0 off-track violations** | **29.6 FPS**
+- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`19.10 s` Default / `18.20 s` Turbo 100%) | **0.149 m / 0.150 m** mean CTE | **0 off-track violations**
+- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **3 laps in 60s** (`18.60 s` Default / `18.33 s` Turbo 100%) | **0.140 m / 0.148 m** mean CTE | **0 off-track violations**
+- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`18.40 s` Default / `17.93 s` Turbo 100%) | **0.147 m / 0.150 m** mean CTE | **0 off-track violations**
+- **White Mat (`Sim-to-Real 170 ms + Noise`)**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **2 laps in 60s** (`23.43 s` best) | **0.151 m** mean CTE | **0 off-track violations**
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (`RECOVERY_REVERSE` / `REVERSE_COUNTER_STEER` -> exits cleanly on EITHER solid border OR near dashes)
 
-### 3.2 Measured Physical RC Car Calibration, 640px Vision Speed & Latency Benchmarks
+### 3.2 Measured Physical RC Car Calibration, Zero-Copy Capture & Dec 13 Track Forensics
 - **Measured Physical Car & Track Geometry (`scripts/track_setup.py --horizon` & `--hardware`)**: `4.0 cm` wheelbase (`0.040 m`), `3.0 cm` camera height (`0.030 m`), `10.0 cm` average lane width (`0.100 m` with dynamic EMA adaptation), **`0.27 m/s` @ 30% drive speed** (`1.0 m / 3.7 s`), `28 cm` left / `32 cm` right turning diameters at 84% deflection (`17.8°` full-lock `max_steer_rad`), `steering_trim = -8` (center `120`), balanced right lock (`64 / 115`), motor breakaway floors `0x85 (133)` fwd / `0xA6 (166)` cap / `0x7B (123)` rev, `roi_top_ratio = 0.583` (`y = 279 px` on `478 px`), and **`26–28 FPS` live RTSP with `6–12 ms` frame age (`44.5 ms` probe, `110.0 ms` total compensated latency)** with instant physical wheel response.
-- **640px Full Vision Pipeline**: **`9.54 ms` (`104.9 FPS`)** headless / **`10.23 ms` (`97.8 FPS`)** with debug mask on `640×360`; **`11.45 ms` (`87.3 FPS`)** headless / **`14.33 ms` (`69.8 FPS`)** with debug mask on `640×480`.
+- **Zero-Copy SharedMemory RTSP Capture + Master `DRIVE SPEED` Control**: Upgraded `IsolatedStreamGrabber` from `multiprocessing.Queue` (`2.76 MB/frame` Windows pipe pickling) to a lock-free `multiprocessing.shared_memory` double-buffer seqlock with aggressive single-thread zero-reorder FFmpeg flags and burst `cap.grab()` draining; wired the single Master **`DRIVE SPEED`** slider to control BOTH **Manual** (`W/S`) and **Live RC Autonomous** (`35%` recommended default cruise / `48%` straight boost, scalable up or down in 1 drag).
+- **Dec 13 Live Recordings Shadow-Immune Track Isolation (`1280×720`, 2,150 frames)**: Local `cv2.boxFilter` background subtraction + polarity-aware `(L, S)` mat isolation runs in **`11.83–12.32 ms` (`81.2–84.5 FPS`)**, cuts `230155.mp4` low-confidence dropouts by **-51.3%** (`49.3% → 24.0%`), halves steering jumps (`65 → 33`), and eliminates shadow-induced false borders & wrong-way corner flips.
 - **Zero-Lag Hardware & Vision Timings**: Manual keypress -> UDP dispatch **`0.058 ms` mean (`0.958 ms` max)**; full `RoadBoundaryObserver` **`1.39 ms`** at canonical 320px coarse scale while keeping crisp 640px dash blob detection.
-- **Solid-Border Wall Occlusion & Near-PID Gate on `recordings/20261209_222411` (2,423 frames)**: Beyond-wall false locks cut **-68.4%** (`95 → 30`), far-only locks cut **-83.9%** (`118 → 19`), sudden steering jumps cut **-45.0%** (`20 → 11`).
-- **Solid-Border Wall Occlusion on `recordings/20261209_195138` (997 frames)**: Beyond-wall false locks cut **-56.2%** (`121 → 53`) and far-only locks cut **-68.1%** (`94 → 30`).
 
 ### 3.3 Software Engineering & Quality Metrics
-- **Automated Test Suite**: **184 passed, 0 failed, 0 errors** across **10 test modules** (`tests/`).
+- **Automated Test Suite**: **188 passed, 0 failed, 0 errors** across **10 test modules** (`tests/`).
 - **Code Quality**: **62 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
 
 ---

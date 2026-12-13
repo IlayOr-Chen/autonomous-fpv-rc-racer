@@ -476,7 +476,12 @@ class RoadBoundaryObserver:
             rows = np.linspace(bh - 1, 0, n_samples, dtype=np.int32)
             sampled = comp_sub[rows]
             counts = sampled.sum(axis=1)
-            valid = counts > 0
+            max_row_w = max(
+                settings.DASH_EDGE_MARGIN_PX * 2,
+                int(round(float(bw) * settings.BOUNDARY_SPINE_MAX_ROW_WIDTH_RATIO)),
+            )
+            narrow_valid = (counts > 0) & (counts <= max_row_w)
+            valid = narrow_valid if np.count_nonzero(narrow_valid) >= settings.MIN_POINTS_FOR_SLOPE else (counts > 0)
             if not np.any(valid):
                 return []
             x_coords = np.arange(bw, dtype=np.float32)

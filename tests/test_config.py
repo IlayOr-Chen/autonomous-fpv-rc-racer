@@ -245,10 +245,10 @@ class TestTunableProfileAndManager:
         assert prof.real_car_latency_ms == pytest.approx(110.0)
         assert prof.steering_normal_right == 64
         assert prof.steering_max_right == 115
-        assert prof.real_max_straight_speed_pct == pytest.approx(30.0)
-        assert prof.real_target_cruise_speed_pct == pytest.approx(28.0)
-        assert prof.real_min_curve_speed_pct == pytest.approx(16.0)
-        assert prof.real_max_safe_corner_speed_pct == pytest.approx(24.0)
+        assert prof.real_max_straight_speed_pct == pytest.approx(48.0)
+        assert prof.real_target_cruise_speed_pct == pytest.approx(35.0)
+        assert prof.real_min_curve_speed_pct == pytest.approx(20.0)
+        assert prof.real_max_safe_corner_speed_pct == pytest.approx(28.0)
         with pytest.raises(ValueError):
             TunableProfile(real_wheelbase_m=0.005)
         with pytest.raises(ValueError):

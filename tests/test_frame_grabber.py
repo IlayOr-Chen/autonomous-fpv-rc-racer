@@ -536,6 +536,52 @@ class TestLatestFrameGrabber:
         proc_grabber.stop()
         assert proc_grabber.is_running is False
         assert proc_grabber._proc is None
+        assert proc_grabber._shm is None
+
+    def test_isolated_stream_grabber_shm_zero_copy_round_trip(self, tmp_path: Path) -> None:
+        """Verify spawn-safe SharedMemory double-buffer delivers live frames cleanly with zero orphan handles.
+
+        input: tmp_path (Path) pytest temporary directory fixture
+        output: None
+        """
+        from src.hardware import IsolatedStreamGrabber
+
+        video_path = tmp_path / "shm_test.mp4"
+        writer = cv2.VideoWriter(
+            str(video_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            30.0,
+            (160, 120),
+        )
+        try:
+            for idx in range(12):
+                frame = np.full((120, 160, 3), (idx * 15) % 255, dtype=np.uint8)
+                writer.write(frame)
+        finally:
+            writer.release()
+
+        grabber = IsolatedStreamGrabber(
+            source=str(video_path),
+            use_process=True,
+            max_frame_age_ms=1000.0,
+            reconnect_delay_sec=0.05,
+        )
+        assert grabber.start(blocking=False) is True
+        try:
+            deadline = time.monotonic() + 5.0
+            pkt = None
+            while pkt is None and time.monotonic() < deadline:
+                pkt = grabber.read_fresh(copy=True, max_age_ms=1000.0)
+                time.sleep(0.02)
+            assert pkt is not None
+            assert pkt.frame.shape == (120, 160, 3)
+            assert pkt.frame_id >= 1
+            assert pkt.is_stale is False
+        finally:
+            grabber.stop()
+        assert grabber.is_running is False
+        assert grabber._proc is None
+        assert grabber._shm is None
 
 
 class TestVideoFilePlayer:

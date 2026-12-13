@@ -177,8 +177,17 @@ class ColorAgnosticPreprocessor:
         roi_clahe = roi_gray
 
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
+        road_sat, road_sat_mad = self._sample_road_saturation_stats(roi_hsv)
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
-        road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
+        road_mask = self._isolate_road_surface(
+            roi_gray=roi_gray,
+            road_luma=road_luma,
+            road_mad=road_mad,
+            polarity=polarity,
+            roi_hsv=roi_hsv,
+            road_sat=road_sat,
+            road_sat_mad=road_sat_mad,
+        )
         sat_mask = self._compute_saturation_deviation_mask(roi_hsv, roi_gray, road_luma)
         edge_mask = (
             self._compute_edge_mask(roi_gray)
@@ -260,6 +269,28 @@ class ColorAgnosticPreprocessor:
         bright_tail = max(0.0, high_p - median_luma)
         return (median_luma, mad, dark_tail, bright_tail)
 
+    def _sample_road_saturation_stats(
+        self,
+        roi_hsv: Optional[np.ndarray],
+    ) -> tuple[Optional[float], float]:
+        """Estimate median HSV saturation and MAD of the road surface directly ahead of the bumper.
+
+        input: roi_hsv (Optional[np.ndarray]) HSV ROI image
+        output: tuple of (median_saturation_or_None, saturation_mad)
+        """
+        if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
+            return (None, 0.0)
+        sh, sw = roi_hsv.shape[:2]
+        y0 = int(sh * settings.ROAD_PATCH_Y_START_RATIO)
+        y1 = max(y0 + 1, int(sh * settings.ROAD_PATCH_Y_END_RATIO))
+        x0 = int(sw * settings.ROAD_PATCH_X_START_RATIO)
+        x1 = max(x0 + 1, int(sw * settings.ROAD_PATCH_X_END_RATIO))
+        sat_patch = roi_hsv[y0:y1, x0:x1, 1]
+        med_sat = self._fast_uint8_percentile(sat_patch.ravel(), settings.WHEEL_PERCENT_CENTER)
+        abs_dev = cv2.absdiff(sat_patch, int(round(med_sat)))
+        sat_mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
+        return (med_sat, sat_mad)
+
     def _resolve_polarity(
         self,
         road_luma: float,
@@ -333,24 +364,15 @@ class ColorAgnosticPreprocessor:
         roi_gray: np.ndarray,
         road_luma: float,
         road_mad: float,
+        polarity: str = settings.POLARITY_DARK_ON_LIGHT,
+        roi_hsv: Optional[np.ndarray] = None,
+        road_sat: Optional[float] = None,
+        road_sat_mad: float = 0.0,
     ) -> np.ndarray:
-        """Isolate the connected track mat region anchored at the bottom-center.
+        """Isolate the connected track mat region via polarity-aware (luminance, saturation) similarity.
 
-        Description:
-            Identifies pixels close in luminance to the sampled road surface,
-            morphologically closes across thin lane lines so borders do not
-            split the mat, retains only connected components touching the
-            bottom-center anchor zone, and dilates slightly so outer border
-            lines on the mat edge remain inside the valid mask while classroom
-            floors and adjacent mats are masked out.
-
-        Args:
-            roi_gray (np.ndarray): Blurred grayscale ROI image.
-            road_luma (float): Median luminance of the road surface.
-            road_mad (float): Median Absolute Deviation of the road patch.
-
-        Returns:
-            np.ndarray: Binary uint8 road mask (0 or 255) matching ROI shape.
+        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_sat (Optional[float]), road_sat_mad (float)
+        output: binary uint8 road mask (0 or 255) matching ROI shape, failing closed when off-mat
         """
         roi_h, roi_w = roi_gray.shape[:2]
         tolerance = min(
@@ -372,8 +394,44 @@ class ColorAgnosticPreprocessor:
         )
         small_gray = cv2.resize(roi_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
-        diff = np.abs(small_gray.astype(np.float32) - road_luma)
-        surface_candidates = (diff <= tolerance).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+        # Asymmetric polarity-aware luminance bounds preserve brightly-lit light mats and shaded dark mats
+        max_mask_val = int(settings.BINARY_MASK_MAX_VAL)
+        same_side_tol = settings.ROAD_SURFACE_SAME_SIDE_TOLERANCE
+        if polarity == settings.POLARITY_DARK_ON_LIGHT:
+            min_luma = max(0, int(round(road_luma - tolerance)))
+            max_luma = min(max_mask_val, int(round(road_luma + same_side_tol)))
+        else:
+            min_luma = max(0, int(round(road_luma - same_side_tol)))
+            max_luma = min(max_mask_val, int(round(road_luma + tolerance)))
+        in_surface = (small_gray >= min_luma) & (small_gray <= max_luma)
+
+        # Dual-channel color-agnostic saturation similarity erases warm/colored off-mat floors cleanly
+        if (
+            roi_hsv is not None
+            and roi_hsv.ndim == settings.BGR_CHANNEL_COUNT
+            and road_sat is not None
+        ):
+            small_sat = cv2.resize(
+                roi_hsv[:, :, 1],
+                (small_w, small_h),
+                interpolation=cv2.INTER_AREA,
+            )
+            sat_tol = min(
+                settings.ROAD_SURFACE_SAT_MAX_TOLERANCE,
+                max(
+                    settings.ROAD_SURFACE_SAT_BASE_TOLERANCE,
+                    road_sat_mad * settings.ROAD_SURFACE_SAT_MAD_MULTIPLIER,
+                ),
+            )
+            if road_sat <= settings.ROAD_SURFACE_NEUTRAL_SAT_MAX:
+                # Neutral/achromatic mats (white/gray/asphalt): whiter low-saturation spots are still mat,
+                # while higher-saturation warm wood/beige floors are excluded cleanly.
+                in_surface = in_surface & (small_sat <= int(round(road_sat + sat_tol)))
+            else:
+                sat_diff = cv2.absdiff(small_sat, int(round(road_sat)))
+                in_surface = in_surface & (sat_diff <= int(round(sat_tol)))
+
+        surface_candidates = in_surface.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
         # Bridge thin lane markings inside the mat without merging across wide floor gaps
         bridged = cv2.morphologyEx(
@@ -505,58 +563,51 @@ class ColorAgnosticPreprocessor:
         road_mask: np.ndarray,
         sat_mask: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Extract polarity-symmetric lane markings via row-band percentile V contrast and warm-filtered saturation.
+        """Extract polarity-symmetric lane markings via shadow-immune local background subtraction and warm-filtered saturation.
 
         input: roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), polarity (str), road_mask (np.ndarray), sat_mask (Optional[np.ndarray])
         output: tuple of (cleaned_dash_mask, border_preserving_wall_mask) uint8 binary masks
         """
+        del road_luma  # Local neighborhood mean supersedes global row-band reference against shadows
         roi_h, roi_w = roi_gray.shape[:2]
         if not np.any(road_mask):
             empty = np.zeros((roi_h, roi_w), dtype=np.uint8)
             return (empty, empty.copy())
 
-        band_thr = max(
-            settings.CONTRAST_MIN_THRESHOLD,
-            float(self._profile.adaptive_c_offset) * settings.CONTRAST_OFFSET_GAIN,
+        local_thr = int(
+            round(
+                max(
+                    settings.CONTRAST_MIN_THRESHOLD,
+                    float(self._profile.adaptive_c_offset) * settings.CONTRAST_OFFSET_GAIN,
+                )
+            )
         )
-        is_dark_on_light = polarity == settings.POLARITY_DARK_ON_LIGHT
-        pct = (
-            settings.CONTRAST_LIGHT_ROAD_PERCENTILE
-            if is_dark_on_light
-            else settings.CONTRAST_DARK_ROAD_PERCENTILE
-        )
-        n_bands = max(1, min(roi_h, settings.CONTRAST_BAND_COUNT))
-        edges = np.linspace(0, roi_h, n_bands + 1, dtype=np.int32)
-        road_bool = road_mask > 0
-        contrast_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        local_thr = max(1, min(int(settings.BINARY_MASK_MAX_VAL) - 1, local_thr))
 
-        sample_step = settings.VISION_CONTRAST_SAMPLE_STRIDE
-        for idx in range(n_bands):
-            y0 = int(edges[idx])
-            y1 = int(edges[idx + 1])
-            if y1 <= y0:
-                continue
-            band_gray = roi_gray[y0:y1, :]
-            band_road = road_bool[y0:y1, :]
-            road_px = band_gray[::sample_step, ::sample_step][
-                band_road[::sample_step, ::sample_step]
-            ]
-            if road_px.size >= settings.MAT_VALIDATOR_MIN_SAMPLES:
-                band_ref = self._fast_uint8_percentile(road_px, pct)
-            else:
-                band_ref = road_luma
-            max_mask_val = float(settings.BINARY_MASK_MAX_VAL)
-            if is_dark_on_light:
-                thr_u8 = int(max(0.0, min(max_mask_val, band_ref - band_thr)))
-                _, band_bin = cv2.threshold(
-                    band_gray, thr_u8, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY_INV
-                )
-            else:
-                thr_u8 = int(max(0.0, min(max_mask_val, band_ref + band_thr)))
-                _, band_bin = cv2.threshold(
-                    band_gray, thr_u8, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY
-                )
-            contrast_mask[y0:y1, :] = band_bin
+        # Scale box-filter window proportionally to ROI width so smooth table/leg shadows cancel out completely
+        w_scale = float(roi_w) / settings.VISION_REF_WIDTH_PX
+        k_w = max(settings.LOCAL_BG_MIN_KERNEL_SIZE, int(round(settings.LOCAL_BG_KERNEL_W_REF * w_scale)))
+        k_h = max(settings.LOCAL_BG_MIN_KERNEL_SIZE, int(round(settings.LOCAL_BG_KERNEL_H_REF * w_scale)))
+        if k_w % 2 == 0:
+            k_w += 1
+        if k_h % 2 == 0:
+            k_h += 1
+        k_w = min(k_w, roi_w if roi_w % 2 == 1 else max(1, roi_w - 1))
+        k_h = min(k_h, roi_h if roi_h % 2 == 1 else max(1, roi_h - 1))
+
+        local_bg = cv2.boxFilter(
+            roi_gray,
+            ddepth=-1,
+            ksize=(max(1, k_w), max(1, k_h)),
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        if polarity == settings.POLARITY_DARK_ON_LIGHT:
+            diff = cv2.subtract(local_bg, roi_gray)
+        else:
+            diff = cv2.subtract(roi_gray, local_bg)
+        _, contrast_mask = cv2.threshold(
+            diff, local_thr, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY
+        )
 
         if sat_mask is not None and sat_mask.shape[:2] == contrast_mask.shape[:2]:
             strong_markings = cv2.bitwise_or(contrast_mask, sat_mask)

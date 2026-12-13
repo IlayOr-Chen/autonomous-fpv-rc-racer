@@ -484,6 +484,11 @@ class MissionControlWindow(QMainWindow):
             self._autopilot.configure_source_latency(is_live_rc=False)
             self._vision.configure_source_roi(is_live_rc=False)
             self._autopilot.set_mode(settings.MODE_AUTONOMOUS)
+            self._master_speed_panel.set_master_speed(
+                int(round(self._profile.target_cruise_speed_pct)),
+                emit=False,
+            )
+            self._manual_keys.speed_override_pct = float(self._master_speed_panel.speed_value)
             self._render_current_sim_frame(step_sim=False)
             self._set_status(f"Switched to Simulation ({self._sim.theme.name})")
 
@@ -493,16 +498,26 @@ class MissionControlWindow(QMainWindow):
             self._autopilot.set_auto_recovery_enabled(False)
             self._autopilot.configure_source_latency(is_live_rc=False)
             self._vision.configure_source_roi(is_live_rc=False)
+            self._master_speed_panel.set_master_speed(
+                int(round(self._profile.target_cruise_speed_pct)),
+                emit=False,
+            )
+            self._manual_keys.speed_override_pct = float(self._master_speed_panel.speed_value)
             self._refresh_video_list()
             self._open_selected_video()
 
         elif source_name == settings.SOURCE_LIVE_RC_CAR:
-            self._minimap_widget.set_standby("Live FPV Telemetry Active (Isolated RTSP + Engine)")
-            # Safety-first: start live hardware in MANUAL with race-smart recovery policy & 170ms latency comp
+            self._minimap_widget.set_standby("Live FPV Telemetry Active (SharedMemory RTSP + Engine)")
+            # Safety-first: start live hardware in MANUAL at recommended real-car speed (user can boost via slider)
             self._recovery_chk.setChecked(self._profile.enable_auto_reverse_recovery)
             self._autopilot.set_auto_recovery_enabled(self._profile.enable_auto_reverse_recovery)
             self._autopilot.configure_source_latency(is_live_rc=True)
             self._vision.configure_source_roi(is_live_rc=True)
+            self._master_speed_panel.set_master_speed(
+                int(round(self._profile.real_target_cruise_speed_pct)),
+                emit=False,
+            )
+            self._manual_keys.speed_override_pct = float(self._master_speed_panel.speed_value)
             self._autopilot.set_mode(settings.MODE_MANUAL)
             self._reconnect_live_rc()
 
@@ -980,7 +995,10 @@ class MissionControlWindow(QMainWindow):
             ):
                 measured_ms = min(
                     settings.MAX_SYSTEM_LATENCY_MS,
-                    max(0.0, float(frame_age_ms) + vision.processing_ms),
+                    max(
+                        self._profile.real_car_latency_ms,
+                        float(frame_age_ms) + vision.processing_ms,
+                    ),
                 )
                 self._autopilot.latency_compensator.set_latency_ms(measured_ms)
             cmd = self._autopilot.compute_command(
@@ -1326,24 +1344,27 @@ class MissionControlWindow(QMainWindow):
         self._video_label.setPixmap(pix)
 
     def _on_master_speed_changed(self, speed_pct: int) -> None:
-        """Scale cruise, straight, and curve speeds proportionally from Tab 1's slider.
+        """Scale simulator OR live-RC autonomous speeds and manual drive speed from Tab 1's slider.
 
-        Description:
-            Delegates proportional speed scaling to ``TuningPanel.apply_master_speed``
-            so both tabs and the live ``AutopilotController`` stay 100% synchronized.
-
-        Args:
-            speed_pct (int): Selected Master Drive Speed percentage in [20, 100]%.
-
-        Returns:
-            None.
+        input: speed_pct (int) selected Master Drive Speed percentage in [20, 100]%
+        output: None
         """
-        updated = self._tuning_panel.apply_master_speed(float(speed_pct))
-        self._set_status(
-            f"Drive Speed set to {speed_pct}% "
-            f"(Straight max {updated.max_straight_speed_pct:.0f}%, "
-            f"Curve min {updated.min_curve_speed_pct:.0f}%)"
-        )
+        is_live = self._active_source == settings.SOURCE_LIVE_RC_CAR
+        self._manual_keys.speed_override_pct = float(speed_pct)
+        updated = self._tuning_panel.apply_master_speed(float(speed_pct), is_live_rc=is_live)
+        if is_live:
+            self._dispatch_manual_live_udp_immediately()
+            self._set_status(
+                f"Live RC Speed set to {speed_pct}% "
+                f"(Straight boost {updated.real_max_straight_speed_pct:.0f}%, "
+                f"Corner {updated.real_min_curve_speed_pct:.0f}–{updated.real_max_safe_corner_speed_pct:.0f}%)"
+            )
+        else:
+            self._set_status(
+                f"Drive Speed set to {speed_pct}% "
+                f"(Straight max {updated.max_straight_speed_pct:.0f}%, "
+                f"Curve min {updated.min_curve_speed_pct:.0f}%)"
+            )
 
     def _on_profile_changed(self, profile: TunableProfile) -> None:
         """Propagate live tuning slider changes immediately to vision & control.
@@ -1378,10 +1399,17 @@ class MissionControlWindow(QMainWindow):
                 steering_max_right=profile.steering_max_right,
                 steering_knee_threshold=profile.steering_knee_threshold,
             )
+        is_live = self._active_source == settings.SOURCE_LIVE_RC_CAR
+        synced_master = (
+            profile.real_target_cruise_speed_pct
+            if is_live
+            else profile.target_cruise_speed_pct
+        )
         self._master_speed_panel.set_master_speed(
-            int(round(profile.target_cruise_speed_pct)),
+            int(round(synced_master)),
             emit=False,
         )
+        self._manual_keys.speed_override_pct = float(self._master_speed_panel.speed_value)
 
     def _update_source_controls_visibility(self) -> None:
         """Show only the contextual controls relevant to the active source.
@@ -1468,6 +1496,7 @@ class MissionControlWindow(QMainWindow):
         input: none
         output: None
         """
+        self._manual_keys.speed_override_pct = float(self._master_speed_panel.speed_value)
         if self._driving_engine is not None:
             self._driving_engine.set_manual_input(self._manual_keys)
         if (

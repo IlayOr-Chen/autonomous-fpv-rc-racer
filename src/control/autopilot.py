@@ -1214,9 +1214,22 @@ class AutopilotController:
 
         allow_reverse = False
         if keys.forward and not keys.backward:
-            speed_pct = settings.MANUAL_DRIVE_SPEED_PCT
+            if keys.speed_override_pct is not None:
+                speed_pct = max(
+                    settings.MANUAL_SPEED_MIN_PCT,
+                    min(settings.SPEED_PERCENT_MAX, float(keys.speed_override_pct)),
+                )
+            else:
+                speed_pct = settings.MANUAL_DRIVE_SPEED_PCT
         elif keys.backward and not keys.forward:
-            speed_pct = settings.MANUAL_REVERSE_SPEED_PCT
+            if keys.speed_override_pct is not None:
+                rev_mag = max(
+                    settings.MANUAL_REVERSE_MIN_PCT,
+                    min(settings.SPEED_PERCENT_MAX, float(keys.speed_override_pct)),
+                )
+                speed_pct = -rev_mag
+            else:
+                speed_pct = settings.MANUAL_REVERSE_SPEED_PCT
             allow_reverse = True
         else:
             speed_pct = settings.SPEED_PERCENT_MIN

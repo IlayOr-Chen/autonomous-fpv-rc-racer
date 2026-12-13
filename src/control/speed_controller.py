@@ -433,15 +433,35 @@ class AdaptiveSpeedController:
             or e_far_mag >= eff_far_approach
             or abs_far >= eff_far_slope_brake
         )
+        max_straight_bend = (
+            settings.REAL_SPEED_STRAIGHT_MAX_BEND
+            if self._is_live_rc
+            else settings.SPEED_STRAIGHT_MAX_BEND
+        )
+        max_straight_near = (
+            settings.REAL_SPEED_STRAIGHT_MAX_NEAR_ERR
+            if self._is_live_rc
+            else settings.SPEED_STRAIGHT_MAX_NEAR_ERR
+        )
+        max_straight_far = (
+            settings.REAL_SPEED_STRAIGHT_MAX_FAR_ERR
+            if self._is_live_rc
+            else settings.SPEED_STRAIGHT_MAX_FAR_ERR
+        )
+        straight_hyst_frames = (
+            settings.REAL_SPEED_STRAIGHT_HYSTERESIS_FRAMES
+            if self._is_live_rc
+            else settings.SPEED_STRAIGHT_HYSTERESIS_FRAMES
+        )
         is_calm_straight = (
             lane_detected
             and not in_recovery
             and not turn_active_now
             and num_dashes >= settings.STRAIGHT_HIGH_SPEED_MIN_DASHES
             and abs_near < settings.STRAIGHT_MAX_SLOPE_RAD
-            and bend_mag <= settings.SPEED_STRAIGHT_MAX_BEND
-            and e_near_mag <= settings.SPEED_STRAIGHT_MAX_NEAR_ERR
-            and e_far_mag <= settings.SPEED_STRAIGHT_MAX_FAR_ERR
+            and bend_mag <= max_straight_bend
+            and e_near_mag <= max_straight_near
+            and e_far_mag <= max_straight_far
             and steer_mag <= settings.SPEED_STRAIGHT_MAX_STEER_RATIO
             and conf_val >= settings.SPEED_STRAIGHT_MIN_CONFIDENCE
         )
@@ -459,7 +479,7 @@ class AdaptiveSpeedController:
             self._straight_streak += 1
             if (
                 self._speed_state == settings.SPEED_STATE_STRAIGHT
-                or self._straight_streak >= settings.SPEED_STRAIGHT_HYSTERESIS_FRAMES
+                or self._straight_streak >= straight_hyst_frames
             ):
                 self._speed_state = settings.SPEED_STATE_STRAIGHT
         else:
@@ -553,7 +573,12 @@ class AdaptiveSpeedController:
             max_drop = settings.SPEED_MAX_DECEL_PCT_PER_SEC * safe_dt
             slewed_speed = max(target_speed, self._last_commanded_speed - max_drop)
         else:
-            max_rise = settings.SPEED_MAX_ACCEL_PCT_PER_SEC * safe_dt
+            accel_rate = (
+                settings.REAL_SPEED_MAX_ACCEL_PCT_PER_SEC
+                if self._is_live_rc
+                else settings.SPEED_MAX_ACCEL_PCT_PER_SEC
+            )
+            max_rise = accel_rate * safe_dt
             slewed_speed = min(target_speed, self._last_commanded_speed + max_rise)
 
         self._last_commanded_speed = max(

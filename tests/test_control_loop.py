@@ -2237,3 +2237,97 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
             using_turn_memory=False,
         )
         assert trusted_spd >= settings.DEFAULT_MIN_CURVE_SPEED_PCT * settings.ANTI_STALL_FLOOR_RATIO - 1.0
+
+    def test_manual_mode_speed_override_scales_forward_and_reverse(self) -> None:
+        """Verify ManualInputState.speed_override_pct controls manual forward and reverse speed cleanly.
+
+        input: none
+        output: None
+        """
+        autopilot = AutopilotController(initial_mode=settings.MODE_MANUAL)
+        # Default fallback when speed_override_pct is None uses MANUAL_DRIVE_SPEED_PCT (60%)
+        cmd_default = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(forward=True),
+        )
+        assert cmd_default.speed_pct == pytest.approx(settings.MANUAL_DRIVE_SPEED_PCT)
+
+        # User slider set to 35% -> forward drives at 35%
+        cmd_slow = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(forward=True, speed_override_pct=35.0),
+        )
+        assert cmd_slow.speed_pct == pytest.approx(35.0)
+
+        # User slider set to 90% -> forward drives at 90% and reverse scales proportionally
+        cmd_fast = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(forward=True, speed_override_pct=90.0),
+        )
+        assert cmd_fast.speed_pct == pytest.approx(90.0)
+
+        cmd_rev = autopilot.compute_command(
+            vision=None,
+            dt=0.033,
+            manual_input=ManualInputState(backward=True, speed_override_pct=80.0),
+        )
+        assert cmd_rev.allow_reverse is True
+        assert cmd_rev.speed_pct < -40.0
+
+    def test_live_rc_master_speed_scaling_raises_straight_and_cruise_speeds(self) -> None:
+        """Verify Live RC Master DRIVE SPEED scaling lifts recommended straight and cruise speed cleanly.
+
+        input: none
+        output: None
+        """
+        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
+
+        cruise_35, max_35, min_35, corner_35 = compute_real_master_scaled_speeds(35.0)
+        cruise_65, max_65, min_65, corner_65 = compute_real_master_scaled_speeds(65.0)
+
+        assert cruise_35 == pytest.approx(35.0)
+        assert max_35 > cruise_35 > corner_35 >= min_35
+        assert cruise_65 > cruise_35
+        assert max_65 > max_35
+        assert corner_65 >= corner_35
+
+        # Live RC AdaptiveSpeedController accelerates faster on straightaways than tight curves
+        profile = TunableProfile(
+            real_target_cruise_speed_pct=cruise_65,
+            real_max_straight_speed_pct=max_65,
+            real_min_curve_speed_pct=min_65,
+            real_max_safe_corner_speed_pct=corner_65,
+        )
+        spd = AdaptiveSpeedController(profile=profile)
+        spd.set_live_rc_mode(True)
+        straight_val = 0.0
+        for _ in range(10):
+            straight_val, _, st = spd.compute_preview_speed(
+                near_error=0.04,
+                far_error=0.05,
+                bend_metric=0.05,
+                steering_ratio=0.05,
+                confidence=0.92,
+                dt=0.04,
+                lane_detected=True,
+                num_dashes=3,
+            )
+        assert st == settings.SPEED_STATE_STRAIGHT
+        assert straight_val > cruise_35
+
+        curve_val, _, st_curve = spd.compute_preview_speed(
+            near_error=0.10,
+            far_error=0.55,
+            bend_metric=0.65,
+            steering_ratio=0.50,
+            confidence=0.90,
+            dt=0.04,
+            lane_detected=True,
+            far_slope=0.65,
+            num_dashes=2,
+        )
+        assert st_curve in (settings.SPEED_STATE_APPROACHING_TURN, settings.SPEED_STATE_TURNING)
+        assert curve_val < straight_val

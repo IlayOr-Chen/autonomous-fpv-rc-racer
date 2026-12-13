@@ -7,6 +7,7 @@ Description:
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 from src.config import settings
 
@@ -73,3 +74,4 @@ class ManualInputState:
     backward: bool = False
     left: bool = False
     right: bool = False
+    speed_override_pct: Optional[float] = None

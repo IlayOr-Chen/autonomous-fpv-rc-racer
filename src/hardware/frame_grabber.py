@@ -110,17 +110,30 @@ class LatestFrameGrabber:
 
     @staticmethod
     def _resolve_rtsp_option_candidates(transport: str) -> tuple[str, ...]:
-        """Return ordered FFmpeg capture option strings for the configured RTSP transport mode.
+        """Return ordered FFmpeg capture option strings with graceful basic fallbacks for the RTSP transport mode.
 
         input: transport (str) one of auto, tcp, or udp
         output: ordered tuple of OPENCV_FFMPEG_CAPTURE_OPTIONS strings to try
         """
         mode = transport.lower().strip()
         if mode == settings.RTSP_TRANSPORT_TCP:
-            return (settings.RTSP_FFMPEG_TCP_OPTIONS, settings.RTSP_FFMPEG_AUTO_OPTIONS)
+            return (
+                settings.RTSP_FFMPEG_TCP_OPTIONS,
+                settings.RTSP_FFMPEG_TCP_BASIC_OPTIONS,
+                settings.RTSP_FFMPEG_AUTO_OPTIONS,
+            )
         if mode == settings.RTSP_TRANSPORT_UDP:
-            return (settings.RTSP_FFMPEG_UDP_OPTIONS, settings.RTSP_FFMPEG_TCP_OPTIONS)
-        return (settings.RTSP_FFMPEG_AUTO_OPTIONS, settings.RTSP_FFMPEG_TCP_OPTIONS)
+            return (
+                settings.RTSP_FFMPEG_UDP_OPTIONS,
+                settings.RTSP_FFMPEG_TCP_OPTIONS,
+                settings.RTSP_FFMPEG_UDP_BASIC_OPTIONS,
+                settings.RTSP_FFMPEG_TCP_BASIC_OPTIONS,
+            )
+        return (
+            settings.RTSP_FFMPEG_AUTO_OPTIONS,
+            settings.RTSP_FFMPEG_UDP_BASIC_OPTIONS,
+            settings.RTSP_FFMPEG_TCP_OPTIONS,
+        )
 
     @staticmethod
     def _default_capture_factory(

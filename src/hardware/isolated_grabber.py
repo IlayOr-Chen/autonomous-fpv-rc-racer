@@ -1,11 +1,12 @@
-"""Process-isolated video stream grabber eliminating main-process GIL contention.
+"""Process-isolated zero-copy SharedMemory video grabber eliminating main-process GIL & pipe lag.
 
 input: RTSP URL or camera source, transport preference, and freshness gate threshold
-output: zero-lag FramePacket stream decoded in a Windows spawn-safe child OS process
+output: zero-lag FramePacket stream decoded in a Windows spawn-safe child OS process via SharedMemory double-buffer
 """
 
 import atexit
 import multiprocessing
+from multiprocessing import shared_memory
 from multiprocessing.queues import Queue as MPQueue
 import queue
 import threading
@@ -19,32 +20,97 @@ import numpy as np
 from src.config import settings
 from src.hardware.frame_grabber import CaptureFactory, FramePacket, LatestFrameGrabber
 
+# SharedMemory seqlock layout indices (int64 header + 2 int64 slot headers + 2 uint8 frame buffers)
+_HDR_LATEST_SEQ: int = 0
+_HDR_FRAMES_GRABBED: int = 1
+_HDR_FRAMES_DROPPED: int = 2
+_HDR_IS_OPENED: int = 3
 
-def _drain_and_put_latest(
-    out_queue: Any,
-    payload: Tuple[np.ndarray, float, int, float],
-) -> int:
-    """Replace any unread queue item with the newest decoded frame without blocking.
+_SLOT_BEGIN_SEQ: int = 0
+_SLOT_END_SEQ: int = 1
+_SLOT_HEIGHT: int = 2
+_SLOT_WIDTH: int = 3
+_SLOT_CHANNELS: int = 4
+_SLOT_TS_NS: int = 5
+_SLOT_FRAME_ID: int = 6
+_SLOT_FPS_MILLI: int = 7
 
-    input: out_queue (multiprocessing Queue), payload (tuple of frame, timestamp, frame_id, fps)
-    output: number of older unread frames evicted from the queue
+_SLOT_PAYLOAD_BYTES: int = (
+    settings.SHM_MAX_FRAME_HEIGHT
+    * settings.SHM_MAX_FRAME_WIDTH
+    * settings.BGR_CHANNEL_COUNT
+)
+_HEADER_OFFSET_BYTES: int = settings.SHM_HEADER_FIELDS * settings.SHM_INT64_BYTES
+_SLOTS_META_BYTES: int = (
+    settings.SHM_SLOT_COUNT * settings.SHM_SLOT_FIELDS * settings.SHM_INT64_BYTES
+)
+_DATA_OFFSET_BYTES: int = _HEADER_OFFSET_BYTES + _SLOTS_META_BYTES
+_TOTAL_SHM_BYTES: int = _DATA_OFFSET_BYTES + (settings.SHM_SLOT_COUNT * _SLOT_PAYLOAD_BYTES)
+_NS_PER_SECOND: float = 1e9
+_FPS_MILLI_SCALE: float = 1000.0
+
+
+def _attach_shm_views(
+    buf: Any,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[np.ndarray, ...]]:
+    """Create structured NumPy header, slot metadata, and payload views over a SharedMemory buffer.
+
+    input: buf (memoryview / buffer from multiprocessing.shared_memory.SharedMemory)
+    output: tuple of (header_i64, slots_meta_i64, tuple of flat uint8 slot payload views)
     """
-    evicted = 0
-    while True:
-        try:
-            out_queue.get_nowait()
-            evicted += 1
-        except queue.Empty:
+    header = np.ndarray(
+        (settings.SHM_HEADER_FIELDS,),
+        dtype=np.int64,
+        buffer=buf,
+        offset=0,
+    )
+    slots_meta = np.ndarray(
+        (settings.SHM_SLOT_COUNT, settings.SHM_SLOT_FIELDS),
+        dtype=np.int64,
+        buffer=buf,
+        offset=_HEADER_OFFSET_BYTES,
+    )
+    payloads = tuple(
+        np.ndarray(
+            (_SLOT_PAYLOAD_BYTES,),
+            dtype=np.uint8,
+            buffer=buf,
+            offset=_DATA_OFFSET_BYTES + idx * _SLOT_PAYLOAD_BYTES,
+        )
+        for idx in range(settings.SHM_SLOT_COUNT)
+    )
+    return (header, slots_meta, payloads)
+
+
+def _grab_freshest_frame(cap: cv2.VideoCapture) -> Tuple[bool, Optional[np.ndarray]]:
+    """Drain any socket-buffered RTSP frames via fast grab() before decoding only the newest frame.
+
+    input: cap (cv2.VideoCapture) opened video capture handle
+    output: tuple of (success_bool, newest_bgr_frame_or_None)
+    """
+    if not (hasattr(cap, "grab") and hasattr(cap, "retrieve")):
+        ret, frame = cap.read()
+        return (bool(ret), frame)
+
+    t0 = time.perf_counter()
+    if not bool(cap.grab()):
+        return (False, None)
+    elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
+
+    # If grab() returned almost instantaneously, frames were queued in the buffer — drain burst
+    drain_count = 0
+    while (
+        elapsed_ms < settings.RTSP_DRAIN_FAST_GRAB_MS
+        and drain_count < settings.RTSP_MAX_DRAIN_GRABS
+    ):
+        t_next = time.perf_counter()
+        if not bool(cap.grab()):
             break
-        except (OSError, ValueError):
-            break
-    try:
-        out_queue.put_nowait(payload)
-    except queue.Full:
-        pass
-    except (OSError, ValueError):
-        pass
-    return evicted
+        elapsed_ms = (time.perf_counter() - t_next) * settings.MS_PER_SECOND
+        drain_count += 1
+
+    ret, frame = cap.retrieve()
+    return (bool(ret), frame)
 
 
 def _isolated_stream_worker(
@@ -53,21 +119,24 @@ def _isolated_stream_worker(
     poll_sleep_sec: float,
     reconnect_delay_sec: float,
     stop_event: Any,
-    frame_queue: Any,
+    shm_name: str,
     status_queue: Any,
 ) -> None:
-    """Decode RTSP/camera video inside an isolated child OS process off the main GIL.
+    """Decode RTSP/camera video in an isolated OS process and publish zero-copy via SharedMemory seqlock.
 
-    input: source (Union[str, int]), rtsp_transport (str), poll_sleep_sec (float), reconnect_delay_sec (float), stop_event (Event), frame_queue (Queue), status_queue (Queue)
+    input: source (Union[str, int]), rtsp_transport (str), poll_sleep_sec (float), reconnect_delay_sec (float), stop_event (Event), shm_name (str), status_queue (Queue)
     output: None
     """
+    shm: Optional[shared_memory.SharedMemory] = None
     cap: Optional[cv2.VideoCapture] = None
     frame_id = 0
+    seq = 0
     consecutive_fails = 0
     source_fps = settings.DEFAULT_VIDEO_FPS
+    reconnect_count = 0
 
     def _emit_status(is_opened: bool, err: Optional[str], reconnects: int) -> None:
-        """Push latest connection status into the bounded status queue.
+        """Push latest connection status into the tiny bounded status queue.
 
         input: is_opened (bool), err (Optional[str]), reconnects (int)
         output: None
@@ -75,17 +144,17 @@ def _isolated_stream_worker(
         while True:
             try:
                 status_queue.get_nowait()
-            except queue.Empty:
-                break
-            except (OSError, ValueError):
+            except (queue.Empty, OSError, ValueError):
                 break
         try:
             status_queue.put_nowait((is_opened, err, reconnects))
         except (queue.Full, OSError, ValueError):
             pass
 
-    reconnect_count = 0
     try:
+        shm = shared_memory.SharedMemory(name=shm_name)
+        header, slots_meta, payloads = _attach_shm_views(shm.buf)
+
         while not stop_event.is_set():
             if cap is None:
                 try:
@@ -98,31 +167,30 @@ def _isolated_stream_worker(
                         reported = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
                         source_fps = reported if reported > 0.0 else settings.DEFAULT_VIDEO_FPS
                         consecutive_fails = 0
+                        header[_HDR_IS_OPENED] = 1
                         _emit_status(True, None, reconnect_count)
                     else:
                         if candidate is not None:
                             candidate.release()
                         reconnect_count += 1
+                        header[_HDR_IS_OPENED] = 0
                         _emit_status(False, f"Unable to open stream: {source}", reconnect_count)
                         stop_event.wait(timeout=reconnect_delay_sec)
                         continue
                 except Exception as exc:
                     reconnect_count += 1
+                    header[_HDR_IS_OPENED] = 0
                     _emit_status(False, f"Capture open error: {exc}", reconnect_count)
                     stop_event.wait(timeout=reconnect_delay_sec)
                     continue
 
             try:
-                grabbed = bool(cap.grab())
-                if grabbed:
-                    ret, frame = cap.retrieve()
-                else:
-                    ret, frame = False, None
+                ret, frame = _grab_freshest_frame(cap)
             except Exception as exc:
                 ret, frame = False, None
                 _emit_status(False, f"Capture read error: {exc}", reconnect_count)
 
-            if not ret or frame is None:
+            if not ret or frame is None or frame.size == 0:
                 consecutive_fails += 1
                 if consecutive_fails >= settings.FRAME_GRABBER_MAX_CONSECUTIVE_FAILS:
                     try:
@@ -131,6 +199,7 @@ def _isolated_stream_worker(
                         pass
                     cap = None
                     reconnect_count += 1
+                    header[_HDR_IS_OPENED] = 0
                     _emit_status(
                         False,
                         f"Stream interrupted ({source}); reconnecting...",
@@ -142,19 +211,47 @@ def _isolated_stream_worker(
                 continue
 
             consecutive_fails = 0
+            if not frame.flags["C_CONTIGUOUS"]:
+                frame = np.ascontiguousarray(frame)
+            h, w = frame.shape[:2]
+            ch = frame.shape[2] if frame.ndim == settings.BGR_CHANNEL_COUNT else 1
+            nbytes = int(frame.nbytes)
+            if nbytes > _SLOT_PAYLOAD_BYTES:
+                continue
+
             frame_id += 1
-            now_mono = time.monotonic()
-            _drain_and_put_latest(frame_queue, (frame, now_mono, frame_id, source_fps))
+            seq += 1
+            slot_idx = seq % settings.SHM_SLOT_COUNT
+            now_ns = int(time.perf_counter_ns())
+
+            # Lock-free seqlock write: begin_seq -> memcpy -> metadata -> end_seq -> latest_seq
+            slots_meta[slot_idx, _SLOT_BEGIN_SEQ] = seq
+            payloads[slot_idx][:nbytes] = frame.ravel()
+            slots_meta[slot_idx, _SLOT_HEIGHT] = h
+            slots_meta[slot_idx, _SLOT_WIDTH] = w
+            slots_meta[slot_idx, _SLOT_CHANNELS] = ch
+            slots_meta[slot_idx, _SLOT_TS_NS] = now_ns
+            slots_meta[slot_idx, _SLOT_FRAME_ID] = frame_id
+            slots_meta[slot_idx, _SLOT_FPS_MILLI] = int(round(source_fps * _FPS_MILLI_SCALE))
+            slots_meta[slot_idx, _SLOT_END_SEQ] = seq
+            header[_HDR_FRAMES_GRABBED] = frame_id
+            header[_HDR_IS_OPENED] = 1
+            header[_HDR_LATEST_SEQ] = seq
     finally:
         if cap is not None:
             try:
                 cap.release()
             except Exception:
                 pass
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
 
 
 class IsolatedStreamGrabber:
-    """Zero-lag live video grabber decoding RTSP streams in a separate OS process.
+    """Zero-lag live video grabber decoding RTSP streams in an isolated OS process via SharedMemory.
 
     input: source (Union[str, int]), use_process (bool), capture_factory (Optional[CaptureFactory]), max_frame_age_ms (float), rtsp_transport (str)
     output: initialized IsolatedStreamGrabber exposing non-blocking fresh FramePacket reads
@@ -170,7 +267,7 @@ class IsolatedStreamGrabber:
         max_frame_age_ms: float = settings.MAX_FRESH_FRAME_AGE_MS,
         rtsp_transport: str = settings.RTSP_DEFAULT_TRANSPORT,
     ) -> None:
-        """Initialize process-isolated or in-process grabber backend and freshness gate.
+        """Initialize SharedMemory process-isolated or in-process grabber backend and freshness gate.
 
         input: source (Union[str, int]), use_process (bool), capture_factory (Optional[CaptureFactory]), poll_sleep_sec (float), reconnect_delay_sec (float), max_frame_age_ms (float), rtsp_transport (str)
         output: None
@@ -198,14 +295,14 @@ class IsolatedStreamGrabber:
         self._mp_ctx: Any = multiprocessing.get_context("spawn")
         self._proc: Optional[Any] = None
         self._stop_event: Optional[Any] = None
-        self._frame_queue: Optional[MPQueue[Any]] = None
         self._status_queue: Optional[MPQueue[Any]] = None
-        self._receiver_thread: Optional[threading.Thread] = None
-        self._receiver_stop: threading.Event = threading.Event()
+        self._shm: Optional[shared_memory.SharedMemory] = None
+        self._shm_header: Optional[np.ndarray] = None
+        self._shm_slots: Optional[np.ndarray] = None
+        self._shm_payloads: Optional[Tuple[np.ndarray, ...]] = None
 
+        self._last_read_seq: int = 0
         self._latest_packet: Optional[FramePacket] = None
-        self._unread_flag: bool = False
-        self._frames_grabbed: int = 0
         self._dropped_frames: int = 0
         self._stale_frames_dropped: int = 0
         self._reconnect_attempts: int = 0
@@ -213,6 +310,24 @@ class IsolatedStreamGrabber:
         self._is_opened: bool = False
         self._last_error: Optional[str] = None
         self._atexit_cb: Optional[Any] = None
+
+    def _poll_status_queue(self) -> None:
+        """Drain any pending worker connection-status updates without blocking.
+
+        input: none
+        output: None
+        """
+        status_q = self._status_queue
+        if status_q is None:
+            return
+        while True:
+            try:
+                is_opened, err_msg, reconnects = status_q.get_nowait()
+                self._is_opened = bool(is_opened)
+                self._last_error = err_msg
+                self._reconnect_attempts = int(reconnects)
+            except (queue.Empty, OSError, ValueError):
+                break
 
     @property
     def is_running(self) -> bool:
@@ -236,6 +351,9 @@ class IsolatedStreamGrabber:
         if self._fallback is not None:
             return self._fallback.is_opened
         with self._lock:
+            self._poll_status_queue()
+            if self._shm_header is not None:
+                return bool(int(self._shm_header[_HDR_IS_OPENED]) > 0)
             return self._is_opened
 
     @property
@@ -248,26 +366,29 @@ class IsolatedStreamGrabber:
         if self._fallback is not None:
             return self._fallback.last_error
         with self._lock:
+            self._poll_status_queue()
             return self._last_error
 
     @property
     def frames_grabbed(self) -> int:
-        """Return total frames received from the decoder worker.
+        """Return total frames decoded by the isolated worker process.
 
         input: none
-        output: integer count of received frames
+        output: integer count of decoded frames
         """
         if self._fallback is not None:
             return self._fallback.frames_grabbed
         with self._lock:
-            return self._frames_grabbed
+            if self._shm_header is not None:
+                return int(self._shm_header[_HDR_FRAMES_GRABBED])
+            return 0
 
     @property
     def dropped_frames(self) -> int:
-        """Return number of older unread frames overwritten by fresher frames.
+        """Return number of older unread frames skipped by the consumer.
 
         input: none
-        output: integer count of dropped frames
+        output: integer count of skipped frames
         """
         if self._fallback is not None:
             return self._fallback.dropped_frames
@@ -288,7 +409,7 @@ class IsolatedStreamGrabber:
 
     @property
     def frame_age_ms(self) -> float:
-        """Return live age in milliseconds of the newest cached frame.
+        """Return live age in milliseconds of the newest frame in shared memory.
 
         input: none
         output: elapsed milliseconds since capture (0.0 if no frame yet)
@@ -296,13 +417,24 @@ class IsolatedStreamGrabber:
         if self._fallback is not None:
             return self._fallback.frame_age_ms
         with self._lock:
+            if self._shm_header is not None and self._shm_slots is not None:
+                latest_seq = int(self._shm_header[_HDR_LATEST_SEQ])
+                if latest_seq > 0:
+                    slot_idx = latest_seq % settings.SHM_SLOT_COUNT
+                    ts_ns = int(self._shm_slots[slot_idx, _SLOT_TS_NS])
+                    if ts_ns > 0:
+                        return max(
+                            0.0,
+                            (float(time.perf_counter_ns() - ts_ns) / _NS_PER_SECOND)
+                            * settings.MS_PER_SECOND,
+                        )
             if self._latest_packet is None:
                 return 0.0
             ts = self._latest_packet.timestamp
-        return max(0.0, (time.monotonic() - ts) * settings.MS_PER_SECOND)
+        return max(0.0, (time.perf_counter() - ts) * settings.MS_PER_SECOND)
 
     def start(self, blocking: bool = False) -> bool:
-        """Start the isolated decoder OS process (or in-process fallback).
+        """Start the SharedMemory-backed isolated decoder OS process (or in-process fallback).
 
         input: blocking (bool) whether to wait briefly for initial open in fallback mode
         output: True when started cleanly
@@ -314,17 +446,19 @@ class IsolatedStreamGrabber:
             if self._is_running:
                 return True
             self._latest_packet = None
-            self._unread_flag = False
-            self._frames_grabbed = 0
+            self._last_read_seq = 0
             self._dropped_frames = 0
             self._stale_frames_dropped = 0
             self._reconnect_attempts = 0
             self._is_opened = False
             self._last_error = None
-            self._receiver_stop.clear()
+
+            shm = shared_memory.SharedMemory(create=True, size=_TOTAL_SHM_BYTES)
+            header, slots_meta, payloads = _attach_shm_views(shm.buf)
+            header[:] = 0
+            slots_meta[:] = 0
 
             stop_ev = self._mp_ctx.Event()
-            frame_q = self._mp_ctx.Queue(maxsize=settings.ISOLATED_STREAM_QUEUE_MAXSIZE)
             status_q = self._mp_ctx.Queue(maxsize=settings.ISOLATED_STREAM_QUEUE_MAXSIZE)
             proc = self._mp_ctx.Process(
                 target=_isolated_stream_worker,
@@ -334,7 +468,7 @@ class IsolatedStreamGrabber:
                     self._poll_sleep_sec,
                     self._reconnect_delay_sec,
                     stop_ev,
-                    frame_q,
+                    shm.name,
                     status_q,
                 ),
                 name="IsolatedStreamDecoder",
@@ -342,23 +476,19 @@ class IsolatedStreamGrabber:
             )
             proc.start()
 
+            self._shm = shm
+            self._shm_header = header
+            self._shm_slots = slots_meta
+            self._shm_payloads = payloads
             self._stop_event = stop_ev
-            self._frame_queue = frame_q
             self._status_queue = status_q
             self._proc = proc
             self._is_running = True
 
-            self._receiver_thread = threading.Thread(
-                target=self._receiver_loop,
-                name="IsolatedStreamReceiver",
-                daemon=True,
-            )
-            self._receiver_thread.start()
-
             self_ref = weakref.ref(self)
 
             def _cleanup_on_exit() -> None:
-                """Ensure child decoder OS process terminates cleanly on interpreter exit.
+                """Ensure child decoder OS process and SharedMemory terminate cleanly on exit.
 
                 input: none
                 output: None
@@ -372,7 +502,7 @@ class IsolatedStreamGrabber:
             return True
 
     def read_latest(self, copy: bool = True) -> Optional[FramePacket]:
-        """Return the newest decoded frame packet without blocking on capture I/O.
+        """Return the newest decoded frame directly from SharedMemory without blocking or pickling.
 
         input: copy (bool) whether to return an independent NumPy image copy
         output: latest FramePacket with live frame_age_ms and is_stale flag, or None
@@ -381,20 +511,102 @@ class IsolatedStreamGrabber:
             return self._fallback.read_latest(copy=copy)
 
         with self._lock:
-            if self._latest_packet is None:
+            self._poll_status_queue()
+            header = self._shm_header
+            slots_meta = self._shm_slots
+            payloads = self._shm_payloads
+            if header is None or slots_meta is None or payloads is None:
                 return None
-            pkt = self._latest_packet
-            self._unread_flag = False
 
-        age_ms = max(0.0, (time.monotonic() - pkt.timestamp) * settings.MS_PER_SECOND)
-        return FramePacket(
-            frame=pkt.frame.copy() if copy else pkt.frame,
-            timestamp=pkt.timestamp,
-            frame_id=pkt.frame_id,
-            source_fps=pkt.source_fps,
-            frame_age_ms=age_ms,
-            is_stale=age_ms > self._max_frame_age_ms,
-        )
+            latest_seq = int(header[_HDR_LATEST_SEQ])
+            if latest_seq <= 0:
+                return None
+
+            # If we already copied this exact sequence, return cached packet with refreshed age
+            if latest_seq == self._last_read_seq and self._latest_packet is not None:
+                cached = self._latest_packet
+                age_ms = max(0.0, (time.perf_counter() - cached.timestamp) * settings.MS_PER_SECOND)
+                return FramePacket(
+                    frame=cached.frame.copy() if copy else cached.frame,
+                    timestamp=cached.timestamp,
+                    frame_id=cached.frame_id,
+                    source_fps=cached.source_fps,
+                    frame_age_ms=age_ms,
+                    is_stale=age_ms > self._max_frame_age_ms,
+                )
+
+            # Lock-free seqlock read: retry up to SHM_MAX_READ_RETRIES if writer raced on same slot
+            frame_copy: Optional[np.ndarray] = None
+            ts_sec = 0.0
+            fid = 0
+            fps = settings.DEFAULT_VIDEO_FPS
+            for _ in range(settings.SHM_MAX_READ_RETRIES):
+                seq = int(header[_HDR_LATEST_SEQ])
+                if seq <= 0:
+                    return None
+                slot_idx = seq % settings.SHM_SLOT_COUNT
+                begin_seq = int(slots_meta[slot_idx, _SLOT_BEGIN_SEQ])
+                if begin_seq != seq:
+                    continue
+                h = int(slots_meta[slot_idx, _SLOT_HEIGHT])
+                w = int(slots_meta[slot_idx, _SLOT_WIDTH])
+                ch = int(slots_meta[slot_idx, _SLOT_CHANNELS])
+                ts_ns = int(slots_meta[slot_idx, _SLOT_TS_NS])
+                fid = int(slots_meta[slot_idx, _SLOT_FRAME_ID])
+                fps = float(slots_meta[slot_idx, _SLOT_FPS_MILLI]) / _FPS_MILLI_SCALE
+                if h <= 0 or w <= 0 or ch <= 0:
+                    continue
+                nbytes = h * w * ch
+                if nbytes > _SLOT_PAYLOAD_BYTES:
+                    continue
+                raw_copy = payloads[slot_idx][:nbytes].copy()
+                end_seq = int(slots_meta[slot_idx, _SLOT_END_SEQ])
+                if end_seq == begin_seq:
+                    frame_copy = (
+                        raw_copy.reshape((h, w, ch))
+                        if ch > 1
+                        else raw_copy.reshape((h, w))
+                    )
+                    ts_sec = float(ts_ns) / _NS_PER_SECOND
+                    if self._last_read_seq > 0 and seq > (self._last_read_seq + 1):
+                        self._dropped_frames += seq - self._last_read_seq - 1
+                    self._last_read_seq = seq
+                    self._is_opened = True
+                    self._last_error = None
+                    break
+
+            if frame_copy is None:
+                if self._latest_packet is None:
+                    return None
+                cached = self._latest_packet
+                age_ms = max(0.0, (time.perf_counter() - cached.timestamp) * settings.MS_PER_SECOND)
+                return FramePacket(
+                    frame=cached.frame.copy() if copy else cached.frame,
+                    timestamp=cached.timestamp,
+                    frame_id=cached.frame_id,
+                    source_fps=cached.source_fps,
+                    frame_age_ms=age_ms,
+                    is_stale=age_ms > self._max_frame_age_ms,
+                )
+
+            age_ms = max(0.0, (time.perf_counter() - ts_sec) * settings.MS_PER_SECOND)
+            pkt = FramePacket(
+                frame=frame_copy,
+                timestamp=ts_sec,
+                frame_id=fid,
+                source_fps=fps if fps > 0.0 else settings.DEFAULT_VIDEO_FPS,
+                frame_age_ms=age_ms,
+                is_stale=age_ms > self._max_frame_age_ms,
+            )
+            self._latest_packet = pkt
+            return FramePacket(
+                frame=pkt.frame.copy() if copy else pkt.frame,
+                timestamp=pkt.timestamp,
+                frame_id=pkt.frame_id,
+                source_fps=pkt.source_fps,
+                frame_age_ms=pkt.frame_age_ms,
+                is_stale=pkt.is_stale,
+            )
 
     def read_fresh(
         self,
@@ -428,7 +640,7 @@ class IsolatedStreamGrabber:
         return self.read_latest(copy=copy)
 
     def stop(self) -> None:
-        """Stop the isolated decoder OS process cleanly with zero orphan processes.
+        """Stop the isolated decoder OS process and release SharedMemory with zero orphans.
 
         input: none
         output: None
@@ -437,19 +649,19 @@ class IsolatedStreamGrabber:
             self._fallback.stop()
             return
 
-        self._receiver_stop.set()
         with self._lock:
             stop_ev = self._stop_event
             proc = self._proc
-            frame_q = self._frame_queue
             status_q = self._status_queue
-            recv_t = self._receiver_thread
+            shm = self._shm
             atexit_cb = self._atexit_cb
             self._stop_event = None
             self._proc = None
-            self._frame_queue = None
             self._status_queue = None
-            self._receiver_thread = None
+            self._shm = None
+            self._shm_header = None
+            self._shm_slots = None
+            self._shm_payloads = None
             self._atexit_cb = None
             self._is_running = False
             self._is_opened = False
@@ -460,17 +672,12 @@ class IsolatedStreamGrabber:
         if stop_ev is not None:
             stop_ev.set()
 
-        # Drain queues so child process never blocks flushing IPC pipes during exit
-        for q_obj in (frame_q, status_q):
-            if q_obj is not None:
-                while True:
-                    try:
-                        q_obj.get_nowait()
-                    except (queue.Empty, OSError, ValueError):
-                        break
-
-        if recv_t is not None and recv_t.is_alive():
-            recv_t.join(timeout=settings.THREAD_JOIN_TIMEOUT_SEC)
+        if status_q is not None:
+            while True:
+                try:
+                    status_q.get_nowait()
+                except (queue.Empty, OSError, ValueError):
+                    break
 
         if proc is not None and proc.is_alive():
             proc.join(timeout=settings.ISOLATED_STREAM_TERMINATE_TIMEOUT_SEC)
@@ -478,58 +685,37 @@ class IsolatedStreamGrabber:
                 proc.terminate()
                 proc.join(timeout=settings.ISOLATED_STREAM_TERMINATE_TIMEOUT_SEC)
 
-        for q_obj in (frame_q, status_q):
-            if q_obj is not None:
-                try:
-                    q_obj.close()
-                    q_obj.cancel_join_thread()
-                except Exception:
-                    pass
+        if status_q is not None:
+            try:
+                status_q.close()
+                status_q.cancel_join_thread()
+            except Exception:
+                pass
 
-    def _receiver_loop(self) -> None:
-        """Continuously drain IPC queues into the micro-locked latest-frame slot.
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+            try:
+                shm.unlink()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "IsolatedStreamGrabber":
+        """Start the isolated grabber on context entry.
 
         input: none
+        output: running IsolatedStreamGrabber instance
+        """
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Stop the isolated grabber safely on context exit.
+
+        input: exc_type (Any), exc_val (Any), exc_tb (Any)
         output: None
         """
-        while not self._receiver_stop.is_set():
-            with self._lock:
-                frame_q = self._frame_queue
-                status_q = self._status_queue
-            if frame_q is None:
-                break
-
-            if status_q is not None:
-                try:
-                    is_opened, err_msg, reconnects = status_q.get_nowait()
-                    with self._lock:
-                        self._is_opened = bool(is_opened)
-                        self._last_error = err_msg
-                        self._reconnect_attempts = int(reconnects)
-                except (queue.Empty, OSError, ValueError):
-                    pass
-
-            try:
-                frame, ts_mono, fid, fps = frame_q.get(
-                    timeout=settings.ISOLATED_STREAM_POLL_TIMEOUT_SEC
-                )
-            except queue.Empty:
-                continue
-            except (OSError, ValueError, EOFError):
-                break
-
-            with self._lock:
-                if self._unread_flag:
-                    self._dropped_frames += 1
-                self._frames_grabbed += 1
-                self._latest_packet = FramePacket(
-                    frame=frame,
-                    timestamp=float(ts_mono),
-                    frame_id=int(fid),
-                    source_fps=float(fps),
-                    frame_age_ms=0.0,
-                    is_stale=False,
-                )
-                self._unread_flag = True
-                self._is_opened = True
-                self._last_error = None
+        _ = (exc_type, exc_val, exc_tb)
+        self.stop()
