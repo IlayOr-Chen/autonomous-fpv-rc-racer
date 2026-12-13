@@ -75,6 +75,11 @@ class TunableProfile:
     real_car_latency_ms: float = settings.DEFAULT_REAL_CAR_LATENCY_MS
     sim_latency_ms: float = settings.DEFAULT_SIM_LATENCY_MS
     enable_auto_reverse_recovery: bool = settings.DEFAULT_ENABLE_AUTO_REVERSE_RECOVERY
+    real_wheelbase_m: float = settings.REAL_CAR_WHEELBASE_M
+    real_max_straight_speed_pct: float = settings.DEFAULT_REAL_MAX_STRAIGHT_SPEED_PCT
+    real_target_cruise_speed_pct: float = settings.DEFAULT_REAL_TARGET_CRUISE_SPEED_PCT
+    real_min_curve_speed_pct: float = settings.DEFAULT_REAL_MIN_CURVE_SPEED_PCT
+    real_max_safe_corner_speed_pct: float = settings.DEFAULT_REAL_MAX_SAFE_CORNER_SPEED_PCT
 
     @property
     def roi_horizon_ratio(self) -> float:
@@ -304,6 +309,30 @@ class TunableProfile:
                     f"[{settings.MIN_SYSTEM_LATENCY_MS}, "
                     f"{settings.MAX_SYSTEM_LATENCY_MS}], got {lat_val}."
                 )
+
+        if not (settings.MIN_REAL_WHEELBASE_M <= self.real_wheelbase_m <= settings.MAX_REAL_WHEELBASE_M):
+            raise ValueError(
+                f"real_wheelbase_m must be in [{settings.MIN_REAL_WHEELBASE_M}, "
+                f"{settings.MAX_REAL_WHEELBASE_M}], got {self.real_wheelbase_m}."
+            )
+
+        for spd_name, spd_val in (
+            ("real_max_straight_speed_pct", self.real_max_straight_speed_pct),
+            ("real_target_cruise_speed_pct", self.real_target_cruise_speed_pct),
+            ("real_min_curve_speed_pct", self.real_min_curve_speed_pct),
+            ("real_max_safe_corner_speed_pct", self.real_max_safe_corner_speed_pct),
+        ):
+            if not (settings.SPEED_PERCENT_MIN <= spd_val <= settings.SPEED_PERCENT_MAX):
+                raise ValueError(
+                    f"{spd_name} must be in [{settings.SPEED_PERCENT_MIN}, "
+                    f"{settings.SPEED_PERCENT_MAX}], got {spd_val}."
+                )
+
+        if self.real_min_curve_speed_pct > self.real_max_straight_speed_pct:
+            raise ValueError(
+                "real_min_curve_speed_pct cannot exceed real_max_straight_speed_pct "
+                f"({self.real_min_curve_speed_pct} > {self.real_max_straight_speed_pct})."
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the tunable profile into a plain dictionary.

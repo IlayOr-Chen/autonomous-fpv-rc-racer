@@ -8,6 +8,8 @@ Description:
     zero-magic-numbers policy across the entire repository.
 """
 
+from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Tuple
 
@@ -60,18 +62,18 @@ UDP_BYTE_MAX: int = 0xFF
 STEERING_BYTE_CENTER: int = 0x80      # 128 = straight
 STEERING_BYTE_MIN: int = 0x40         # 64  = safe max left
 STEERING_BYTE_MAX: int = 0xC0         # 192 = safe max right
-STEERING_HARDWARE_CENTER_DEADBAND_PCT: float = 1.0
-STEERING_HARDWARE_DEADZONE_RAMP_PCT: float = 3.5
-STEERING_HARDWARE_DEADZONE_JUMP: int = 12
+STEERING_HARDWARE_CENTER_DEADBAND_PCT: float = 3.0
+STEERING_HARDWARE_DEADZONE_RAMP_PCT: float = 2.0
+STEERING_HARDWARE_DEADZONE_JUMP: int = 2
 DEFAULT_STEERING_TRIM: int = 0
 MIN_STEERING_TRIM: int = -20
 MAX_STEERING_TRIM: int = 20
 DEFAULT_STEERING_MAX_RANGE: int = 64  # Default 0x80 +/- 64 -> 0x40..0xC0; tunable up to 127 (0x01..0xFF)
 MIN_STEERING_MAX_RANGE: int = 32
 MAX_STEERING_MAX_RANGE: int = 127
-# Asymmetric two-stage "knee" hardware steering calibration (smooth straight + tight hairpin lock)
-DEFAULT_STEERING_NORMAL_LEFT: int = 62
-DEFAULT_STEERING_NORMAL_RIGHT: int = 64
+# Asymmetric two-stage "knee" hardware steering calibration (balanced defaults, field-tunable via track_setup.py)
+DEFAULT_STEERING_NORMAL_LEFT: int = 64
+DEFAULT_STEERING_NORMAL_RIGHT: int = 61
 DEFAULT_STEERING_MAX_LEFT: int = 127
 DEFAULT_STEERING_MAX_RIGHT: int = 96
 DEFAULT_STEERING_KNEE_THRESHOLD: float = 0.90
@@ -140,7 +142,8 @@ VALID_POLARITY_MODES: Tuple[str, ...] = (
 )
 
 # Horizon ROI crop & fast internal working resolution
-VISION_WORKING_WIDTH_PX: int = 320
+VISION_WORKING_WIDTH_PX: int = 640
+VISION_REF_WIDTH_PX: float = 320.0
 VISION_MIN_WORKING_HEIGHT_PX: int = 48
 DEFAULT_ROI_TOP_RATIO: float = 0.55   # Simulator & standard FPV horizon (keeps bottom 45%)
 DEFAULT_REAL_CAR_ROI_TOP_RATIO: float = 0.61  # Lowered red horizon for upward-pitched Live RC camera (excludes stairs, backpacks & upper #2)
@@ -168,10 +171,35 @@ DEFAULT_ADAPTIVE_C_OFFSET: float = 12.0
 MIN_ADAPTIVE_C_OFFSET: float = 2.0
 MAX_ADAPTIVE_C_OFFSET: float = 30.0
 MIN_RELATIVE_CONTRAST: float = 24.0
-# Color-agnostic HSV saturation deviation channel (detects colored markers without hue hardcoding)
+# Color-agnostic HSV saturation deviation & warm-floor exclusion (detects colored markers without wood/beige floor)
 SATURATION_BAND_COUNT: int = 6
-SATURATION_DEVIATION_THRESHOLD: float = 55.0
+SATURATION_DEVIATION_THRESHOLD: float = 90.0
 SATURATION_CONTRAST_GATE_MIN: float = 8.0
+WARM_FLOOR_HUE_MIN: int = 8
+WARM_FLOOR_HUE_MAX: int = 55
+# Row-band percentile V-channel luminance contrast (clean 640px color-agnostic marking extraction)
+CONTRAST_BAND_COUNT: int = 6
+CONTRAST_LIGHT_ROAD_PERCENTILE: float = 75.0
+CONTRAST_DARK_ROAD_PERCENTILE: float = 25.0
+CONTRAST_OFFSET_GAIN: float = 1.85
+CONTRAST_MIN_THRESHOLD: float = 22.0
+# Polarity-aware mat surface validator flanking candidate lane center
+MAT_VALIDATOR_FLANK_RATIO: float = 0.15
+MAT_VALIDATOR_MIN_NEUTRAL_FRACTION: float = 0.50
+MAT_VALIDATOR_LIGHT_V_RATIO: float = 0.70
+MAT_VALIDATOR_LIGHT_P90_PERCENTILE: float = 90.0
+MAT_VALIDATOR_WARM_HUE_MIN: int = 5
+MAT_VALIDATOR_WARM_HUE_MAX: int = 55
+MAT_VALIDATOR_WARM_SAT_MIN: int = 6
+MAT_VALIDATOR_DARK_V_MAX: float = 145.0
+MAT_VALIDATOR_DARK_SAT_MAX: float = 95.0
+MAT_VALIDATOR_MIN_SAMPLES: int = 6
+# Dynamic lane width adaptation (EMA updated whenever borders/dashes are visible)
+DYNAMIC_LANE_WIDTH_EMA_ALPHA: float = 0.15
+DYNAMIC_LANE_WIDTH_MIN_SCALE: float = 0.45
+DYNAMIC_LANE_WIDTH_MAX_SCALE: float = 2.20
+DYNAMIC_LANE_WIDTH_RATIO_MIN: float = 0.14
+DYNAMIC_LANE_WIDTH_RATIO_MAX: float = 0.90
 # Collinear broken-border bridging before wall occlusion mask
 BOUNDARY_GAP_BRIDGE_KERNEL_SIZE: int = 7
 BOUNDARY_COLLINEAR_MAX_GAP_RATIO: float = 0.14
@@ -187,8 +215,8 @@ POLARITY_BRIGHTNESS_THRESHOLD: float = 128.0
 POLARITY_HYSTERESIS_MARGIN: float = 12.0
 POLARITY_DARK_ASPHALT_MAX_LUMA: float = 86.0
 POLARITY_LIGHT_MAT_MIN_LUMA: float = 148.0
-POLARITY_TAIL_LOW_PERCENTILE: float = 3.0
-POLARITY_TAIL_HIGH_PERCENTILE: float = 97.0
+POLARITY_TAIL_LOW_PERCENTILE: float = 1.0
+POLARITY_TAIL_HIGH_PERCENTILE: float = 99.0
 POLARITY_TAIL_DOMINANCE_MARGIN: float = 6.0
 POLARITY_BARE_FLOOR_BRIGHT_MIN_TAIL: float = 28.0
 BORDER_HORIZ_OPEN_W: int = 19
@@ -204,14 +232,14 @@ CANNY_LOW_THRESHOLD: int = 45
 CANNY_HIGH_THRESHOLD: int = 135
 MORPH_OPEN_KERNEL_SIZE: int = 3
 MORPH_CLOSE_KERNEL_SIZE: int = 3
-ROAD_SURFACE_BASE_TOLERANCE: float = 42.0
-ROAD_SURFACE_MAD_MULTIPLIER: float = 2.8
-ROAD_SURFACE_MAX_TOLERANCE: float = 65.0
+ROAD_SURFACE_BASE_TOLERANCE: float = 34.0
+ROAD_SURFACE_MAD_MULTIPLIER: float = 2.4
+ROAD_SURFACE_MAX_TOLERANCE: float = 52.0
 ROAD_MASK_DOWNSCALE: float = 0.5
 ROAD_MASK_MIN_DOWNSCALE_W: int = 32
 ROAD_MASK_MIN_DOWNSCALE_H: int = 16
-ROAD_CLOSE_KERNEL_W: int = 17
-ROAD_CLOSE_KERNEL_H: int = 9
+ROAD_CLOSE_KERNEL_W: int = 11
+ROAD_CLOSE_KERNEL_H: int = 7
 ROAD_ERODE_KERNEL_SIZE: int = 5
 ROAD_ANCHOR_Y_START_RATIO: float = 0.80
 ROAD_ANCHOR_X_START_RATIO: float = 0.20
@@ -283,8 +311,8 @@ DASH_FAR_MIN_AREA_PX: int = 4
 DASH_FAR_MIN_WIDTH_PX: int = 2
 DASH_FAR_MIN_HEIGHT_PX: int = 2
 DASH_MAX_WIDTH_RATIO: float = 0.24
-DASH_MAX_HEIGHT_RATIO: float = 0.40
-DASH_MAX_AREA_RATIO: float = 0.025
+DASH_MAX_HEIGHT_RATIO: float = 0.48
+DASH_MAX_AREA_RATIO: float = 0.032
 DASH_MAX_PERIMETER_RATIO: float = 0.42
 DASH_MAX_ASPECT_RATIO: float = 8.5
 DASH_MIN_PEAK_CONTRAST: float = 32.0
@@ -295,7 +323,11 @@ DASH_ROAD_BRIDGE_MIN_RATIO: float = 0.72
 DASH_ROAD_BRIDGE_SAMPLES: int = 9
 DASH_BRIDGE_T_MIN: float = 0.12
 DASH_BRIDGE_T_MAX: float = 0.88
-DASH_MAX_DX_STEP_RATIO: float = 0.36
+DASH_MAX_DX_STEP_RATIO: float = 0.20
+DASH_MIN_VERTICAL_ANGLE_DEG: float = 10.0
+DASH_PRIOR_SPATIAL_PENALTY_WEIGHT: float = 0.45
+DASH_BORDER_RECON_MIN_Y_RATIO: float = 0.50
+DASH_BORDER_RECON_CONFIDENCE: float = 0.72
 DASH_PERIODICITY_MIN_GAP_M: float = 0.06
 DASH_PERIODICITY_MAX_GAP_M: float = 2.40
 DASH_PERIODICITY_MAX_RATIO: float = 3.2
@@ -310,9 +342,13 @@ BOUNDARY_HORIZ_WALL_MIN_ASPECT: float = 5.5
 BOUNDARY_HORIZ_WALL_MIN_AREA_PX: int = 18
 BOUNDARY_FLANK_PROBE_RATIO: float = 0.14
 BOUNDARY_FLANK_ASYMMETRY_MIN: float = 0.08
+BOUNDARY_CENTER_DASH_MAX_W_RATIO: float = 0.22
+BOUNDARY_CENTER_DASH_MAX_H_RATIO: float = 0.55
+BOUNDARY_CENTER_DASH_MIN_FLANK_ROAD: float = 0.75
 BOUNDARY_MAX_GUARDRAIL_POINTS: int = 16
 BOUNDARY_DEFAULT_MARGIN: float = 1.0
 WALL_OCCLUSION_DILATE_KERNEL_SIZE: int = 3
+WALL_FLOOD_CONNECTIVITY: int = 4
 WALL_BUMPER_ANCHOR_Y_RATIO: float = 0.12
 WALL_BUMPER_ANCHOR_X_HALF_RATIO: float = 0.18
 FRONT_WALL_CONE_X_MIN_RATIO: float = 0.35
@@ -346,11 +382,12 @@ DASH_ANCHOR_CHAIN_BONUS_PX: float = 45.0
 DASH_CHAIN_MIN_DY_PX: float = 3.0
 DASH_CHAIN_BOTTOM_MAX_STEP_RATIO: float = 0.50
 DASH_CHAIN_TOP_MAX_STEP_RATIO: float = 0.34
-DASH_CHAIN_FIRST_MAX_ANGLE_DEG: float = 78.0
-DASH_CHAIN_MAX_TURN_DELTA_DEG: float = 80.0
+DASH_CHAIN_FIRST_MAX_ANGLE_DEG: float = 38.0
+DASH_CHAIN_CURVE_FIRST_MAX_ANGLE_DEG: float = 68.0
+DASH_CHAIN_MAX_TURN_DELTA_DEG: float = 35.0
 DASH_CHAIN_MAX_AREA_GROWTH: float = 3.5
 DASH_CHAIN_BOTTOM_CLIP_MARGIN_PX: float = 12.0
-DASH_CHAIN_PREV_SLOPE_PRIOR_WEIGHT: float = 0.35
+DASH_CHAIN_PREV_SLOPE_PRIOR_WEIGHT: float = 0.85
 DASH_CHAIN_SIZE_PENALTY_WEIGHT: float = 0.18
 DASH_CHAIN_ANGLE_COST_WEIGHT: float = 0.35
 DASH_CONF_PER_BLOB_WEIGHT: float = 0.22
@@ -399,7 +436,8 @@ LANE_FILTER_VELOCITY_ALPHA: float = 0.25
 LANE_FILTER_MAX_VELOCITY: float = 2.5
 OUTLIER_LATERAL_JUMP_GATE: float = 0.26
 OUTLIER_SLOPE_JUMP_GATE_RAD: float = 0.65
-OUTLIER_RELOCK_CONSECUTIVE_FRAMES: int = 2
+OUTLIER_RELOCK_CONSECUTIVE_FRAMES: int = 3
+FILTER_REJECT_VELOCITY_DECAY: float = 0.50
 CONFIDENCE_BOTH_ZONES_BASE: float = 0.92
 CONFIDENCE_SINGLE_ZONE_BASE: float = 0.70
 CONFIDENCE_DECAY_TAU_SEC: float = 0.35
@@ -441,6 +479,13 @@ COLOR_DEBUG_ROAD_BGR: Tuple[int, int, int] = (55, 32, 18)
 COLOR_DEBUG_EDGE_BGR: Tuple[int, int, int] = (110, 110, 30)
 COLOR_DEBUG_MARKING_BGR: Tuple[int, int, int] = (255, 245, 90)
 COLOR_DEBUG_BORDER_BGR: Tuple[int, int, int] = (180, 210, 255)
+DEBUG_MASK_PALETTE_SIZE: int = 16
+DEBUG_MASK_BIT_ROAD: int = 1
+DEBUG_MASK_BIT_EDGE: int = 2
+DEBUG_MASK_BIT_BLOCKED: int = 4
+DEBUG_MASK_BIT_MARKING: int = 8
+VISION_CONTRAST_SAMPLE_STRIDE: int = 4
+VISION_DEBUG_STRIDE: int = 2
 CARPET_ALPHA_BLEND: float = 0.24
 OVERLAY_LINE_THICKNESS: int = 3
 CENTER_LINE_THICKNESS: int = 4
@@ -553,13 +598,16 @@ TURN_COMMIT_HOLD_FRAMES: int = 36
 TURN_COMMIT_CLEAR_LATERAL_ERR: float = 0.32
 TURN_COMMIT_CLEAR_SLOPE_RAD: float = 0.28
 TURN_COMMIT_CLEAR_MIN_DASHES: int = 2
-TURN_COMMIT_CLEAR_STREAK: int = 2
+TURN_COMMIT_CLEAR_STREAK: int = 3
 TURN_COMMIT_OPPOSITE_MIN_DASHES: int = 3
 TURN_COMMIT_OPPOSITE_SLOPE_RAD: float = 0.38
+TURN_COMMIT_MAX_INSIDE_ERR: float = 0.28
 TURN_COMMIT_SPEED_FACTOR: float = 1.0
 
 # Predictive Turn Memory Planner (queues upcoming 90-deg turns & holds 100% full lock)
-TURN_MEMORY_CONFIRM_FRAMES: int = 2
+TURN_MEMORY_CONFIRM_FRAMES: int = 3
+TURN_CONFIRM_MIN_CONFIDENCE: float = 0.50
+S_CURVE_REVERSAL_ARM_CORRIDOR: float = 1.00
 TURN_MEMORY_UPCOMING_SLOPE_RAD: float = 0.38
 SHARP_TURN_DETECT_SLOPE_RAD: float = 0.52
 TURN_QUEUE_EDGE_X_NORM: float = 0.56
@@ -573,7 +621,7 @@ TURN_MEMORY_EXIT_MIN_DASHES: int = 2
 TURN_MEMORY_EXIT_MAX_LATERAL: float = 0.28
 TURN_MEMORY_EXIT_CORRIDOR_NORM: float = 0.42
 TURN_MEMORY_EXIT_MAX_SLOPE_RAD: float = 0.24
-TURN_MEMORY_EXIT_STREAK: int = 2
+TURN_MEMORY_EXIT_STREAK: int = 3
 TURN_MEMORY_EXEC_SPEED_FACTOR: float = 0.88
 
 # System Latency Compensation (separate real-car vs simulator defaults)
@@ -597,7 +645,23 @@ S_TURN_FLIP_MIN_FAR_ERR: float = 0.32
 STRAIGHT_DROPOUT_GRACE_FRAMES: int = 3
 STRAIGHT_DROPOUT_MAX_SLOPE_RAD: float = 0.20
 STRAIGHT_DROPOUT_DAMPING_FACTOR: float = 0.50
-# Normalized image-space PD + lookahead lane-width compensation constants
+# Unified Image-Space Normalized PD + Feedforward Steering Core & Inner-Edge Protection
+CORE_PD_KP: float = 0.560
+CORE_PD_KD: float = 0.080
+CORE_PD_KF: float = 0.140
+CORE_PD_LAT_ERR_WEIGHT: float = 0.65
+CORE_PD_NEAR_ERR_WEIGHT: float = 0.35
+CORE_PD_STEER_GAIN: float = 2.60
+CORE_PD_SLOPE_GAIN: float = 0.28
+CORE_PD_SPEED_KF_MIN_SCALE: float = 0.55
+CORE_PD_SPEED_KF_MAX_SCALE: float = 1.25
+CORE_PD_SPEED_REF_MPS: float = 2.0
+CORE_PD_DERIVATIVE_CLAMP: float = 4.0
+INNER_EDGE_PRE_TURN_FAR_THRESHOLD: float = 0.24
+INNER_EDGE_APEX_ERROR_THRESHOLD: float = 0.28
+INNER_EDGE_APEX_OUTER_CAP_NORM: float = 0.55
+INNER_EDGE_SWING_HOLD_MAX_OPPOSITE_NORM: float = 0.12
+BOUNDARY_OVERSHOOT_RELEASE_ERR: float = 0.30
 IMAGE_PD_NEAR_KP: float = 128.0
 IMAGE_PD_NEAR_KD: float = 3.2
 IMAGE_PD_FAR_KF: float = 14.0
@@ -651,7 +715,11 @@ SPEED_MAX_DECEL_PCT_PER_SEC: float = 220.0
 SPEED_MAX_ACCEL_PCT_PER_SEC: float = 68.0
 ANTI_STALL_STEER_THRESHOLD_RATIO: float = 0.55
 ANTI_STALL_FLOOR_RATIO: float = 0.72
-ANTI_STALL_MIN_CONFIDENCE: float = 0.25
+ANTI_STALL_MIN_CONFIDENCE: float = 0.50
+DEFAULT_REAL_MAX_STRAIGHT_SPEED_PCT: float = 30.0
+DEFAULT_REAL_TARGET_CRUISE_SPEED_PCT: float = 28.0
+DEFAULT_REAL_MIN_CURVE_SPEED_PCT: float = 16.0
+DEFAULT_REAL_MAX_SAFE_CORNER_SPEED_PCT: float = 24.0
 CONFIDENCE_SPEED_FLOOR_RATIO: float = 0.35
 CONFIDENCE_FULL_SPEED_THRESHOLD: float = 0.70
 BRIEF_LOSS_CRAWL_MAX_SEC: float = 0.24
@@ -719,8 +787,8 @@ SHORT_REVERSE_MAX_FRAMES: int = 20
 
 STEERING_MAX_SLEW_PER_STEP_PCT: float = 14.0
 STEERING_CORNER_SLEW_PER_STEP_PCT: float = 24.0
-STEERING_STABILIZE_SLEW_PER_STEP_PCT: float = 6.5
-STEERING_STABILIZE_EMA_ALPHA: float = 0.35
+STEERING_STABILIZE_SLEW_PER_STEP_PCT: float = 24.0
+STEERING_STABILIZE_EMA_ALPHA: float = 0.45
 CORNER_FULL_AUTHORITY_SLOPE_RAD: float = 0.35
 CORNER_FULL_AUTHORITY_CURVATURE: float = 0.38
 CORNER_FULL_AUTHORITY_ERROR: float = 0.45
@@ -729,7 +797,7 @@ OSCILLATION_MIN_DELTA_PCT: float = 6.5
 OSCILLATION_REVERSAL_THRESHOLD: int = 4
 STABILIZE_LATERAL_ERROR_THRESHOLD: float = 0.86
 STABILIZE_BORDER_PROXIMITY_THRESHOLD: float = 1.05
-STABILIZE_SPEED_PCT: float = 24.0
+STABILIZE_SPEED_PCT: float = 42.0
 STABILIZE_EXIT_ERROR_THRESHOLD: float = 0.38
 STABILIZE_STEADY_FRAMES_REQUIRED: int = 6
 
@@ -817,6 +885,24 @@ SIM_CAR_MAX_STEER_RAD: float = 0.74
 SIM_CAR_ACCEL_RESPONSE: float = 6.5
 SIM_CAR_STEER_RESPONSE: float = 16.0
 
+# Real physical mini WiFi RC car chassis dimensions & piecewise speed curve
+REAL_CAR_WHEELBASE_M: float = 0.044
+MIN_REAL_WHEELBASE_M: float = 0.020
+MAX_REAL_WHEELBASE_M: float = 0.300
+REAL_CAR_MAX_STEER_DEG: float = 18.7
+REAL_CAR_MAX_STEER_RAD: float = math.radians(REAL_CAR_MAX_STEER_DEG)
+REAL_CAMERA_HEIGHT_M: float = 0.032
+REAL_TRACK_LANE_WIDTH_M: float = 0.050
+REAL_CAR_MAX_SPEED_MPS: float = 0.47
+REAL_CAR_MAX_REVERSE_MPS: float = 0.30
+REAL_CAR_SPEED_CURVE_POINTS: Tuple[Tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (5.0, 0.0),
+    (25.0, 0.16),
+    (58.0, 0.37),
+    (100.0, 0.47),
+)
+
 # Virtual FPV low-mounted wide-angle camera parameters (matched to 1.05 m metric lane)
 SIM_CAMERA_HEIGHT_M: float = 0.48
 SIM_CAMERA_PITCH_RAD: float = 0.03
@@ -824,6 +910,77 @@ SIM_CAMERA_HFOV_DEG: float = 100.0
 SIM_CAMERA_NEAR_PLANE_M: float = 0.25
 SIM_CAMERA_FAR_PLANE_M: float = 6.50
 SIM_MIN_RAY_TAN: float = 1e-4
+
+
+@dataclass(frozen=True)
+class ChassisKinematicsProfile:
+    """Immutable vehicle geometry and speed-mapping profile separating real RC car from simulator.
+
+    input: name (str), wheelbase_m (float), max_steer_rad (float), camera_height_m (float), lane_width_m (float), max_speed_mps (float), max_reverse_mps (float), camera_hfov_deg (float), speed_curve_points (Tuple[Tuple[float, float], ...])
+    output: immutable ChassisKinematicsProfile with piecewise speed_pct_to_mps interpolation
+    """
+
+    name: str
+    wheelbase_m: float
+    max_steer_rad: float
+    camera_height_m: float
+    lane_width_m: float
+    max_speed_mps: float
+    max_reverse_mps: float
+    camera_hfov_deg: float
+    speed_curve_points: Tuple[Tuple[float, float], ...]
+
+    def speed_pct_to_mps(self, speed_pct: float) -> float:
+        """Interpolate commanded speed percentage into physical vehicle velocity in meters per second.
+
+        input: speed_pct (float) commanded throttle percentage in [-100.0, 100.0]
+        output: estimated vehicle longitudinal velocity in m/s
+        """
+        val = float(speed_pct)
+        if not math.isfinite(val):
+            return 0.0
+        if val < 0.0:
+            clamped_rev = max(SPEED_PERCENT_MIN_REVERSE, val)
+            return (clamped_rev / PERCENT_SCALE) * self.max_reverse_mps
+        clamped_fwd = min(SPEED_PERCENT_MAX, val)
+        pts = self.speed_curve_points
+        if not pts:
+            return (clamped_fwd / PERCENT_SCALE) * self.max_speed_mps
+        if clamped_fwd <= pts[0][0]:
+            return float(pts[0][1])
+        for idx in range(len(pts) - 1):
+            x0, y0 = pts[idx]
+            x1, y1 = pts[idx + 1]
+            if clamped_fwd <= x1:
+                span = max(EPSILON_SAFE_DIV, x1 - x0)
+                t = (clamped_fwd - x0) / span
+                return float(y0 + t * (y1 - y0))
+        return float(pts[-1][1])
+
+
+REAL_CHASSIS_PROFILE: ChassisKinematicsProfile = ChassisKinematicsProfile(
+    name="REAL_MINI_RC",
+    wheelbase_m=REAL_CAR_WHEELBASE_M,
+    max_steer_rad=REAL_CAR_MAX_STEER_RAD,
+    camera_height_m=REAL_CAMERA_HEIGHT_M,
+    lane_width_m=REAL_TRACK_LANE_WIDTH_M,
+    max_speed_mps=REAL_CAR_MAX_SPEED_MPS,
+    max_reverse_mps=REAL_CAR_MAX_REVERSE_MPS,
+    camera_hfov_deg=SIM_CAMERA_HFOV_DEG,
+    speed_curve_points=REAL_CAR_SPEED_CURVE_POINTS,
+)
+
+SIM_CHASSIS_PROFILE: ChassisKinematicsProfile = ChassisKinematicsProfile(
+    name="SIMULATOR",
+    wheelbase_m=SIM_CAR_WHEELBASE_M,
+    max_steer_rad=SIM_CAR_MAX_STEER_RAD,
+    camera_height_m=SIM_CAMERA_HEIGHT_M,
+    lane_width_m=SIM_TRACK_LANE_WIDTH_M,
+    max_speed_mps=SIM_CAR_MAX_SPEED_MPS,
+    max_reverse_mps=SIM_CAR_MAX_REVERSE_MPS,
+    camera_hfov_deg=SIM_CAMERA_HFOV_DEG,
+    speed_curve_points=((0.0, 0.0), (PERCENT_SCALE, SIM_CAR_MAX_SPEED_MPS)),
+)
 
 # Simulator backdrop & mini-map rendering constants
 SIM_BACKDROP_WALL_SPLIT_RATIO: float = 0.58

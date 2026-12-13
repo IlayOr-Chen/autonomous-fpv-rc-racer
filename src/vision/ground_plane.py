@@ -6,12 +6,13 @@ inter-dash spacing, segment slopes, curvature, and Pure Pursuit lookahead
 distances are physically accurate without low-camera perspective distortion.
 """
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 from src.config import settings
+from src.config.settings import ChassisKinematicsProfile
 
 
 class GroundPlaneProjector:
@@ -27,17 +28,30 @@ class GroundPlaneProjector:
         frame_height: int,
         roi_y_start: int,
         camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
+        chassis_profile: Optional[ChassisKinematicsProfile] = None,
     ) -> None:
-        """Build a 3x3 perspective homography matrix calibrated to the active frame ROI.
+        """Build a 3x3 perspective homography matrix calibrated to the active frame ROI and chassis profile.
 
-        input: frame_width (int), frame_height (int), roi_y_start (int), camera_center_offset_pct (float)
+        input: frame_width (int), frame_height (int), roi_y_start (int), camera_center_offset_pct (float), chassis_profile (Optional[ChassisKinematicsProfile])
         output: None
         """
         self._frame_width: int = max(1, int(frame_width))
         self._frame_height: int = max(2, int(frame_height))
         self._roi_y_start: int = max(0, min(self._frame_height - 1, int(roi_y_start)))
         self._camera_center_offset_pct: float = float(camera_center_offset_pct)
+        self._chassis: ChassisKinematicsProfile = (
+            chassis_profile if chassis_profile is not None else settings.SIM_CHASSIS_PROFILE
+        )
         self._homography: np.ndarray = self._build_homography()
+
+    @property
+    def chassis_profile(self) -> ChassisKinematicsProfile:
+        """Return active physical chassis profile governing camera height and lane scale.
+
+        input: none
+        output: ChassisKinematicsProfile dataclass
+        """
+        return self._chassis
 
     @property
     def homography_matrix(self) -> np.ndarray:
@@ -64,13 +78,14 @@ class GroundPlaneProjector:
                 settings.CAMERA_CENTER_FRACTION_MAX,
             )
         )
-        half_fov_rad = float(np.deg2rad(settings.SIM_CAMERA_HFOV_DEG * 0.5))
+        half_fov_rad = float(np.deg2rad(self._chassis.camera_hfov_deg * 0.5))
         focal_px = half_w / max(settings.SIM_MIN_RAY_TAN, float(np.tan(half_fov_rad)))
         virtual_horizon = min(
             float(self._frame_height) * settings.GROUND_HORIZON_RATIO,
             float(self._roi_y_start) - settings.GROUND_HORIZON_MIN_GAP_PX,
         )
-        cam_h = settings.SIM_CAMERA_HEIGHT_M
+        cam_h = self._chassis.camera_height_m
+        scale_ratio = cam_h / max(settings.EPSILON_SAFE_DIV, settings.SIM_CAMERA_HEIGHT_M)
 
         roi_h = float(max(1, self._frame_height - self._roi_y_start))
         _, tl_v = settings.HOMOGRAPHY_SRC_TOP_LEFT_RATIO
@@ -81,7 +96,7 @@ class GroundPlaneProjector:
         dv_far = max(settings.GROUND_MIN_HORIZON_DELTA_PX, v_far - virtual_horizon)
         dv_near = max(settings.GROUND_MIN_HORIZON_DELTA_PX, v_near - virtual_horizon)
 
-        half_w_m = settings.HOMOGRAPHY_DST_HALF_WIDTH_M
+        half_w_m = settings.HOMOGRAPHY_DST_HALF_WIDTH_M * scale_ratio
         far_z_m = (cam_h * focal_px) / dv_far
         near_z_m = (cam_h * focal_px) / dv_near
 

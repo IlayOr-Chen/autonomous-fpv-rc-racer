@@ -50,6 +50,7 @@ class PreprocessOutput:
     scale_x: float = 1.0
     scale_y: float = 1.0
     border_marking_mask: Optional[np.ndarray] = None
+    roi_hsv: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class LaneTrackingResult:
     last_known_lane_side: float = 0.0
     rejected_border_contours: List[np.ndarray] = field(default_factory=list)
     near_dashed_valid: bool = False
+    reconstructed_from_borders: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,8 @@ class RoadBoundaryObservation:
     open_corridor_bias: float = 0.0
     left_border_x_norm: Optional[float] = None
     right_border_x_norm: Optional[float] = None
+    left_border_points: List[Tuple[int, int]] = field(default_factory=list)
+    right_border_points: List[Tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -244,6 +248,8 @@ class VisionResult:
     debug_mask: np.ndarray
     processing_ms: float
     boundary: RoadBoundaryObservation = field(default_factory=RoadBoundaryObservation)
+    estimated_lane_width_ratio: float = settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * 2.0
+    estimated_lane_width_m: float = settings.SIM_TRACK_LANE_WIDTH_M
 
     @property
     def dashed_valid(self) -> bool:

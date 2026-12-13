@@ -16,8 +16,8 @@
   "pure_pursuit_gain": 2.15,
   "steering_trim": 0,
   "steering_max_range": 64,
-  "steering_normal_left": 62,
-  "steering_normal_right": 64,
+  "steering_normal_left": 64,
+  "steering_normal_right": 61,
   "steering_max_left": 127,
   "steering_max_right": 96,
   "steering_knee_threshold": 0.9,
@@ -29,5 +29,10 @@
   "system_latency_ms": 0.0,
   "real_car_latency_ms": 170.0,
   "sim_latency_ms": 0.0,
-  "enable_auto_reverse_recovery": false
+  "enable_auto_reverse_recovery": false,
+  "real_wheelbase_m": 0.044,
+  "real_max_straight_speed_pct": 30.0,
+  "real_target_cruise_speed_pct": 28.0,
+  "real_min_curve_speed_pct": 16.0,
+  "real_max_safe_corner_speed_pct": 24.0
 }

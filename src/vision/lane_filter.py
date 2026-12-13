@@ -6,7 +6,7 @@ decays tracking confidence smoothly over elapsed time during missed detections.
 """
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 from src.config import settings
 from src.vision.models import LaneTrackingResult, SlopeAnalysis
@@ -37,6 +37,20 @@ class TemporalLaneFilter:
         self._confidence: float = 0.0
         self._missed_time_sec: float = 0.0
         self._outlier_streak: int = 0
+
+    def get_predicted_prior(self, dt: float = settings.SIM_DT_SEC) -> Optional[float]:
+        """Return predicted near-field normalized lateral position for spatial candidate scoring.
+
+        input: dt (float) expected step interval in seconds
+        output: predicted normalized lateral offset in [-1.0, 1.0], or None if uninitialized/stale
+        """
+        if not self._initialized or self._missed_time_sec > settings.BLIND_VELOCITY_HOLD_MAX_SEC:
+            return None
+        safe_dt = max(
+            settings.PID_MIN_DT_SEC,
+            min(settings.PID_MAX_DT_SEC, float(dt) if math.isfinite(dt) else settings.SIM_DT_SEC),
+        )
+        return self._clamp(self._e_near + self._e_near_vel * safe_dt, -1.0, 1.0)
 
     def reset(self) -> None:
         """Reset all temporal filter estimates, confidence, and outlier counters.
@@ -103,6 +117,8 @@ class TemporalLaneFilter:
                 near_border_proximity=tracking.near_border_proximity,
                 last_known_lane_side=tracking.last_known_lane_side,
                 rejected_border_contours=tracking.rejected_border_contours,
+                near_dashed_valid=tracking.near_dashed_valid,
+                reconstructed_from_borders=tracking.reconstructed_from_borders,
             )
             filtered_slope = self._copy_slope(
                 slope,
@@ -155,6 +171,8 @@ class TemporalLaneFilter:
 
         if is_outlier:
             self._outlier_streak += 1
+            # Damp lateral velocity on every rejected outlier frame to prevent runaway extrapolation
+            self._e_near_vel *= settings.FILTER_REJECT_VELOCITY_DECAY
             if self._outlier_streak < settings.OUTLIER_RELOCK_CONSECUTIVE_FRAMES:
                 # Reject abrupt single-frame outlier; hold predicted state with mild conf decay
                 decay = math.exp(
@@ -301,6 +319,7 @@ class TemporalLaneFilter:
             last_known_lane_side=tracking.last_known_lane_side,
             rejected_border_contours=tracking.rejected_border_contours,
             near_dashed_valid=tracking.near_dashed_valid,
+            reconstructed_from_borders=tracking.reconstructed_from_borders,
         )
 
     @staticmethod

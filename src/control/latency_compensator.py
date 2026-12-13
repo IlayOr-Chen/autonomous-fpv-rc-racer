@@ -8,9 +8,10 @@ plane dash coordinates into the predicted future vehicle frame.
 from collections import deque
 from dataclasses import dataclass
 import math
-from typing import Deque, List, Tuple
+from typing import Deque, List, Optional, Tuple
 
 from src.config import settings
+from src.config.settings import ChassisKinematicsProfile
 
 
 @dataclass(frozen=True)
@@ -33,19 +34,43 @@ class LatencyCompensator:
     output: initialized LatencyCompensator with empty command history
     """
 
-    def __init__(self, latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS) -> None:
-        """Initialize command history buffer and active latency duration.
+    def __init__(
+        self,
+        latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS,
+        chassis_profile: Optional[ChassisKinematicsProfile] = None,
+    ) -> None:
+        """Initialize command history buffer, active latency duration, and physical chassis profile.
 
-        input: latency_ms (float)
+        input: latency_ms (float), chassis_profile (Optional[ChassisKinematicsProfile])
         output: None
         """
         self._latency_ms: float = max(
             settings.MIN_SYSTEM_LATENCY_MS,
             min(settings.MAX_SYSTEM_LATENCY_MS, float(latency_ms)),
         )
+        self._chassis: ChassisKinematicsProfile = (
+            chassis_profile if chassis_profile is not None else settings.SIM_CHASSIS_PROFILE
+        )
         self._history: Deque[Tuple[float, float, float]] = deque(
             maxlen=settings.LATENCY_HISTORY_MAX_LEN
         )
+
+    @property
+    def chassis_profile(self) -> ChassisKinematicsProfile:
+        """Return active physical chassis kinematics profile.
+
+        input: none
+        output: active ChassisKinematicsProfile dataclass
+        """
+        return self._chassis
+
+    def set_chassis_profile(self, chassis_profile: ChassisKinematicsProfile) -> None:
+        """Switch active chassis kinematics profile between simulator and real mini RC car.
+
+        input: chassis_profile (ChassisKinematicsProfile)
+        output: None
+        """
+        self._chassis = chassis_profile
 
     @property
     def latency_ms(self) -> float:
@@ -113,11 +138,7 @@ class LatencyCompensator:
             take = min(step_dt, horizon_sec - covered)
             if take <= 0.0:
                 break
-            v_mps = (
-                (speed_pct / settings.SPEED_PERCENT_MAX) * settings.SIM_CAR_MAX_SPEED_MPS
-                if speed_pct >= 0.0
-                else (speed_pct / settings.SPEED_PERCENT_MAX) * settings.SIM_CAR_MAX_REVERSE_MPS
-            )
+            v_mps = self._chassis.speed_pct_to_mps(speed_pct)
             slices.append((wheel_pct, v_mps, take))
             covered += take
             if covered >= horizon_sec - settings.EPSILON_SAFE_DIV:
@@ -130,14 +151,15 @@ class LatencyCompensator:
         x_fwd = 0.0
         y_lat = 0.0
         yaw = 0.0
-        wheelbase = max(settings.EPSILON_SAFE_DIV, settings.SIM_CAR_WHEELBASE_M)
+        wheelbase = max(settings.EPSILON_SAFE_DIV, self._chassis.wheelbase_m)
+        max_steer_rad = self._chassis.max_steer_rad
         substep_max = settings.LATENCY_COMP_SUBSTEP_SEC
 
         for wheel_pct, v_mps, dur in slices:
             steer_norm = (wheel_pct - settings.WHEEL_PERCENT_CENTER) / settings.WHEEL_PERCENT_CENTER
             delta_rad = max(
-                -settings.SIM_CAR_MAX_STEER_RAD,
-                min(settings.SIM_CAR_MAX_STEER_RAD, steer_norm * settings.SIM_CAR_MAX_STEER_RAD),
+                -max_steer_rad,
+                min(max_steer_rad, steer_norm * max_steer_rad),
             )
             n_sub = max(1, int(math.ceil(dur / substep_max)))
             sub_dt = dur / float(n_sub)

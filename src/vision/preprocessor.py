@@ -75,6 +75,14 @@ class ColorAgnosticPreprocessor:
             cv2.MORPH_RECT,
             (settings.BORDER_HORIZ_CLOSE_W, settings.BORDER_HORIZ_CLOSE_H),
         )
+        self._border_horiz_open_kernel_2x: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.BORDER_HORIZ_OPEN_W * 2, settings.BORDER_HORIZ_OPEN_H),
+        )
+        self._border_horiz_close_kernel_2x: np.ndarray = cv2.getStructuringElement(
+            cv2.MORPH_RECT,
+            (settings.BORDER_HORIZ_CLOSE_W * 2, settings.BORDER_HORIZ_CLOSE_H),
+        )
 
     def set_roi_top_override(self, ratio: Optional[float]) -> None:
         """Override the active vertical ROI horizon ratio for live-camera vs simulator geometry.
@@ -147,35 +155,41 @@ class ColorAgnosticPreprocessor:
         scale_x = float(width) / float(max(1, work_w))
         scale_y = float(roi_h) / float(max(1, work_h))
 
-        roi_gray_raw = (
-            cv2.cvtColor(roi_work_bgr, cv2.COLOR_BGR2GRAY)
-            if roi_work_bgr.ndim == settings.BGR_CHANNEL_COUNT
-            else roi_work_bgr.copy()
-        )
-        blur_k = (
-            settings.WORKING_GAUSSIAN_BLUR_KERNEL_SIZE
-            if work_w <= settings.VISION_WORKING_WIDTH_PX
-            else settings.GAUSSIAN_BLUR_KERNEL_SIZE
-        )
-        roi_gray = cv2.GaussianBlur(roi_gray_raw, (blur_k, blur_k), 0)
-        roi_clahe = self._clahe.apply(roi_gray)
+        # Compute perceptual grayscale at full 640px; compute HSV at half-scale for fast warm-hue/saturation gating
+        roi_hsv: Optional[np.ndarray] = None
+        if roi_work_bgr.ndim == settings.BGR_CHANNEL_COUNT:
+            hsv_stride = (
+                settings.VISION_DEBUG_STRIDE
+                if work_w > int(settings.VISION_REF_WIDTH_PX)
+                else 1
+            )
+            roi_hsv = cv2.cvtColor(
+                roi_work_bgr[::hsv_stride, ::hsv_stride],
+                cv2.COLOR_BGR2HSV,
+            )
+            roi_luma_raw = cv2.cvtColor(roi_work_bgr, cv2.COLOR_BGR2GRAY)
+        else:
+            roi_luma_raw = roi_work_bgr.copy()
+
+        blur_k = settings.WORKING_GAUSSIAN_BLUR_KERNEL_SIZE
+        roi_gray = cv2.GaussianBlur(roi_luma_raw, (blur_k, blur_k), 0)
+        # Clean luminance without CLAHE prevents side-shadow amplification and saves CPU at 640px
+        roi_clahe = roi_gray
 
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(roi_gray, road_luma, road_mad)
-        sat_mask = self._compute_saturation_deviation_mask(roi_work_bgr, roi_gray, road_luma)
+        sat_mask = self._compute_saturation_deviation_mask(roi_hsv, roi_gray, road_luma)
         edge_mask = (
-            self._compute_edge_mask(roi_clahe)
+            self._compute_edge_mask(roi_gray)
             if compute_edges
-            else np.zeros_like(roi_clahe)
+            else np.zeros_like(roi_gray)
         )
         marking_mask, border_marking_mask = self._extract_markings(
             roi_gray=roi_gray,
-            roi_clahe=roi_clahe,
             road_luma=road_luma,
             polarity=polarity,
             road_mask=road_mask,
-            edge_mask=edge_mask,
             sat_mask=sat_mask,
         )
 
@@ -192,7 +206,20 @@ class ColorAgnosticPreprocessor:
             scale_x=scale_x,
             scale_y=scale_y,
             border_marking_mask=border_marking_mask,
+            roi_hsv=roi_hsv,
         )
+
+    @staticmethod
+    def _fast_uint8_percentile(values: np.ndarray, pct: float) -> float:
+        """Compute discrete percentile on a 1D uint8 array via fast histogram cumulative sum.
+
+        input: values (np.ndarray 1D uint8 array), pct (float percentile in [0, 100])
+        output: percentile intensity value as float
+        """
+        counts = np.bincount(values)
+        cdf = np.cumsum(counts)
+        target = max(1, int(round((pct / settings.PERCENT_SCALE) * float(cdf[-1]))))
+        return float(np.searchsorted(cdf, target))
 
     def _sample_road_statistics(
         self,
@@ -209,18 +236,26 @@ class ColorAgnosticPreprocessor:
         x0 = int(roi_w * settings.ROAD_PATCH_X_START_RATIO)
         x1 = max(x0 + 1, int(roi_w * settings.ROAD_PATCH_X_END_RATIO))
         patch = roi_gray[y0:y1, x0:x1]
-        low_p, median_luma, high_p = (
-            float(val)
-            for val in np.percentile(
-                patch,
-                (
-                    settings.POLARITY_TAIL_LOW_PERCENTILE,
-                    settings.WHEEL_PERCENT_CENTER,
-                    settings.POLARITY_TAIL_HIGH_PERCENTILE,
-                ),
+        counts = np.bincount(patch.ravel())
+        cdf = np.cumsum(counts)
+        total = float(max(1, int(cdf[-1])))
+        low_p = float(
+            np.searchsorted(
+                cdf, max(1, int(round((settings.POLARITY_TAIL_LOW_PERCENTILE / settings.PERCENT_SCALE) * total)))
             )
         )
-        mad = float(np.median(np.abs(patch.astype(np.float32) - median_luma)))
+        median_luma = float(
+            np.searchsorted(
+                cdf, max(1, int(round((settings.WHEEL_PERCENT_CENTER / settings.PERCENT_SCALE) * total)))
+            )
+        )
+        high_p = float(
+            np.searchsorted(
+                cdf, max(1, int(round((settings.POLARITY_TAIL_HIGH_PERCENTILE / settings.PERCENT_SCALE) * total)))
+            )
+        )
+        abs_dev = cv2.absdiff(patch, int(round(median_luma)))
+        mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
         dark_tail = max(0.0, median_luma - low_p)
         bright_tail = max(0.0, high_p - median_luma)
         return (median_luma, mad, dark_tail, bright_tail)
@@ -325,14 +360,15 @@ class ColorAgnosticPreprocessor:
                 road_mad * settings.ROAD_SURFACE_MAD_MULTIPLIER,
             ),
         )
-        # Perform heavy morphological closing & connected components at half-scale for 2x+ FPS
+        # Cap road-isolation working width to fixed canonical scale (160px) for fast & consistent morphology
+        canonical_small_w = int(round(settings.VISION_REF_WIDTH_PX * settings.ROAD_MASK_DOWNSCALE))
         small_w = max(
             settings.ROAD_MASK_MIN_DOWNSCALE_W,
-            int(round(roi_w * settings.ROAD_MASK_DOWNSCALE)),
+            min(canonical_small_w, int(round(roi_w * settings.ROAD_MASK_DOWNSCALE))),
         )
         small_h = max(
             settings.ROAD_MASK_MIN_DOWNSCALE_H,
-            int(round(roi_h * settings.ROAD_MASK_DOWNSCALE)),
+            int(round(float(roi_h) * float(small_w) / float(max(1, roi_w)))),
         )
         small_gray = cv2.resize(roi_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
@@ -351,7 +387,7 @@ class ColorAgnosticPreprocessor:
             connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
         )
         if num_labels <= 1:
-            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
         anchor_y0 = int(small_h * settings.ROAD_ANCHOR_Y_START_RATIO)
         anchor_x0 = int(small_w * settings.ROAD_ANCHOR_X_START_RATIO)
@@ -360,7 +396,7 @@ class ColorAgnosticPreprocessor:
         anchor_labels = anchor_labels[anchor_labels > 0]
 
         if anchor_labels.size == 0:
-            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
         # Keep the dominant connected mat component anchored directly in front of the car
         dominant_label = int(
@@ -388,71 +424,56 @@ class ColorAgnosticPreprocessor:
 
         area_ratio = float(np.count_nonzero(road_small)) / float(max(1, small_h * small_w))
         if area_ratio < settings.MIN_ROAD_MASK_AREA_RATIO:
-            return np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
         return cv2.resize(road_small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
 
     def _compute_edge_mask(self, roi_clahe: np.ndarray) -> np.ndarray:
-        """Compute combined Sobel gradient magnitude and Canny edge mask.
+        """Compute fast Canny edge mask for debug visualization without float32 Sobel overhead.
 
-        Description:
-            Captures strong intensity transitions regardless of absolute color
-            or polarity to reinforce local adaptive marking detection.
-
-        Args:
-            roi_clahe (np.ndarray): CLAHE-normalized grayscale ROI image.
-
-        Returns:
-            np.ndarray: Binary uint8 edge mask (0 or 255).
+        input: roi_clahe (np.ndarray) blurred grayscale ROI image
+        output: binary uint8 edge mask (0 or 255)
         """
-        sobel_x = cv2.Sobel(
-            roi_clahe,
-            cv2.CV_32F,
-            1,
-            0,
-            ksize=settings.SOBEL_KERNEL_SIZE,
-        )
-        sobel_y = cv2.Sobel(
-            roi_clahe,
-            cv2.CV_32F,
-            0,
-            1,
-            ksize=settings.SOBEL_KERNEL_SIZE,
-        )
-        grad_mag = cv2.magnitude(sobel_x, sobel_y)
-        sobel_bin = np.where(
-            grad_mag >= float(settings.SOBEL_MAGNITUDE_THRESHOLD),
-            settings.BINARY_MASK_MAX_VAL,
-            0,
-        ).astype(np.uint8)
-        canny_bin = cv2.Canny(
+        return cv2.Canny(
             roi_clahe,
             settings.CANNY_LOW_THRESHOLD,
             settings.CANNY_HIGH_THRESHOLD,
         )
-        combined_edges = cv2.bitwise_or(sobel_bin, canny_bin)
-        return cv2.dilate(combined_edges, self._open_kernel, iterations=1)
 
     @staticmethod
     def _compute_saturation_deviation_mask(
-        roi_bgr: np.ndarray,
+        roi_hsv: Optional[np.ndarray],
         roi_gray: np.ndarray,
         road_luma: float,
     ) -> np.ndarray:
-        """Compute color-agnostic HSV saturation deviation mask to detect colored ink lines.
+        """Compute color-agnostic HSV saturation deviation mask excluding warm wood/beige floor hues.
 
-        input: roi_bgr (np.ndarray BGR or gray ROI), roi_gray (np.ndarray blurred gray ROI), road_luma (float)
-        output: binary uint8 mask (0/255) highlighting pixels whose saturation strongly deviates from their band median
+        input: roi_hsv (Optional[np.ndarray] precomputed HSV ROI), roi_gray (np.ndarray blurred V-channel ROI), road_luma (float)
+        output: binary uint8 mask (0/255) highlighting high-saturation colored ink markings while rejecting warm floor hues
         """
         roi_h, roi_w = roi_gray.shape[:2]
-        if roi_bgr.ndim != settings.BGR_CHANNEL_COUNT:
+        if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
             return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
-        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-        sat = hsv[:, :, 1]
-        n_bands = max(1, min(roi_h, settings.SATURATION_BAND_COUNT))
-        edges = np.linspace(0, roi_h, n_bands + 1, dtype=np.int32)
-        sat_dev = np.empty((roi_h, roi_w), dtype=np.uint8)
+        # Use pre-downsampled HSV ROI (or downsample if caller supplied full-res HSV) for <0.4 ms gating
+        sh, sw = roi_hsv.shape[:2]
+        if sh == roi_h and sw == roi_w and roi_w > int(settings.VISION_REF_WIDTH_PX):
+            stride = settings.VISION_DEBUG_STRIDE
+            hue = roi_hsv[::stride, ::stride, 0]
+            sat = roi_hsv[::stride, ::stride, 1]
+            gray_s = roi_gray[::stride, ::stride]
+            sh, sw = sat.shape[:2]
+        else:
+            hue = roi_hsv[:, :, 0]
+            sat = roi_hsv[:, :, 1]
+            gray_s = (
+                cv2.resize(roi_gray, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                if (sh != roi_h or sw != roi_w)
+                else roi_gray
+            )
+        n_bands = max(1, min(sh, settings.SATURATION_BAND_COUNT))
+        edges = np.linspace(0, sh, n_bands + 1, dtype=np.int32)
+        sat_dev = np.empty((sh, sw), dtype=np.uint8)
         for idx in range(n_bands):
             y0 = int(edges[idx])
             y1 = int(edges[idx + 1])
@@ -462,70 +483,85 @@ class ColorAgnosticPreprocessor:
             med_sat = int(np.median(band[::2, ::2]))
             sat_dev[y0:y1, :] = cv2.absdiff(band, med_sat)
 
-        luma_diff = cv2.absdiff(roi_gray, int(round(road_luma)))
-        valid = (sat_dev >= int(settings.SATURATION_DEVIATION_THRESHOLD)) & (
-            luma_diff >= int(settings.SATURATION_CONTRAST_GATE_MIN)
+        luma_diff = cv2.absdiff(gray_s, int(round(road_luma)))
+        is_warm_floor = (hue >= settings.WARM_FLOOR_HUE_MIN) & (
+            hue <= settings.WARM_FLOOR_HUE_MAX
         )
-        return valid.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+        valid = (
+            (sat_dev >= int(settings.SATURATION_DEVIATION_THRESHOLD))
+            & (luma_diff >= int(settings.SATURATION_CONTRAST_GATE_MIN))
+            & (~is_warm_floor)
+        )
+        small_mask = valid.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+        if sh != roi_h or sw != roi_w:
+            return cv2.resize(small_mask, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+        return small_mask
 
     def _extract_markings(
         self,
         roi_gray: np.ndarray,
-        roi_clahe: np.ndarray,
         road_luma: float,
         polarity: str,
         road_mask: np.ndarray,
-        edge_mask: np.ndarray,
         sat_mask: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Extract polarity-symmetric dash mask and thin-border-preserving wall mask.
+        """Extract polarity-symmetric lane markings via row-band percentile V contrast and warm-filtered saturation.
 
-        input: roi_gray (np.ndarray), roi_clahe (np.ndarray), road_luma (float), polarity (str), road_mask (np.ndarray), edge_mask (np.ndarray), sat_mask (Optional[np.ndarray])
+        input: roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), polarity (str), road_mask (np.ndarray), sat_mask (Optional[np.ndarray])
         output: tuple of (cleaned_dash_mask, border_preserving_wall_mask) uint8 binary masks
         """
-        if polarity == settings.POLARITY_DARK_ON_LIGHT:
-            working_clahe = roi_clahe
-            relative_contrast = road_luma - roi_gray.astype(np.float32)
+        roi_h, roi_w = roi_gray.shape[:2]
+        if not np.any(road_mask):
+            empty = np.zeros((roi_h, roi_w), dtype=np.uint8)
+            return (empty, empty.copy())
+
+        band_thr = max(
+            settings.CONTRAST_MIN_THRESHOLD,
+            float(self._profile.adaptive_c_offset) * settings.CONTRAST_OFFSET_GAIN,
+        )
+        is_dark_on_light = polarity == settings.POLARITY_DARK_ON_LIGHT
+        pct = (
+            settings.CONTRAST_LIGHT_ROAD_PERCENTILE
+            if is_dark_on_light
+            else settings.CONTRAST_DARK_ROAD_PERCENTILE
+        )
+        n_bands = max(1, min(roi_h, settings.CONTRAST_BAND_COUNT))
+        edges = np.linspace(0, roi_h, n_bands + 1, dtype=np.int32)
+        road_bool = road_mask > 0
+        contrast_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+
+        sample_step = settings.VISION_CONTRAST_SAMPLE_STRIDE
+        for idx in range(n_bands):
+            y0 = int(edges[idx])
+            y1 = int(edges[idx + 1])
+            if y1 <= y0:
+                continue
+            band_gray = roi_gray[y0:y1, :]
+            band_road = road_bool[y0:y1, :]
+            road_px = band_gray[::sample_step, ::sample_step][
+                band_road[::sample_step, ::sample_step]
+            ]
+            if road_px.size >= settings.MAT_VALIDATOR_MIN_SAMPLES:
+                band_ref = self._fast_uint8_percentile(road_px, pct)
+            else:
+                band_ref = road_luma
+            max_mask_val = float(settings.BINARY_MASK_MAX_VAL)
+            if is_dark_on_light:
+                thr_u8 = int(max(0.0, min(max_mask_val, band_ref - band_thr)))
+                _, band_bin = cv2.threshold(
+                    band_gray, thr_u8, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY_INV
+                )
+            else:
+                thr_u8 = int(max(0.0, min(max_mask_val, band_ref + band_thr)))
+                _, band_bin = cv2.threshold(
+                    band_gray, thr_u8, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY
+                )
+            contrast_mask[y0:y1, :] = band_bin
+
+        if sat_mask is not None and sat_mask.shape[:2] == contrast_mask.shape[:2]:
+            strong_markings = cv2.bitwise_or(contrast_mask, sat_mask)
         else:
-            working_clahe = cv2.bitwise_not(roi_clahe)
-            relative_contrast = roi_gray.astype(np.float32) - road_luma
-
-        # Scale adaptive threshold block size proportionally to working width (always odd)
-        work_w = roi_clahe.shape[1]
-        scaled_block = int(
-            round(
-                float(self._profile.adaptive_block_size)
-                * float(work_w)
-                / float(settings.DEFAULT_FRAME_WIDTH)
-            )
-        )
-        scaled_block = max(
-            settings.MIN_WORKING_ADAPTIVE_BLOCK_SIZE,
-            min(settings.MAX_ADAPTIVE_BLOCK_SIZE, scaled_block),
-        )
-        if scaled_block % 2 == 0:
-            scaled_block += 1
-
-        adaptive_mask = cv2.adaptiveThreshold(
-            working_clahe,
-            settings.BINARY_MASK_MAX_VAL,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV,
-            scaled_block,
-            self._profile.adaptive_c_offset,
-        )
-
-        contrast_gate = np.where(
-            relative_contrast >= settings.MIN_RELATIVE_CONTRAST,
-            settings.BINARY_MASK_MAX_VAL,
-            0,
-        ).astype(np.uint8)
-
-        # Markings must stand out locally (adaptive) AND differ meaningfully from the road surface,
-        # OR stand out strongly in color-agnostic HSV saturation deviation (colored ink on neutral mat)
-        strong_markings = cv2.bitwise_and(adaptive_mask, contrast_gate)
-        if sat_mask is not None and sat_mask.shape[:2] == strong_markings.shape[:2]:
-            strong_markings = cv2.bitwise_or(strong_markings, sat_mask)
+            strong_markings = contrast_mask
 
         # Restrict strictly to the isolated road mat surface
         masked = cv2.bitwise_and(strong_markings, road_mask)
@@ -534,19 +570,31 @@ class ColorAgnosticPreprocessor:
         cleaned = cv2.morphologyEx(masked, cv2.MORPH_OPEN, self._open_kernel)
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, self._close_kernel)
 
-        # Preserve ONLY already-continuous long thin 1-2px horizontal corner walls (OPEN first so dashes never merge!)
-        horiz_opened = cv2.morphologyEx(
-            masked,
-            cv2.MORPH_OPEN,
-            self._border_horiz_open_kernel,
+        # Preserve ONLY already-continuous long thin horizontal corner walls in upper ROI
+        # Run horizontal wall morphology at canonical 320px scale for 6x speedup on 640px inputs
+        horiz_cut_y = min(roi_h, max(1, int(round(float(roi_h) * settings.BORDER_HORIZ_MAX_Y_RATIO))))
+        upper_masked = masked[:horiz_cut_y, :]
+        if roi_w > int(settings.VISION_REF_WIDTH_PX):
+            stride = settings.VISION_DEBUG_STRIDE
+            upper_small = upper_masked[::stride, ::stride]
+            horiz_opened = cv2.morphologyEx(
+                upper_small, cv2.MORPH_OPEN, self._border_horiz_open_kernel
+            )
+            horiz_small = cv2.morphologyEx(
+                horiz_opened, cv2.MORPH_CLOSE, self._border_horiz_close_kernel
+            )
+            horiz_preserved = cv2.resize(
+                horiz_small, (roi_w, horiz_cut_y), interpolation=cv2.INTER_NEAREST
+            )
+        else:
+            horiz_opened = cv2.morphologyEx(
+                upper_masked, cv2.MORPH_OPEN, self._border_horiz_open_kernel
+            )
+            horiz_preserved = cv2.morphologyEx(
+                horiz_opened, cv2.MORPH_CLOSE, self._border_horiz_close_kernel
+            )
+        border_mask = cleaned.copy()
+        border_mask[:horiz_cut_y, :] = cv2.bitwise_or(
+            border_mask[:horiz_cut_y, :], horiz_preserved
         )
-        horiz_preserved = cv2.morphologyEx(
-            horiz_opened,
-            cv2.MORPH_CLOSE,
-            self._border_horiz_close_kernel,
-        )
-        horiz_cut_y = int(round(float(masked.shape[0]) * settings.BORDER_HORIZ_MAX_Y_RATIO))
-        if horiz_cut_y < masked.shape[0]:
-            horiz_preserved[horiz_cut_y:, :] = 0
-        border_mask = cv2.bitwise_or(cleaned, horiz_preserved)
         return (cleaned, border_mask)

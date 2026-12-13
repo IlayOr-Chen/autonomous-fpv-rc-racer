@@ -137,12 +137,14 @@ class TurnMemoryPlanner:
         tip_x = float(chain_tip_x_norm) if math.isfinite(chain_tip_x_norm) else 0.0
         conf = max(0.0, min(1.0, float(confidence) if math.isfinite(confidence) else 0.0))
         v_mps = max(settings.STANLEY_SOFTENING_MPS, float(speed_mps) if math.isfinite(speed_mps) else 0.0)
+        trusted_frame = bool(detected and conf >= settings.TURN_CONFIRM_MIN_CONFIDENCE)
 
-        # 0. Fast S-Turn Reversal: 2 consecutive frames showing upcoming curve in opposite direction
-        #    IMMEDIATELY cancel stale turn lock and flip cleanly into the new S-bend direction
-        if self._buffered_turn is not None and detected:
+        # 0. Fast S-Turn Reversal: 2 consecutive trusted frames inside corridor (< 1.0 lane widths)
+        #    showing upcoming curve in opposite direction immediately cancel stale lock and flip cleanly
+        if self._buffered_turn is not None and trusted_frame:
             opp_dir = -self._buffered_turn.direction
-            opp_far_curve = (
+            in_corridor = abs(far_lat) < settings.S_CURVE_REVERSAL_ARM_CORRIDOR
+            opp_far_curve = in_corridor and (
                 (psi_far * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_SLOPE_RAD
                 or (far_lat * float(opp_dir)) >= settings.S_TURN_FLIP_MIN_FAR_ERR
             )
@@ -190,8 +192,8 @@ class TurnMemoryPlanner:
         elif self._buffered_turn is None:
             self._opposite_flip_streak = 0
 
-        # 1. Queue upcoming sharp turns from upper-ROI slope OR chain terminating at ROI side edge
-        if detected and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES:
+        # 1. Queue upcoming sharp turns ONLY on trusted frames (detected & confidence >= 0.5)
+        if trusted_frame and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES:
             slope_signal = psi_far if abs(psi_far) >= abs(psi_far - psi_near) else (psi_far - psi_near)
             edge_terminates_right = (
                 tip_x >= settings.TURN_QUEUE_EDGE_X_NORM
@@ -249,12 +251,12 @@ class TurnMemoryPlanner:
             else:
                 self._candidate_streak = 0
 
-        # 2. Exit TURN_MEMORY_ACTIVE when >=2 aligned dashes reappear in central corridor
+        # 2. Exit TURN_MEMORY_ACTIVE ONLY after consecutive trusted aligned frames in central corridor
         #    OR car has rotated past apex so dashes are already on the inside of the turn
         if self._buffered_turn is not None:
             turn_dir = self._buffered_turn.direction
             aligned_exit = (
-                detected
+                trusted_frame
                 and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES
                 and abs(lat) <= settings.TURN_MEMORY_EXIT_MAX_LATERAL
                 and abs(tip_x) <= settings.TURN_MEMORY_EXIT_CORRIDOR_NORM
@@ -262,18 +264,27 @@ class TurnMemoryPlanner:
                 and abs(psi_far) <= settings.TURN_MEMORY_UPCOMING_SLOPE_RAD
             )
             overshot_inside = (
-                self._executing
-                and detected
+                trusted_frame
                 and num_dashes >= settings.TURN_MEMORY_EXIT_MIN_DASHES
                 and (lat * float(turn_dir)) <= -settings.TURN_MEMORY_EXIT_MAX_LATERAL
             )
             rich_center_lock = (
                 self._executing
-                and detected
+                and trusted_frame
                 and num_dashes >= settings.STRAIGHT_HIGH_SPEED_MIN_DASHES
                 and abs(lat) <= settings.TURN_MEMORY_EXIT_CORRIDOR_NORM
                 and abs(psi_near) < settings.FULL_LOCK_SHARP_SLOPE_RAD
             )
+            if overshot_inside:
+                # Car has already rotated past the apex (lane center is now on the outside) -> consume stale turn
+                self.reset()
+                return TurnMemoryDecision(
+                    executing=False,
+                    wheel_override_pct=None,
+                    speed_cap_factor=1.0,
+                    upcoming_turn=None,
+                    active_direction=0,
+                )
             if aligned_exit:
                 self._exit_aligned_streak += 1
                 if self._exit_aligned_streak >= settings.TURN_MEMORY_EXIT_STREAK:
@@ -285,7 +296,7 @@ class TurnMemoryPlanner:
                         upcoming_turn=None,
                         active_direction=0,
                     )
-            elif overshot_inside or rich_center_lock:
+            elif rich_center_lock:
                 # Yield blind override cleanly back to closed-loop tracking; keep turn queued
                 self._executing = False
                 self._exec_elapsed_sec = 0.0

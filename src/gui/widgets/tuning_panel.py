@@ -258,6 +258,12 @@ class TuningPanel(QFrame):
         self._throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
         self._sim_latency_ms: float = settings.DEFAULT_SIM_LATENCY_MS
         self._enable_auto_reverse_recovery: bool = settings.DEFAULT_ENABLE_AUTO_REVERSE_RECOVERY
+        self._real_car_roi_top_ratio: float = settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO
+        self._real_wheelbase_m: float = settings.REAL_CAR_WHEELBASE_M
+        self._real_max_straight_speed_pct: float = settings.DEFAULT_REAL_MAX_STRAIGHT_SPEED_PCT
+        self._real_target_cruise_speed_pct: float = settings.DEFAULT_REAL_TARGET_CRUISE_SPEED_PCT
+        self._real_min_curve_speed_pct: float = settings.DEFAULT_REAL_MIN_CURVE_SPEED_PCT
+        self._real_max_safe_corner_speed_pct: float = settings.DEFAULT_REAL_MAX_SAFE_CORNER_SPEED_PCT
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
@@ -611,6 +617,12 @@ class TuningPanel(QFrame):
             self._throttle_min_move_rev = profile.throttle_min_move_rev
             self._sim_latency_ms = profile.sim_latency_ms
             self._enable_auto_reverse_recovery = profile.enable_auto_reverse_recovery
+            self._real_car_roi_top_ratio = profile.real_car_roi_top_ratio
+            self._real_wheelbase_m = profile.real_wheelbase_m
+            self._real_max_straight_speed_pct = profile.real_max_straight_speed_pct
+            self._real_target_cruise_speed_pct = profile.real_target_cruise_speed_pct
+            self._real_min_curve_speed_pct = profile.real_min_curve_speed_pct
+            self._real_max_safe_corner_speed_pct = profile.real_max_safe_corner_speed_pct
             idx = self._polarity_combo.findText(profile.polarity_mode)
             if idx >= 0:
                 self._polarity_combo.setCurrentIndex(idx)
@@ -673,6 +685,7 @@ class TuningPanel(QFrame):
         motor_cap = max(motor_floor + 1, int(self._motor_cap_slider.value()))
         return TunableProfile(
             roi_top_ratio=float(self._roi_slider.value()) / settings.PERCENT_SCALE,
+            real_car_roi_top_ratio=self._real_car_roi_top_ratio,
             adaptive_block_size=self._adaptive_block_size,
             adaptive_c_offset=float(self._contrast_slider.value()),
             polarity_mode=self._polarity_combo.currentText(),
@@ -702,6 +715,11 @@ class TuningPanel(QFrame):
             real_car_latency_ms=float(self._latency_slider.value()),
             sim_latency_ms=self._sim_latency_ms,
             enable_auto_reverse_recovery=self._enable_auto_reverse_recovery,
+            real_wheelbase_m=self._real_wheelbase_m,
+            real_max_straight_speed_pct=self._real_max_straight_speed_pct,
+            real_target_cruise_speed_pct=self._real_target_cruise_speed_pct,
+            real_min_curve_speed_pct=self._real_min_curve_speed_pct,
+            real_max_safe_corner_speed_pct=self._real_max_safe_corner_speed_pct,
         )
 
     def _on_any_control_changed(self) -> None:

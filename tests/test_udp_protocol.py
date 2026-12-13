@@ -510,3 +510,19 @@ class TestRCCarDriver:
         assert c_b == (s_b ^ t_b ^ a_b)
         assert UDPProtocol.speed_pct_to_byte(1.0) >= 0x8E
         assert UDPProtocol.speed_pct_to_byte(0.0) == settings.THROTTLE_BYTE_STOP
+
+    def test_smooth_steering_deadzone_without_harsh_center_step(self) -> None:
+        """Verify reduced STEERING_HARDWARE_DEADZONE_JUMP eliminates harsh 12-byte zig-zag steps near center.
+
+        input: none
+        output: None
+        """
+        assert settings.STEERING_HARDWARE_DEADZONE_JUMP <= 2
+        # Inside 3.0% deadband stays strictly at neutral 0x80
+        assert UDPProtocol.wheel_pct_to_byte(52.0) == settings.STEERING_BYTE_CENTER
+        assert UDPProtocol.wheel_pct_to_byte(48.0) == settings.STEERING_BYTE_CENTER
+        # Just outside deadband steps smoothly (no 12-byte cliff!)
+        just_right = UDPProtocol.wheel_pct_to_byte(54.0)
+        just_left = UDPProtocol.wheel_pct_to_byte(46.0)
+        assert 0 < (just_right - settings.STEERING_BYTE_CENTER) <= 8
+        assert 0 < (settings.STEERING_BYTE_CENTER - just_left) <= 8

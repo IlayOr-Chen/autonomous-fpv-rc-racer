@@ -11,11 +11,12 @@ Description:
 """
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from src.config import settings
+from src.config.settings import ChassisKinematicsProfile
 from src.vision.ground_plane import GroundPlaneProjector
 from src.vision.models import LaneSegment, LaneTrackingResult, SlopeAnalysis
 
@@ -37,12 +38,17 @@ class SlopeAnalyzer:
         frame_height: int,
         roi_y_start: int,
         camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
+        chassis_profile: Optional[ChassisKinematicsProfile] = None,
+        lane_width_ratio: Optional[float] = None,
     ) -> SlopeAnalysis:
-        """Analyze chained dashes across Near, Mid, and Far Preview ROI zones.
+        """Analyze chained dashes across Near, Mid, and Far Preview ROI zones using dynamic lane width and chassis profile.
 
-        input: tracking (LaneTrackingResult), frame_width (int), frame_height (int), roi_y_start (int), camera_center_offset_pct (float)
+        input: tracking (LaneTrackingResult), frame_width (int), frame_height (int), roi_y_start (int), camera_center_offset_pct (float), chassis_profile (Optional[ChassisKinematicsProfile]), lane_width_ratio (Optional[float])
         output: SlopeAnalysis containing perspective-normalized e_near, e_far, bend_metric, slopes, and zone targets
         """
+        active_chassis = (
+            chassis_profile if chassis_profile is not None else settings.SIM_CHASSIS_PROFILE
+        )
         center_pts = tracking.center_points
         dash_pts = sorted(tracking.dashed_points, key=lambda pt: pt[1], reverse=True)
         center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
@@ -100,6 +106,7 @@ class SlopeAnalyzer:
             frame_height=frame_height,
             roi_y_start=roi_y_start,
             camera_center_offset_pct=camera_center_offset_pct,
+            chassis_profile=active_chassis,
         )
         center_ground = projector.project_for_controller(
             [(float(px), float(py)) for (px, py) in active_pts]
@@ -136,6 +143,7 @@ class SlopeAnalyzer:
             roi_y_start=roi_y_start,
             far_zone_y=far_zone_y,
             near_zone_y=near_zone_y,
+            lane_width_ratio=lane_width_ratio,
         )
 
         # Anchor lateral error preserves exact frame-half scaling for consistent steering gain
@@ -181,7 +189,7 @@ class SlopeAnalyzer:
         cross_track_error_m = (
             float(center_ground[0][1])
             if center_ground
-            else anchor_lateral_error * settings.SIM_TRACK_LANE_WIDTH_M * 0.5
+            else anchor_lateral_error * active_chassis.lane_width_m * 0.5
         )
 
         return SlopeAnalysis(
@@ -215,18 +223,30 @@ class SlopeAnalyzer:
         frame_width: int,
         frame_height: int,
         roi_y_start: int,
+        lane_width_ratio: Optional[float] = None,
     ) -> float:
-        """Normalize horizontal offset by perspective-expected lane half-width at row y.
+        """Normalize horizontal offset by dynamically adapted perspective lane half-width at row y.
 
-        input: x_px (float), y_px (float), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int)
+        input: x_px (float), y_px (float), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int), lane_width_ratio (Optional[float])
         output: perspective-normalized lateral error float clamped to [-1.0, 1.0]
         """
         roi_h = float(max(1, frame_height - roi_y_start))
         y_frac = float(np.clip((y_px - float(roi_y_start)) / roi_h, 0.0, 1.0))
-        half_w_ratio = (
-            settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO * (1.0 - y_frac)
-            + settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * y_frac
+        nominal_bottom_half = settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO
+        bottom_half = (
+            float(
+                np.clip(
+                    lane_width_ratio * 0.5,
+                    settings.DYNAMIC_LANE_WIDTH_RATIO_MIN * 0.5,
+                    settings.DYNAMIC_LANE_WIDTH_RATIO_MAX * 0.5,
+                )
+            )
+            if lane_width_ratio is not None
+            else nominal_bottom_half
         )
+        width_scale = bottom_half / max(settings.EPSILON_SAFE_DIV, nominal_bottom_half)
+        top_half = settings.PERSPECTIVE_TOP_HALF_WIDTH_RATIO * width_scale
+        half_w_ratio = top_half * (1.0 - y_frac) + bottom_half * y_frac
         expected_half_w = max(
             settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX,
             float(frame_width) * half_w_ratio,
@@ -243,6 +263,7 @@ class SlopeAnalyzer:
         roi_y_start: int,
         far_zone_y: int,
         near_zone_y: int,
+        lane_width_ratio: Optional[float] = None,
     ) -> Tuple[
         float,
         float,
@@ -254,7 +275,7 @@ class SlopeAnalyzer:
     ]:
         """Sample perspective-normalized lateral errors across Near, Mid, and Far Preview bands.
 
-        input: points (List[Tuple[int, int]]), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int), far_zone_y (int), near_zone_y (int)
+        input: points (List[Tuple[int, int]]), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int), far_zone_y (int), near_zone_y (int), lane_width_ratio (Optional[float])
         output: tuple of (e_near, e_mid, e_far, near_detected, far_detected, near_target, far_target)
         """
         near_pts = [pt for pt in points if pt[1] >= near_zone_y]
@@ -270,7 +291,7 @@ class SlopeAnalyzer:
         near_y = float(np.mean([pt[1] for pt in near_src]))
         near_target = (int(round(near_x)), int(round(near_y)))
         e_near = cls._perspective_normalize_x(
-            near_x, near_y, cal_center_x, frame_width, frame_height, roi_y_start
+            near_x, near_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio
         )
 
         # Mid zone target
@@ -282,7 +303,7 @@ class SlopeAnalyzer:
             mid_x = float(points[mid_idx][0])
             mid_y = float(points[mid_idx][1])
         e_mid = cls._perspective_normalize_x(
-            mid_x, mid_y, cal_center_x, frame_width, frame_height, roi_y_start
+            mid_x, mid_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio
         )
 
         # Far preview target: upper-ROI preview points (or top-most chained points)
@@ -295,7 +316,7 @@ class SlopeAnalyzer:
             far_y = float(points[-1][1])
         far_target = (int(round(far_x)), int(round(far_y)))
         e_far = cls._perspective_normalize_x(
-            far_x, far_y, cal_center_x, frame_width, frame_height, roi_y_start
+            far_x, far_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio
         )
 
         return (e_near, e_mid, e_far, near_detected, far_detected, near_target, far_target)

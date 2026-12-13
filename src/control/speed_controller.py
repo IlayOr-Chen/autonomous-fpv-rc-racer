@@ -52,6 +52,50 @@ class AdaptiveSpeedController:
         self._last_commanded_speed: Optional[float] = None
         self._brake_pulse_frames: int = 0
         self._prev_turn_queued: bool = False
+        self._is_live_rc: bool = False
+
+    @property
+    def is_live_rc(self) -> bool:
+        """Return True when real mini-RC speed limits are active instead of simulator speeds.
+
+        input: none
+        output: bool live RC mode flag
+        """
+        return self._is_live_rc
+
+    def set_live_rc_mode(self, is_live_rc: bool) -> None:
+        """Switch speed envelope between grip-safe physical RC car limits and simulator limits.
+
+        input: is_live_rc (bool)
+        output: None
+        """
+        self._is_live_rc = bool(is_live_rc)
+
+    def _active_speed_envelope(self) -> Tuple[float, float, float, float]:
+        """Return active (cruise_pct, max_straight_pct, min_curve_pct, safe_corner_cap_pct) for current source.
+
+        input: none
+        output: tuple of four speed percentage floats
+        """
+        if self._is_live_rc:
+            cruise = self._profile.real_target_cruise_speed_pct
+            max_straight = self._profile.real_max_straight_speed_pct
+            min_curve = self._profile.real_min_curve_speed_pct
+            corner_cap = self._profile.real_max_safe_corner_speed_pct
+        else:
+            cruise = self._profile.target_cruise_speed_pct
+            max_straight = self._profile.max_straight_speed_pct
+            min_curve = self._profile.min_curve_speed_pct
+            corner_cap = settings.MAX_SAFE_CORNER_SPEED_PCT
+        cruise_top = min(
+            settings.SPEED_PERCENT_MAX,
+            cruise * settings.CRUISE_STRAIGHT_BOOST_FACTOR,
+        )
+        eff_max = min(max_straight, cruise_top)
+        eff_min = min(eff_max, min_curve)
+        eff_cruise = min(eff_max, max(eff_min, cruise))
+        eff_corner_cap = min(eff_max, max(eff_min, corner_cap))
+        return (eff_cruise, eff_max, eff_min, eff_corner_cap)
 
     @property
     def last_speed_state(self) -> str:
@@ -207,17 +251,8 @@ class AdaptiveSpeedController:
         abs_far = 0.0 if not math.isfinite(raw_far) else abs(raw_far)
         abs_delta = 0.0 if not math.isfinite(raw_delta) else abs(raw_delta)
 
-        # Master Speed scaled speed envelope
-        cruise_top = min(
-            settings.SPEED_PERCENT_MAX,
-            self._profile.target_cruise_speed_pct * settings.CRUISE_STRAIGHT_BOOST_FACTOR,
-        )
-        effective_max_spd = min(self._profile.max_straight_speed_pct, cruise_top)
-        effective_min_spd = min(effective_max_spd, self._profile.min_curve_speed_pct)
-        effective_cruise_spd = min(
-            effective_max_spd,
-            max(effective_min_spd, self._profile.target_cruise_speed_pct),
-        )
+        # Master Speed scaled speed envelope (real mini-RC vs simulator)
+        effective_cruise_spd, effective_max_spd, effective_min_spd, _ = self._active_speed_envelope()
 
         # Baseline weighted error + curvature demand
         base_demand = (
@@ -336,23 +371,19 @@ class AdaptiveSpeedController:
         abs_far = abs(float(far_slope)) if math.isfinite(far_slope) else 0.0
         missed_s = max(0.0, float(missed_time_sec) if math.isfinite(missed_time_sec) else 0.0)
 
-        cruise_top = min(
-            settings.SPEED_PERCENT_MAX,
-            self._profile.target_cruise_speed_pct * settings.CRUISE_STRAIGHT_BOOST_FACTOR,
+        effective_cruise_spd, effective_max_spd, effective_min_spd, safe_corner_cap = (
+            self._active_speed_envelope()
         )
-        effective_max_spd = min(self._profile.max_straight_speed_pct, cruise_top)
-        effective_min_spd = min(effective_max_spd, self._profile.min_curve_speed_pct)
 
         # Speed-adaptive earlier braking margin when DRIVE SPEED > 50%
-        if self._profile.target_cruise_speed_pct > settings.HIGH_SPEED_THRESHOLD_PCT:
+        if effective_cruise_spd > settings.HIGH_SPEED_THRESHOLD_PCT:
             hi_span = max(
                 settings.EPSILON_SAFE_DIV,
                 settings.MAX_TARGET_CRUISE_SPEED_PCT - settings.HIGH_SPEED_THRESHOLD_PCT,
             )
             hi_frac = min(
                 1.0,
-                (self._profile.target_cruise_speed_pct - settings.HIGH_SPEED_THRESHOLD_PCT)
-                / hi_span,
+                (effective_cruise_spd - settings.HIGH_SPEED_THRESHOLD_PCT) / hi_span,
             )
             early_scale = 1.0 - hi_frac * (1.0 - settings.HIGH_SPEED_EARLY_BRAKE_MIN_SCALE)
         else:
@@ -446,15 +477,11 @@ class AdaptiveSpeedController:
         preview_target = effective_max_spd - preview_demand * (
             effective_max_spd - effective_min_spd
         )
-        safe_corner_cap = min(
-            effective_max_spd,
-            max(effective_min_spd, settings.MAX_SAFE_CORNER_SPEED_PCT),
-        )
 
         if self._speed_state == settings.SPEED_STATE_STRAIGHT:
             target_speed = max(base_speed, preview_target)
             if num_dashes < settings.STRAIGHT_HIGH_SPEED_MIN_DASHES:
-                target_speed = min(target_speed, self._profile.target_cruise_speed_pct)
+                target_speed = min(target_speed, effective_cruise_spd)
         elif self._speed_state == settings.SPEED_STATE_APPROACHING_TURN:
             approach_cap = effective_min_spd + settings.SPEED_APPROACH_CAP_FRACTION * (
                 effective_max_spd - effective_min_spd
@@ -492,9 +519,11 @@ class AdaptiveSpeedController:
             ) * conf_ratio
             target_speed *= conf_scale
 
-        # 5. High-steering-lock anti-stall floor (overcomes front-tire scrub at full lock)
+        # 5. High-steering-lock anti-stall floor ONLY on trusted detected frames (NEVER during blind HOLD!)
         if (
-            not brake_pulse_active
+            lane_detected
+            and not using_turn_memory
+            and not brake_pulse_active
             and target_speed > settings.SPEED_PERCENT_MIN
             and conf_val >= settings.ANTI_STALL_MIN_CONFIDENCE
             and steer_mag >= settings.ANTI_STALL_STEER_THRESHOLD_RATIO

@@ -898,3 +898,152 @@ class TestTeslaOverlayRenderer:
         assert live_ratio > sim_ratio
         assert vis_live.roi_y_start > vis_sim.roi_y_start
         assert vis_live.roi_y_start == int(round(720 * settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO))
+
+    def test_fail_closed_road_isolation_and_warm_floor_hue_rejection(self) -> None:
+        """Verify _isolate_road_surface fails closed when off-mat and warm beige/wood hues never enter markings.
+
+        input: none
+        output: None
+        """
+        from src.vision.preprocessor import ColorAgnosticPreprocessor
+
+        pre = ColorAgnosticPreprocessor()
+        # 1. Fail-closed surface isolation when bottom anchor is disjoint from road luminance
+        roi_h, roi_w = 180, 640
+        off_mat_gray = np.full((roi_h, roi_w), 20, dtype=np.uint8)
+        # Road luminance target 220 -> zero pixels match tolerance -> MUST return empty zero mask (not 255!)
+        road_mask = pre._isolate_road_surface(off_mat_gray, road_luma=220.0, road_mad=4.0)
+        assert int(np.count_nonzero(road_mask)) == 0
+
+        # 2. Warm wooden/beige floor with dark wood seams (BGR for warm beige ~ (110, 165, 200), H~16 in OpenCV HSV)
+        warm_wood = np.full((480, 640, 3), (110, 165, 200), dtype=np.uint8)
+        warm_wood[:240, :] = (100, 105, 110)
+        # Draw dash-like dark wood knots/strokes on the warm wood floor
+        for dy in (290, 345, 405):
+            cv2.rectangle(warm_wood, (312, dy), (328, dy + 24), (45, 75, 105), -1)
+        out = pre.process(warm_wood, compute_edges=False)
+        sat_mask = pre._compute_saturation_deviation_mask(out.roi_hsv, out.roi_gray, out.road_luminance)
+        assert int(np.count_nonzero(sat_mask)) == 0
+
+        # Full pipeline rejects warm beige/wooden floor via polarity-aware mat surface validator
+        pipeline = ColorAgnosticVisionPipeline()
+        vis_wood = pipeline.process(warm_wood)
+        assert vis_wood.tracking.detected is False
+        assert vis_wood.near_dashed_valid is False
+
+    def test_polarity_aware_mat_surface_validator_light_and_dark_mats(self) -> None:
+        """Verify mat surface validator accepts neutral white and dark mats while rejecting warm floor clutter.
+
+        input: none
+        output: None
+        """
+        from src.vision.lane_tracker import BottomUpLaneTracker
+
+        # Neutral white mat HSV (H=95, S=8, V=175) -> valid DARK_ON_LIGHT
+        white_hsv = np.full((180, 640, 3), (95, 8, 175), dtype=np.uint8)
+        assert BottomUpLaneTracker._validate_mat_surface(
+            roi_hsv=white_hsv,
+            polarity=settings.POLARITY_DARK_ON_LIGHT,
+            work_points=[(320.0, 140.0), (320.0, 90.0)],
+            roi_w=640,
+            lane_width_ratio=0.68,
+        ) is True
+
+        # Warm beige wood HSV (H=18, S=95, V=175) -> rejected DARK_ON_LIGHT
+        warm_hsv = np.full((180, 640, 3), (18, 95, 175), dtype=np.uint8)
+        assert BottomUpLaneTracker._validate_mat_surface(
+            roi_hsv=warm_hsv,
+            polarity=settings.POLARITY_DARK_ON_LIGHT,
+            work_points=[(320.0, 140.0), (320.0, 90.0)],
+            roi_w=640,
+            lane_width_ratio=0.68,
+        ) is False
+
+        # Neutral dark asphalt HSV (H=100, S=15, V=45) -> valid LIGHT_ON_DARK
+        dark_hsv = np.full((180, 640, 3), (100, 15, 45), dtype=np.uint8)
+        assert BottomUpLaneTracker._validate_mat_surface(
+            roi_hsv=dark_hsv,
+            polarity=settings.POLARITY_LIGHT_ON_DARK,
+            work_points=[(320.0, 140.0), (320.0, 90.0)],
+            roi_w=640,
+            lane_width_ratio=0.68,
+        ) is True
+
+        # Saturated warm orange surface -> rejected LIGHT_ON_DARK
+        bright_orange_hsv = np.full((180, 640, 3), (15, 160, 200), dtype=np.uint8)
+        assert BottomUpLaneTracker._validate_mat_surface(
+            roi_hsv=bright_orange_hsv,
+            polarity=settings.POLARITY_LIGHT_ON_DARK,
+            work_points=[(320.0, 140.0), (320.0, 90.0)],
+            roi_w=640,
+            lane_width_ratio=0.68,
+        ) is False
+
+    def test_dual_border_center_reconstruction_and_non_straightening_fallback(self) -> None:
+        """Verify 3-line border fallback reconstructs center midpoint and turn-memory holds geometry without decaying to mid_x.
+
+        input: none
+        output: None
+        """
+        # 1. Dual solid borders with NO center dashes on valid white mat -> reconstructs center_points
+        frame = np.full((480, 640, 3), (225, 225, 225), dtype=np.uint8)
+        frame[:240, :] = (115, 112, 110)
+        # Shifted lane slightly right (+40 px)
+        cv2.line(frame, (150, 479), (235, 268), (20, 20, 20), 10)
+        cv2.line(frame, (570, 479), (485, 268), (20, 20, 20), 10)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame)
+        assert vis.tracking.detected is True
+        assert vis.tracking.reconstructed_from_borders is True
+        assert len(vis.tracking.center_points) >= 2
+        # Midpoint of (150, 570) is 360 (> 320 frame center)
+        assert vis.tracking.center_points[0][0] > 340
+
+        # 2. Non-straightening fallback holds committed center points unchanged across blind frames
+        from src.vision.lane_tracker import BottomUpLaneTracker
+
+        tracker = BottomUpLaneTracker()
+        tracker._last_center_points = [(480, 440), (540, 360), (590, 290)]
+        fb1 = tracker._build_turn_memory_fallback(frame_width=640)
+        fb2 = tracker._build_turn_memory_fallback(frame_width=640)
+        assert fb1.detected is False
+        assert fb1.using_turn_memory is True
+        assert fb1.center_points == [(480, 440), (540, 360), (590, 290)]
+        assert fb2.center_points == [(480, 440), (540, 360), (590, 290)]
+
+    def test_dynamic_lane_width_ema_adapts_to_narrower_and_wider_tracks(self) -> None:
+        """Verify dynamic lane width EMA adapts cleanly downward on narrow tracks and upward on wide tracks.
+
+        input: none
+        output: None
+        """
+        def _make_track(half_bottom_px: int) -> np.ndarray:
+            """Create synthetic white mat frame with specified bottom lane half-width in pixels.
+
+            input: half_bottom_px (int)
+            output: synthetic 640x480 BGR image
+            """
+            img = np.full((480, 640, 3), (225, 225, 225), dtype=np.uint8)
+            img[:240, :] = (115, 112, 110)
+            half_top = max(40, int(round(half_bottom_px * 0.55)))
+            cv2.line(img, (320 - half_bottom_px, 479), (320 - half_top, 268), (20, 20, 20), 10)
+            cv2.line(img, (320 + half_bottom_px, 479), (320 + half_top, 268), (20, 20, 20), 10)
+            for dy in (290, 345, 405):
+                cv2.rectangle(img, (313, dy), (327, dy + 24), (20, 20, 20), -1)
+            return img
+
+        narrow_frame = _make_track(120)
+        wide_frame = _make_track(260)
+
+        pipe_narrow = ColorAgnosticVisionPipeline()
+        initial_w_m = pipe_narrow.estimated_lane_width_m
+        for _ in range(10):
+            res_n = pipe_narrow.process(narrow_frame)
+
+        pipe_wide = ColorAgnosticVisionPipeline()
+        for _ in range(10):
+            res_w = pipe_wide.process(wide_frame)
+
+        assert res_n.estimated_lane_width_ratio < res_w.estimated_lane_width_ratio
+        assert res_n.estimated_lane_width_m < initial_w_m < res_w.estimated_lane_width_m

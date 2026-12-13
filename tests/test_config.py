@@ -211,3 +211,41 @@ class TestTunableProfileAndManager:
         """
         with pytest.raises(ValueError, match="Unknown profile keys"):
             TunableProfile.from_dict({"nonexistent_param": 123})
+
+    def test_real_vs_sim_chassis_profiles_and_piecewise_speed_curve(self) -> None:
+        """Verify REAL_CHASSIS_PROFILE separates mini-RC dimensions and nonlinear speed curve from simulator scale.
+
+        input: none
+        output: None
+        """
+        import math
+
+        real = settings.REAL_CHASSIS_PROFILE
+        sim = settings.SIM_CHASSIS_PROFILE
+
+        assert real.wheelbase_m == pytest.approx(0.044)
+        assert real.max_steer_rad == pytest.approx(math.radians(18.7))
+        assert real.camera_height_m == pytest.approx(0.032)
+        assert real.lane_width_m == pytest.approx(0.050)
+        assert sim.wheelbase_m == pytest.approx(0.24)
+        assert sim.max_speed_mps == pytest.approx(2.4)
+
+        # Piecewise nonlinear real-car speed mapping
+        assert real.speed_pct_to_mps(0.0) == pytest.approx(0.0)
+        assert real.speed_pct_to_mps(5.0) == pytest.approx(0.0)
+        assert real.speed_pct_to_mps(25.0) == pytest.approx(0.16)
+        assert real.speed_pct_to_mps(58.0) == pytest.approx(0.37)
+        assert real.speed_pct_to_mps(100.0) == pytest.approx(0.47)
+        # Real speed at 30% is dramatically slower than simulator speed at 30%
+        assert real.speed_pct_to_mps(30.0) < sim.speed_pct_to_mps(30.0) * 0.35
+
+        # Real-car default speed envelope in TunableProfile
+        prof = TunableProfile()
+        assert prof.real_max_straight_speed_pct == pytest.approx(30.0)
+        assert prof.real_target_cruise_speed_pct == pytest.approx(28.0)
+        assert prof.real_min_curve_speed_pct == pytest.approx(16.0)
+        assert prof.real_max_safe_corner_speed_pct == pytest.approx(24.0)
+        with pytest.raises(ValueError):
+            TunableProfile(real_wheelbase_m=0.005)
+        with pytest.raises(ValueError):
+            TunableProfile(real_min_curve_speed_pct=40.0, real_max_straight_speed_pct=25.0)

@@ -2036,3 +2036,203 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         finally:
             engine.stop()
         assert engine.is_running is False
+
+    def test_real_vs_sim_latency_compensator_and_live_rc_speed_envelope(self) -> None:
+        """Verify LatencyCompensator scales down 5x-15x for REAL_CHASSIS_PROFILE and live RC uses real speeds.
+
+        input: none
+        output: None
+        """
+        from src.control import LatencyCompensator
+
+        sim_comp = LatencyCompensator(latency_ms=170.0, chassis_profile=settings.SIM_CHASSIS_PROFILE)
+        real_comp = LatencyCompensator(latency_ms=170.0, chassis_profile=settings.REAL_CHASSIS_PROFILE)
+        for _ in range(6):
+            sim_comp.record_command(wheel_pct=70.0, speed_pct=30.0, dt=0.033)
+            real_comp.record_command(wheel_pct=70.0, speed_pct=30.0, dt=0.033)
+
+        sim_pose = sim_comp.predict_pose()
+        real_pose = real_comp.predict_pose()
+        assert real_pose.x_fwd_m > 0.0
+        assert sim_pose.x_fwd_m / max(1e-6, real_pose.x_fwd_m) >= 3.0
+
+        # Autopilot switches cleanly to REAL_CHASSIS_PROFILE and real-car grip-safe speeds when is_live_rc=True
+        autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
+        autopilot.configure_source_latency(is_live_rc=True)
+        assert autopilot.chassis_profile.name == settings.REAL_CHASSIS_PROFILE.name
+        assert autopilot.latency_compensator.chassis_profile.name == settings.REAL_CHASSIS_PROFILE.name
+        assert autopilot._speed.is_live_rc is True
+        live_spd, _, _ = autopilot._speed.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.0,
+            steering_ratio=0.0,
+            confidence=0.95,
+            dt=0.033,
+            lane_detected=True,
+        )
+        assert live_spd <= settings.DEFAULT_REAL_MAX_STRAIGHT_SPEED_PCT + 0.1
+
+    def test_temporal_filter_3_frame_relock_and_velocity_decay_on_reject(self) -> None:
+        """Verify TemporalLaneFilter requires 3 consecutive outlier frames and decays velocity on each reject.
+
+        input: none
+        output: None
+        """
+        from src.vision.lane_filter import TemporalLaneFilter
+        from src.vision.models import LaneTrackingResult, SlopeAnalysis
+
+        filt = TemporalLaneFilter()
+        track_ok = LaneTrackingResult(detected=True, using_turn_memory=False, confidence=0.9)
+        slope_0 = SlopeAnalysis(
+            segments=[],
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature=0.0,
+            lateral_error=0.0,
+            target_point=(320, 380),
+            near_lateral_error=0.0,
+            far_lateral_error=0.0,
+            near_zone_detected=True,
+            far_zone_detected=True,
+        )
+        filt.update(track_ok, slope_0, dt=0.033)
+        # Establish nonzero lateral velocity
+        slope_1 = SlopeAnalysis(
+            segments=[],
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature=0.0,
+            lateral_error=0.10,
+            target_point=(340, 380),
+            near_lateral_error=0.10,
+            far_lateral_error=0.10,
+            near_zone_detected=True,
+            far_zone_detected=True,
+        )
+        filt.update(track_ok, slope_1, dt=0.033)
+        vel_before = abs(filt._e_near_vel)
+        assert vel_before > 0.0
+
+        # Feed huge outlier jump: frames 1 & 2 MUST be rejected and decay velocity; frame 3 re-locks
+        outlier_slope = SlopeAnalysis(
+            segments=[],
+            near_slope=0.0,
+            far_slope=0.0,
+            curvature=0.0,
+            lateral_error=-0.85,
+            target_point=(100, 380),
+            near_lateral_error=-0.85,
+            far_lateral_error=-0.85,
+            near_zone_detected=True,
+            far_zone_detected=True,
+        )
+        _, s_rej1 = filt.update(track_ok, outlier_slope, dt=0.033)
+        assert s_rej1.outlier_rejected is True
+        vel_after_1 = abs(filt._e_near_vel)
+        assert vel_after_1 == pytest.approx(vel_before * settings.FILTER_REJECT_VELOCITY_DECAY)
+
+        _, s_rej2 = filt.update(track_ok, outlier_slope, dt=0.033)
+        assert s_rej2.outlier_rejected is True
+        assert abs(filt._e_near_vel) == pytest.approx(
+            vel_after_1 * settings.FILTER_REJECT_VELOCITY_DECAY
+        )
+
+        _, s_lock = filt.update(track_ok, outlier_slope, dt=0.033)
+        assert s_lock.outlier_rejected is False
+        assert s_lock.near_lateral_error == pytest.approx(-0.85)
+
+    def test_inner_edge_protection_no_double_latency_damp_and_trusted_anti_stall(self) -> None:
+        """Verify inner-edge cap, zero double-latency gain attenuation, and trusted-only anti-stall floor.
+
+        input: none
+        output: None
+        """
+        from src.control import AdaptiveSpeedController, HybridStanleyPurePursuitController
+
+        ctrl = HybridStanleyPurePursuitController()
+        # 1. No double latency gain attenuation when latency_ms > 0
+        out_0 = ctrl.compute(
+            near_slope=0.25,
+            far_slope=0.35,
+            curvature_delta=0.10,
+            cross_track_error_m=0.15,
+            speed_mps=1.2,
+            lateral_error=0.25,
+            far_lateral_error=0.35,
+            latency_ms=0.0,
+            dt=0.033,
+        )
+        ctrl.reset_derivative()
+        out_170 = ctrl.compute(
+            near_slope=0.25,
+            far_slope=0.35,
+            curvature_delta=0.10,
+            cross_track_error_m=0.15,
+            speed_mps=1.2,
+            lateral_error=0.25,
+            far_lateral_error=0.35,
+            latency_ms=170.0,
+            dt=0.033,
+        )
+        assert out_170.wheel_pct == pytest.approx(out_0.wheel_pct)
+
+        # 2. Corner Inner-Edge anti-swing-out hold suppresses opposite swing when approaching near center
+        ctrl.reset_derivative()
+        out_swing = ctrl.compute(
+            near_slope=0.0,
+            far_slope=0.45,
+            curvature_delta=0.45,
+            cross_track_error_m=-0.12,
+            speed_mps=1.2,
+            lateral_error=-0.22,
+            far_lateral_error=0.55,
+            dt=0.033,
+        )
+        # Opposite left swing is capped instead of violently swinging wide left (wheel stays >= 40%)
+        assert out_swing.wheel_pct >= 40.0
+
+        # Inner-apex protection: if already hugging inside edge (-0.45), cap extra inward pull
+        ctrl.reset_derivative()
+        out_apex = ctrl.compute(
+            near_slope=0.35,
+            far_slope=0.55,
+            curvature_delta=0.20,
+            cross_track_error_m=-0.25,
+            speed_mps=1.2,
+            lateral_error=-0.45,
+            far_lateral_error=0.60,
+            dt=0.033,
+        )
+        assert out_apex.wheel_pct <= settings.WHEEL_PERCENT_CENTER + (
+            settings.INNER_EDGE_APEX_OUTER_CAP_NORM * settings.WHEEL_PERCENT_CENTER
+        ) + 5.0
+
+        # 3. AdaptiveSpeedController anti_stall_floor NEVER activates on blind HOLD (lane_detected=False)
+        spd_ctrl = AdaptiveSpeedController()
+        blind_spd, _, _ = spd_ctrl.compute_preview_speed(
+            near_error=0.0,
+            far_error=0.0,
+            bend_metric=0.6,
+            steering_ratio=1.0,
+            confidence=0.80,
+            dt=0.033,
+            lane_detected=False,
+            using_turn_memory=False,
+            missed_time_sec=0.50,
+        )
+        assert blind_spd == pytest.approx(0.0)
+
+        # Trusted detected frame at full steering lock keeps forward torque via anti-stall floor
+        spd_ctrl.reset()
+        trusted_spd, _, _ = spd_ctrl.compute_preview_speed(
+            near_error=0.35,
+            far_error=0.50,
+            bend_metric=0.7,
+            steering_ratio=1.0,
+            confidence=0.85,
+            dt=0.033,
+            lane_detected=True,
+            using_turn_memory=False,
+        )
+        assert trusted_spd >= settings.DEFAULT_MIN_CURVE_SPEED_PCT * settings.ANTI_STALL_FLOOR_RATIO - 1.0

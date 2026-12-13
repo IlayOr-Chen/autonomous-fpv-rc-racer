@@ -41,17 +41,36 @@ class RoadBoundaryObserver:
         input: pre (PreprocessOutput), frame_width (int), camera_center_offset_pct (float)
         output: RoadBoundaryObservation with wall side, margin, front_wall_distance_norm, open_corridor_bias, and drivable_corridor_mask
         """
-        marking_mask = (
+        marking_full = (
             pre.border_marking_mask
             if pre.border_marking_mask is not None
             else pre.marking_mask
         )
-        road_mask = pre.road_mask
-        roi_h, roi_w = marking_mask.shape[:2]
-        if roi_h <= 1 or roi_w <= 1:
+        road_full = pre.road_mask
+        full_h, full_w = marking_full.shape[:2]
+        if full_h <= 1 or full_w <= 1:
             return RoadBoundaryObservation()
 
-        full_open_mask = np.full((roi_h, roi_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
+        full_open_mask = np.full((full_h, full_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
+        # Run coarse solid-wall segmentation & occlusion at canonical 320px scale for 4x speedup
+        # while returning drivable_corridor_mask at exact full ROI resolution for 640px dash extraction
+        stride = (
+            settings.VISION_DEBUG_STRIDE
+            if full_w > int(settings.VISION_REF_WIDTH_PX)
+            else 1
+        )
+        if stride > 1:
+            marking_mask = marking_full[::stride, ::stride]
+            road_mask = road_full[::stride, ::stride]
+            eff_scale_x = pre.scale_x * (float(full_w) / float(max(1, marking_mask.shape[1])))
+            eff_scale_y = pre.scale_y * (float(full_h) / float(max(1, marking_mask.shape[0])))
+        else:
+            marking_mask = marking_full
+            road_mask = road_full
+            eff_scale_x = pre.scale_x
+            eff_scale_y = pre.scale_y
+
+        roi_h, roi_w = marking_mask.shape[:2]
         active_top_y = int(round(float(roi_h) * settings.FAR_FIELD_IGNORE_TOP_RATIO))
         active_h = max(1, roi_h - active_top_y)
         active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
@@ -83,10 +102,17 @@ class RoadBoundaryObserver:
         best_candidate: Optional[Tuple[float, str, float, float, float]] = None
         left_border_x_norm: Optional[float] = None
         right_border_x_norm: Optional[float] = None
+        left_border_points: List[Tuple[int, int]] = []
+        right_border_points: List[Tuple[int, int]] = []
         all_polylines: List[List[Tuple[int, int]]] = []
         # Store (p_near, p_far, angle_rad, side) for collinear broken-border bridging
         wall_segments: List[Tuple[Tuple[float, float], Tuple[float, float], float, str]] = []
         asymmetric_fragments: List[Tuple[int, int, int, int, np.ndarray, str, Tuple[float, float], Tuple[float, float], float]] = []
+
+        w_scale = max(1.0, float(roi_w) / settings.VISION_REF_WIDTH_PX)
+        area_scale = w_scale * w_scale
+        min_boundary_area = int(round(float(settings.BOUNDARY_MIN_AREA_PX) * area_scale))
+        min_horiz_wall_area = int(round(float(settings.BOUNDARY_HORIZ_WALL_MIN_AREA_PX) * area_scale))
 
         for cid in range(1, num_labels):
             bx = int(stats[cid, cv2.CC_STAT_LEFT])
@@ -103,9 +129,9 @@ class RoadBoundaryObserver:
             is_thin_horiz_wall = (
                 w_ratio >= settings.BOUNDARY_HORIZ_WALL_MIN_WIDTH_RATIO
                 and float(bw) >= float(max(1, bh)) * settings.BOUNDARY_HORIZ_WALL_MIN_ASPECT
-                and area >= settings.BOUNDARY_HORIZ_WALL_MIN_AREA_PX
+                and area >= min_horiz_wall_area
             )
-            if area < settings.BOUNDARY_MIN_AREA_PX and not is_thin_horiz_wall:
+            if area < min_boundary_area and not is_thin_horiz_wall:
                 continue
 
             by = by_rel + active_top_y
@@ -147,8 +173,17 @@ class RoadBoundaryObserver:
                     else settings.BOUNDARY_SIDE_RIGHT
                 )
 
-            # Select continuous solid-border components (including thin foreshortened horizontal corner walls)
-            is_solid = (
+            # Select continuous solid-border components (never misclassify a tall foreground center dash
+            # flanked symmetrically by road on both sides as an opaque outer border wall!)
+            is_foreground_center_dash = (
+                not is_thin_horiz_wall
+                and w_ratio <= settings.BOUNDARY_CENTER_DASH_MAX_W_RATIO
+                and h_ratio <= settings.BOUNDARY_CENTER_DASH_MAX_H_RATIO
+                and area_ratio <= settings.DASH_MAX_AREA_RATIO
+                and min(left_road, right_road) >= settings.BOUNDARY_CENTER_DASH_MIN_FLANK_ROAD
+                and flank_asym < settings.BOUNDARY_FLANK_ASYMMETRY_MIN
+            )
+            is_solid = (not is_foreground_center_dash) and (
                 is_thin_horiz_wall
                 or w_ratio > settings.DASH_MAX_WIDTH_RATIO
                 or h_ratio > settings.DASH_MAX_HEIGHT_RATIO
@@ -177,8 +212,8 @@ class RoadBoundaryObserver:
 
             full_pts: List[Tuple[int, int]] = [
                 (
-                    int(round(float(np.clip(px * pre.scale_x, 0.0, float(frame_width - 1))))),
-                    int(round(float(pre.roi_y_start) + py * pre.scale_y)),
+                    int(round(float(np.clip(px * eff_scale_x, 0.0, float(frame_width - 1))))),
+                    int(round(float(pre.roi_y_start) + py * eff_scale_y)),
                 )
                 for (px, py) in work_pts
             ]
@@ -190,10 +225,12 @@ class RoadBoundaryObserver:
                 margin = max(0.0, min(1.0, -x_norm))
                 if left_border_x_norm is None or x_norm > left_border_x_norm:
                     left_border_x_norm = x_norm
+                    left_border_points = full_pts
             elif side == settings.BOUNDARY_SIDE_RIGHT:
                 margin = max(0.0, min(1.0, x_norm))
                 if right_border_x_norm is None or x_norm < right_border_x_norm:
                     right_border_x_norm = x_norm
+                    right_border_points = full_pts
             else:
                 margin = max(0.0, min(1.0, abs(x_norm)))
 
@@ -223,6 +260,12 @@ class RoadBoundaryObserver:
             solid_wall_mask=solid_wall_mask,
             cal_center_work=cal_center_work,
         )
+        if drivable_mask.shape[:2] != (full_h, full_w):
+            drivable_mask = cv2.resize(
+                drivable_mask,
+                (full_w, full_h),
+                interpolation=cv2.INTER_NEAREST,
+            )
 
         margin, side, x_norm, slope_rad, _ = best_candidate
         return RoadBoundaryObservation(
@@ -237,6 +280,8 @@ class RoadBoundaryObserver:
             open_corridor_bias=open_bias,
             left_border_x_norm=left_border_x_norm,
             right_border_x_norm=right_border_x_norm,
+            left_border_points=left_border_points,
+            right_border_points=right_border_points,
         )
 
     @staticmethod
@@ -303,12 +348,13 @@ class RoadBoundaryObserver:
                     if f_idx >= 0:
                         fbx, fy0, fx1, fy1, fsub, _, _, _, _ = asymmetric_fragments[f_idx]
                         solid_wall_mask[fy0:fy1, fbx:fx1][fsub] = settings.BINARY_MASK_MAX_VAL
+                w_scale = max(1, int(round(float(roi_w) / settings.VISION_REF_WIDTH_PX)))
                 cv2.line(
                     solid_wall_mask,
                     (int(round(ep_a[0])), int(round(ep_a[1]))),
                     (int(round(ep_b[0])), int(round(ep_b[1]))),
                     settings.BINARY_MASK_MAX_VAL,
-                    settings.BOUNDARY_COLLINEAR_LINK_THICKNESS_PX,
+                    settings.BOUNDARY_COLLINEAR_LINK_THICKNESS_PX * w_scale,
                 )
                 bridged = True
         return bridged
@@ -332,25 +378,54 @@ class RoadBoundaryObserver:
         blocked_from_bottom = np.maximum.accumulate(wall_bool[::-1, :], axis=0)[::-1, :]
         ray_visible = ~blocked_from_bottom
 
-        # 2. Bumper-anchored flood-fill connectivity: blocks lateral outside regions behind angled walls
-        free_u8 = (~wall_bool).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
-        num_cc, cc_labels = cv2.connectedComponents(
-            free_u8,
-            connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
+        # 2. Bumper-anchored flood-fill connectivity at half scale for 3x faster 640px occlusion mask
+        small_w = max(
+            settings.ROAD_MASK_MIN_DOWNSCALE_W,
+            min(int(settings.VISION_REF_WIDTH_PX), roi_w),
         )
-        anchor_y0 = max(0, roi_h - max(2, int(round(float(roi_h) * settings.WALL_BUMPER_ANCHOR_Y_RATIO))))
-        anchor_half_w = max(2, int(round(float(roi_w) * settings.WALL_BUMPER_ANCHOR_X_HALF_RATIO)))
-        ax0 = max(0, int(round(cal_center_work)) - anchor_half_w)
-        ax1 = min(roi_w, int(round(cal_center_work)) + anchor_half_w)
-
-        anchor_patch = cc_labels[anchor_y0:roi_h, ax0:ax1]
-        nonzero_labels = anchor_patch[anchor_patch > 0]
-        if num_cc > 1 and nonzero_labels.size > 0:
-            # Pick the dominant connected region touching the bumper anchor via O(N) bincount
-            bumper_cid = int(np.argmax(np.bincount(nonzero_labels)))
-            visible_bool = ray_visible & (cc_labels == bumper_cid)
+        if small_w < roi_w:
+            small_h = max(
+                settings.ROAD_MASK_MIN_DOWNSCALE_H,
+                int(round(float(roi_h) * float(small_w) / float(max(1, roi_w)))),
+            )
+            free_u8 = cv2.resize(
+                (~wall_bool).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL,
+                (small_w, small_h),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            scale_c = float(small_w) / float(max(1, roi_w))
+            num_cc, cc_labels = cv2.connectedComponents(
+                free_u8, connectivity=settings.WALL_FLOOD_CONNECTIVITY
+            )
+            anchor_y0 = max(0, small_h - max(2, int(round(float(small_h) * settings.WALL_BUMPER_ANCHOR_Y_RATIO))))
+            anchor_half_w = max(2, int(round(float(small_w) * settings.WALL_BUMPER_ANCHOR_X_HALF_RATIO)))
+            ax0 = max(0, int(round(cal_center_work * scale_c)) - anchor_half_w)
+            ax1 = min(small_w, int(round(cal_center_work * scale_c)) + anchor_half_w)
+            anchor_patch = cc_labels[anchor_y0:small_h, ax0:ax1]
+            nonzero_labels = anchor_patch[anchor_patch > 0]
+            if num_cc > 1 and nonzero_labels.size > 0:
+                bumper_cid = int(np.argmax(np.bincount(nonzero_labels)))
+                bumper_small = (cc_labels == bumper_cid).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+                bumper_full = cv2.resize(bumper_small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST) > 0
+                visible_bool = ray_visible & bumper_full
+            else:
+                visible_bool = ray_visible
         else:
-            visible_bool = ray_visible
+            free_u8 = (~wall_bool).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+            num_cc, cc_labels = cv2.connectedComponents(
+                free_u8, connectivity=settings.WALL_FLOOD_CONNECTIVITY
+            )
+            anchor_y0 = max(0, roi_h - max(2, int(round(float(roi_h) * settings.WALL_BUMPER_ANCHOR_Y_RATIO))))
+            anchor_half_w = max(2, int(round(float(roi_w) * settings.WALL_BUMPER_ANCHOR_X_HALF_RATIO)))
+            ax0 = max(0, int(round(cal_center_work)) - anchor_half_w)
+            ax1 = min(roi_w, int(round(cal_center_work)) + anchor_half_w)
+            anchor_patch = cc_labels[anchor_y0:roi_h, ax0:ax1]
+            nonzero_labels = anchor_patch[anchor_patch > 0]
+            if num_cc > 1 and nonzero_labels.size > 0:
+                bumper_cid = int(np.argmax(np.bincount(nonzero_labels)))
+                visible_bool = ray_visible & (cc_labels == bumper_cid)
+            else:
+                visible_bool = ray_visible
 
         drivable_mask = visible_bool.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
