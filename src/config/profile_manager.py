@@ -44,7 +44,7 @@ class TunableProfile:
         invert_steering (bool): Invert hardware UDP left/right steering byte direction.
     """
 
-    roi_top_ratio: float = settings.DEFAULT_ROI_TOP_RATIO
+    roi_top_ratio: float = settings.DEFAULT_PROFILE_ROI_TOP_RATIO
     real_car_roi_top_ratio: float = settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO
     adaptive_block_size: int = settings.DEFAULT_ADAPTIVE_BLOCK_SIZE
     adaptive_c_offset: float = settings.DEFAULT_ADAPTIVE_C_OFFSET
@@ -59,16 +59,16 @@ class TunableProfile:
     stanley_heading_gain: float = settings.DEFAULT_STANLEY_HEADING_GAIN
     stanley_cte_gain: float = settings.DEFAULT_STANLEY_CTE_GAIN
     pure_pursuit_gain: float = settings.DEFAULT_PURE_PURSUIT_GAIN
-    steering_trim: int = settings.DEFAULT_STEERING_TRIM
-    steering_max_range: int = settings.DEFAULT_STEERING_MAX_RANGE
+    steering_trim: int = settings.DEFAULT_PROFILE_STEERING_TRIM
+    steering_max_range: int = settings.DEFAULT_PROFILE_STEERING_MAX_RANGE
     steering_normal_left: int = settings.DEFAULT_STEERING_NORMAL_LEFT
     steering_normal_right: int = settings.DEFAULT_STEERING_NORMAL_RIGHT
     steering_max_left: int = settings.DEFAULT_STEERING_MAX_LEFT
     steering_max_right: int = settings.DEFAULT_STEERING_MAX_RIGHT
     steering_knee_threshold: float = settings.DEFAULT_STEERING_KNEE_THRESHOLD
-    throttle_min_move_fwd: int = settings.THROTTLE_BYTE_MIN_FWD
+    throttle_min_move_fwd: int = settings.DEFAULT_PROFILE_THROTTLE_MIN_FWD
     throttle_max_fwd: int = settings.THROTTLE_BYTE_MAX_FWD
-    throttle_min_move_rev: int = settings.THROTTLE_BYTE_MIN_REV
+    throttle_min_move_rev: int = settings.DEFAULT_PROFILE_THROTTLE_MIN_REV
     camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT
     invert_steering: bool = settings.DEFAULT_INVERT_STEERING
     system_latency_ms: float = settings.DEFAULT_SYSTEM_LATENCY_MS

@@ -73,13 +73,19 @@ MIN_STEERING_MAX_RANGE: int = 32
 MAX_STEERING_MAX_RANGE: int = 127
 # Asymmetric two-stage "knee" hardware steering calibration (balanced defaults, field-tunable via track_setup.py)
 DEFAULT_STEERING_NORMAL_LEFT: int = 64
-DEFAULT_STEERING_NORMAL_RIGHT: int = 61
+DEFAULT_STEERING_NORMAL_RIGHT: int = 64
 DEFAULT_STEERING_MAX_LEFT: int = 127
-DEFAULT_STEERING_MAX_RIGHT: int = 96
+DEFAULT_STEERING_MAX_RIGHT: int = 115
 DEFAULT_STEERING_KNEE_THRESHOLD: float = 0.90
 MIN_STEERING_KNEE_THRESHOLD: float = 0.50
 MAX_STEERING_KNEE_THRESHOLD: float = 0.99
 DEFAULT_INVERT_STEERING: bool = False
+# Field-calibrated profile defaults (saved by scripts/track_setup.py on physical mini-RC car)
+DEFAULT_PROFILE_ROI_TOP_RATIO: float = 0.583
+DEFAULT_PROFILE_STEERING_TRIM: int = -8
+DEFAULT_PROFILE_STEERING_MAX_RANGE: int = 95
+DEFAULT_PROFILE_THROTTLE_MIN_FWD: int = 0x85   # 133 = measured forward motor breakaway floor
+DEFAULT_PROFILE_THROTTLE_MIN_REV: int = 0x7B   # 123 = measured reverse motor breakaway floor
 THROTTLE_BYTE_STOP: int = 0x80        # 128 = stop (<0.25 s fast neutral braking)
 THROTTLE_BYTE_MIN_FWD: int = 0x8E     # 142 (0x80 + 14) = calibrated forward motor floor preventing corner stall
 THROTTLE_BYTE_MAX_FWD: int = 0xA6     # 166 (0x80 + 38) = traction-safe indoor forward ceiling preventing spinout
@@ -626,7 +632,7 @@ TURN_MEMORY_EXEC_SPEED_FACTOR: float = 0.88
 
 # System Latency Compensation (separate real-car vs simulator defaults)
 DEFAULT_SYSTEM_LATENCY_MS: float = 0.0
-DEFAULT_REAL_CAR_LATENCY_MS: float = 170.0
+DEFAULT_REAL_CAR_LATENCY_MS: float = 110.0  # 44.5 ms measured RTSP pipeline + ~65.5 ms actuator/UDP margin
 DEFAULT_SIM_LATENCY_MS: float = 0.0
 MIN_SYSTEM_LATENCY_MS: float = 0.0
 MAX_SYSTEM_LATENCY_MS: float = 300.0
@@ -646,13 +652,13 @@ STRAIGHT_DROPOUT_GRACE_FRAMES: int = 3
 STRAIGHT_DROPOUT_MAX_SLOPE_RAD: float = 0.20
 STRAIGHT_DROPOUT_DAMPING_FACTOR: float = 0.50
 # Unified Image-Space Normalized PD + Feedforward Steering Core & Inner-Edge Protection
-CORE_PD_KP: float = 0.560
+CORE_PD_KP: float = 0.660
 CORE_PD_KD: float = 0.080
 CORE_PD_KF: float = 0.140
 CORE_PD_LAT_ERR_WEIGHT: float = 0.65
 CORE_PD_NEAR_ERR_WEIGHT: float = 0.35
 CORE_PD_STEER_GAIN: float = 2.60
-CORE_PD_SLOPE_GAIN: float = 0.28
+CORE_PD_SLOPE_GAIN: float = 0.21
 CORE_PD_SPEED_KF_MIN_SCALE: float = 0.55
 CORE_PD_SPEED_KF_MAX_SCALE: float = 1.25
 CORE_PD_SPEED_REF_MPS: float = 2.0
@@ -769,7 +775,7 @@ SPEED_SLOPE_RATE_WEIGHT: float = 0.12
 SPEED_SLOPE_RATE_NORMALIZER: float = 3.0
 LOW_CONFIDENCE_SPEED_FACTOR: float = 0.75
 LOST_LANE_SPEED_PCT: float = 0.0
-MANUAL_STEER_STEP_PCT: float = 42.0
+MANUAL_STEER_STEP_PCT: float = 50.0
 MANUAL_DRIVE_SPEED_PCT: float = 60.0
 MANUAL_REVERSE_SPEED_PCT: float = -78.0
 
@@ -885,22 +891,22 @@ SIM_CAR_MAX_STEER_RAD: float = 0.74
 SIM_CAR_ACCEL_RESPONSE: float = 6.5
 SIM_CAR_STEER_RESPONSE: float = 16.0
 
-# Real physical mini WiFi RC car chassis dimensions & piecewise speed curve
-REAL_CAR_WHEELBASE_M: float = 0.044
+# Real physical mini WiFi RC car measured chassis dimensions & piecewise speed curve
+REAL_CAR_WHEELBASE_M: float = 0.040
 MIN_REAL_WHEELBASE_M: float = 0.020
 MAX_REAL_WHEELBASE_M: float = 0.300
-REAL_CAR_MAX_STEER_DEG: float = 18.7
+REAL_CAR_MAX_STEER_DEG: float = 17.8
 REAL_CAR_MAX_STEER_RAD: float = math.radians(REAL_CAR_MAX_STEER_DEG)
-REAL_CAMERA_HEIGHT_M: float = 0.032
-REAL_TRACK_LANE_WIDTH_M: float = 0.050
-REAL_CAR_MAX_SPEED_MPS: float = 0.47
-REAL_CAR_MAX_REVERSE_MPS: float = 0.30
+REAL_CAMERA_HEIGHT_M: float = 0.030
+REAL_TRACK_LANE_WIDTH_M: float = 0.100
+REAL_CAR_MAX_SPEED_MPS: float = 0.68
+REAL_CAR_MAX_REVERSE_MPS: float = 0.38
 REAL_CAR_SPEED_CURVE_POINTS: Tuple[Tuple[float, float], ...] = (
     (0.0, 0.0),
     (5.0, 0.0),
-    (25.0, 0.16),
-    (58.0, 0.37),
-    (100.0, 0.47),
+    (30.0, 0.27),
+    (60.0, 0.50),
+    (100.0, 0.68),
 )
 
 # Virtual FPV low-mounted wide-angle camera parameters (matched to 1.05 m metric lane)

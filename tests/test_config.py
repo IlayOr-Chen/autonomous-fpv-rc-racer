@@ -223,24 +223,28 @@ class TestTunableProfileAndManager:
         real = settings.REAL_CHASSIS_PROFILE
         sim = settings.SIM_CHASSIS_PROFILE
 
-        assert real.wheelbase_m == pytest.approx(0.044)
-        assert real.max_steer_rad == pytest.approx(math.radians(18.7))
-        assert real.camera_height_m == pytest.approx(0.032)
-        assert real.lane_width_m == pytest.approx(0.050)
+        assert real.wheelbase_m == pytest.approx(0.040)
+        assert real.max_steer_rad == pytest.approx(math.radians(17.8))
+        assert real.camera_height_m == pytest.approx(0.030)
+        assert real.lane_width_m == pytest.approx(0.100)
         assert sim.wheelbase_m == pytest.approx(0.24)
         assert sim.max_speed_mps == pytest.approx(2.4)
 
-        # Piecewise nonlinear real-car speed mapping
+        # Piecewise nonlinear real-car speed mapping anchored at measured (30%, 0.27 m/s)
         assert real.speed_pct_to_mps(0.0) == pytest.approx(0.0)
         assert real.speed_pct_to_mps(5.0) == pytest.approx(0.0)
-        assert real.speed_pct_to_mps(25.0) == pytest.approx(0.16)
-        assert real.speed_pct_to_mps(58.0) == pytest.approx(0.37)
-        assert real.speed_pct_to_mps(100.0) == pytest.approx(0.47)
+        assert real.speed_pct_to_mps(30.0) == pytest.approx(0.27)
+        assert real.speed_pct_to_mps(60.0) == pytest.approx(0.50)
+        assert real.speed_pct_to_mps(100.0) == pytest.approx(0.68)
         # Real speed at 30% is dramatically slower than simulator speed at 30%
-        assert real.speed_pct_to_mps(30.0) < sim.speed_pct_to_mps(30.0) * 0.35
+        assert real.speed_pct_to_mps(30.0) < sim.speed_pct_to_mps(30.0) * 0.45
 
-        # Real-car default speed envelope in TunableProfile
+        # Real-car default speed envelope, latency, and balanced right lock in TunableProfile
         prof = TunableProfile()
+        assert prof.real_wheelbase_m == pytest.approx(0.040)
+        assert prof.real_car_latency_ms == pytest.approx(110.0)
+        assert prof.steering_normal_right == 64
+        assert prof.steering_max_right == 115
         assert prof.real_max_straight_speed_pct == pytest.approx(30.0)
         assert prof.real_target_cruise_speed_pct == pytest.approx(28.0)
         assert prof.real_min_curve_speed_pct == pytest.approx(16.0)

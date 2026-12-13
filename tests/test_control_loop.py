@@ -542,7 +542,7 @@ class TestAutopilotController:
             manual_input=ManualInputState(forward=True, left=True),
         )
         assert cmd_fl.mode == settings.MODE_MANUAL
-        assert cmd_fl.wheel_pct < 50.0
+        assert cmd_fl.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MIN)
         assert cmd_fl.speed_pct == pytest.approx(settings.MANUAL_DRIVE_SPEED_PCT)
         assert cmd_fl.allow_reverse is False
 
@@ -551,7 +551,7 @@ class TestAutopilotController:
             dt=0.033,
             manual_input=ManualInputState(backward=True, right=True),
         )
-        assert cmd_br.wheel_pct > 50.0
+        assert cmd_br.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
         assert cmd_br.speed_pct == pytest.approx(settings.MANUAL_REVERSE_SPEED_PCT)
         assert cmd_br.allow_reverse is True
 
@@ -2054,7 +2054,8 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         sim_pose = sim_comp.predict_pose()
         real_pose = real_comp.predict_pose()
         assert real_pose.x_fwd_m > 0.0
-        assert sim_pose.x_fwd_m / max(1e-6, real_pose.x_fwd_m) >= 3.0
+        # Real mini-RC at 30% (0.27 m/s measured) travels ~2.67x less than simulator (0.72 m/s)
+        assert sim_pose.x_fwd_m / max(1e-6, real_pose.x_fwd_m) >= 2.4
 
         # Autopilot switches cleanly to REAL_CHASSIS_PROFILE and real-car grip-safe speeds when is_live_rc=True
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
