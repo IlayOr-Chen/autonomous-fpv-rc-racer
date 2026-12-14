@@ -57,13 +57,13 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.00 s** | **0.144 m** | **0** | **88.8** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.00 s** | **0.149 m** | **0** | **88.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **25.23 s** | **0.062 m** | **0** | **86.5** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.70 s** | **0.144 m** | **0** | **90.3** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.53 s** | **0.147 m** | **0** | **87.9** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **22.03 s** | **0.067 m** | **0** | **90.3** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.20 s** | **0.136 m** | **0** | **29.6** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.70 s** | **0.173 m** | **0** | **95.7** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.70 s** | **0.183 m** | **0** | **86.4** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.40 s** | **0.178 m** | **0** | **93.1** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.30 s** | **0.169 m** | **0** | **92.8** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.13 s** | **0.185 m** | **0** | **94.3** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.13 s** | **0.174 m** | **0** | **92.6** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.03 s** | **0.170 m** | **0** | **33.1** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS**
 - **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races)
@@ -85,7 +85,8 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 - **Live `1280x720` End-to-End Loop + Pluggable Zero-Buffer RTSP Capture**: Decoupled `AutonomousEngineLoop` + process-isolated `IsolatedStreamGrabber` with lock-free `SharedMemory` double-buffer seqlock and pluggable single-threaded RTSP backends (`rtsp_backend`: `"auto"` → `PYAV-UDP` with `thread_count=1`, `FFMPEG-UDP` pipe, or hardened `CV-UDP` with `buffer_size;262144|probesize;32|analyzeduration;0|reorder_queue_size;0|max_delay;0`) + `scripts/track_setup.py --stopwatch` glass-to-glass calibration eliminates multi-threaded H.264 buffering, `2.76 MB/frame` Windows pipe pickling, and GUI BGR→RGB copies (**`0.058 ms`** manual UDP dispatch; **`7.63 ms` (`131.1 FPS`)** full Vision on `3,083` `1280×720` recording frames: `pre 4.14 ms` + `bnd 1.96 ms` + `trk+slp 1.53 ms`, `auto 0.18 ms`, vectorized `hud_render 4.08 ms`).
 - **Dec 13 Live Track Border & Polarity Forensics (`recordings/original_20261213_*.mp4`, 3,083 frames)**: Fixing the horizontal spine `y`-scramble bug, adding smooth-arc/zigzag-reversal + inner-road geometry validation & adaptive temporal gating, and widening shaded-mat polarity tail sampling cut weird borders by **-46.1%** (`749 → 404`, eliminating jagged orange zigzags & shaded white-mat polarity flips on `f=17`/`f=32`), cut phantom border jumps by **-48.9%** (`45 → 23`), and kept `far_only` false locks near zero while separating `near_dashed_points` from `far_preview_points`.
-- **Apex-Hugging Cornering & Gentle Exit Speed Ramp**: Slight inside-apex hugging (`APEX_HUG_OFFSET_RATIO = 0.10` Live RC / `0.025` Sim) strictly bounded away from inner borders (`APEX_HUG_MIN_INNER_WALL_MARGIN = 0.48`) + smooth exit return to `0.0` + rate-limited corner-exit acceleration (`CORNER_EXIT_ACCEL_PCT_PER_SEC = 30.0 %/s` Live RC / `62.0 %/s` Sim over `1.25 s`) prevents sudden corner-exit jerks.
+- **Dec 14 Hairpin Recording Forensics (`recordings/original_20261214_154419.mp4`, 1,067 frames), Curved Polyline Borders & Colored Mats (Pink Track #4)**: Replacing straight-line border rejection with row-by-row curved `x(y)` tracing + 2nd-order quadratic smoothness validation, widening foreground road closing (`15×11`), adding circular `(H, S, V)` colored-mat reference-patch isolation + off-center collinear glare bridging + strict corridor lateral gating boosted dual-border coverage from `78.4% → 90.4%` (+12.0%), near-dash lock from `83.3% → 95.1%` (+11.8%), and cut low-confidence frames from `0.7% → 0.0%` at **`5.84 ms` (`171.2 FPS`)** while recovering both tight hairpin failure frames (`f=355`, `f=1066`: `3–4` dashes locked, `Conf=0.83`, `Wheel=100.0%`).
+- **Separated Horizons & Bounded Dual-Border Lane Width**: `sim_roi_top_ratio` (`0.52`) is strictly decoupled from `real_roi_top_ratio` (`0.583`, written by `scripts/track_setup.py --horizon`), dynamic lane-width EMA updates strictly within `[0.65×, 1.50×]` only when BOTH solid borders are visible, and turn-commitment now releases immediately whenever the inside solid border closes within `APEX_HUG_HARD_INNER_WALL_MARGIN` (`0.28`).
 
 ---
 
@@ -93,7 +94,7 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Parameter | Calibrated Value | Engineering Rationale |
 | :--- | :---: | :--- |
-| `roi_top_ratio` / `NEAR_PID_ZONE_RATIO` | `0.583` / `0.54` | Field-calibrated cutoff (`y = 279 px` on `478 px` frames; `0.61` on Live RC) excluding classroom clutter and restricting valid dashed tracking strictly to the lower 54% Near-PID zone. |
+| `sim_roi_top_ratio` / `real_roi_top_ratio` / `NEAR_PID_ZONE_RATIO` | `0.52` / `0.583` / `0.54` | Strictly separated horizons: simulator keeps full lookahead (`0.52`) while `track_setup.py --horizon` writes only `real_roi_top_ratio` (`0.583`, `y = 279 px / 478 px`); valid dashed tracking is gated to the lower 54% Near-PID zone. |
 | `VISION_WORKING_WIDTH_PX` / `ROAD_SURFACE_NEUTRAL_SAT_MAX` | `640` / `48.0` | Full `640px` shadow-immune local `cv2.boxFilter` background subtraction (`11.8–12.3 ms` on 720p) + polarity-aware `(L, S)` track-only mat isolation (erasing warm floor/clutter while preserving bright white glare & table shadows). |
 | `polarity_mode` | `AUTO` | Automatically switches between `DARK_LINES_ON_LIGHT_ROAD` and `LIGHT_LINES_ON_DARK_ROAD` with hysteresis. |
 | `real_target_cruise_speed_pct` / `real_max_straight_speed_pct` | `35.0%` / `48.0%` | Recommended Live RC default envelope (`20%` min curve / `28%` corner cap) directly scalable upward/downward via the single Master **`DRIVE SPEED`** slider in BOTH **Manual** and **Live RC Autonomous** modes. |

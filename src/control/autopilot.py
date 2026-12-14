@@ -1116,9 +1116,20 @@ class AutopilotController:
         else:
             self._commit_opposite_streak = 0
 
-        # 1. Detect sharp corner entry ONLY on trusted frames when not already past the inside apex
+        # 1. Detect sharp corner entry ONLY on trusted frames when not already close to the inside wall
+        right_inner_close = (
+            vision.boundary_visible
+            and vision.boundary.right_border_x_norm is not None
+            and vision.boundary.right_border_x_norm <= settings.APEX_HUG_HARD_INNER_WALL_MARGIN
+        )
+        left_inner_close = (
+            vision.boundary_visible
+            and vision.boundary.left_border_x_norm is not None
+            and (-vision.boundary.left_border_x_norm) <= settings.APEX_HUG_HARD_INNER_WALL_MARGIN
+        )
         sharp_right = (
             trusted_frame
+            and not right_inner_close
             and vision.e_near > -settings.TURN_COMMIT_MAX_INSIDE_ERR
             and (
                 near_slp >= settings.TURN_COMMIT_SLOPE_RAD
@@ -1130,6 +1141,7 @@ class AutopilotController:
         )
         sharp_left = (
             trusted_frame
+            and not left_inner_close
             and vision.e_near < settings.TURN_COMMIT_MAX_INSIDE_ERR
             and (
                 near_slp <= -settings.TURN_COMMIT_SLOPE_RAD
@@ -1167,8 +1179,12 @@ class AutopilotController:
                 and (vision.e_near * float(self._committed_turn_dir))
                 <= -settings.TURN_MEMORY_EXIT_MAX_LATERAL
             )
-            if overshot_inside:
-                # Car already rotated past apex (center line is now on the outside) -> yield to closed-loop centering
+            inner_wall_close = (
+                (self._committed_turn_dir > 0 and right_inner_close)
+                or (self._committed_turn_dir < 0 and left_inner_close)
+            )
+            if overshot_inside or inner_wall_close:
+                # Car already rotated past apex or closed onto inner solid border -> yield to closed-loop centering
                 self._committed_turn_dir = 0
                 self._turn_commit_frames = 0
                 self._turn_clear_streak = 0

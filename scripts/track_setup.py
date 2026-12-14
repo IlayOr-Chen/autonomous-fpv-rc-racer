@@ -160,9 +160,14 @@ class TrackSetupWizard:
         )
         if not dry_run:
             profile = ProfileManager.load(self._profile_path)
-            profile.roi_top_ratio = result.roi_horizon_ratio
+            # Persist strictly to real-car horizon fields so calibrating a physical camera never blinds simulator
+            profile.real_roi_top_ratio = result.roi_horizon_ratio
+            profile.real_car_roi_top_ratio = result.roi_horizon_ratio
             ProfileManager.save(profile, self._profile_path)
-            print(f"  -> Saved roi_top_ratio={profile.roi_top_ratio:.3f} to {self._profile_path}")
+            print(
+                f"  -> Saved real_roi_top_ratio={profile.real_roi_top_ratio:.3f} "
+                f"(sim_roi_top_ratio={profile.sim_roi_top_ratio:.3f} preserved) to {self._profile_path}"
+            )
         return result
 
     def run_hardware_calibration(self, rtsp_url: str = settings.DEFAULT_RTSP_URL) -> TunableProfile:

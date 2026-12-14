@@ -1,6 +1,8 @@
 {
-  "roi_top_ratio": 0.583,
-  "real_car_roi_top_ratio": 0.61,
+  "roi_top_ratio": 0.52,
+  "sim_roi_top_ratio": 0.52,
+  "real_roi_top_ratio": 0.583,
+  "real_car_roi_top_ratio": 0.583,
   "adaptive_block_size": 31,
   "adaptive_c_offset": 12.0,
   "polarity_mode": "AUTO",

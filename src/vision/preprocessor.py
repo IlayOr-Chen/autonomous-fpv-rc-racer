@@ -177,7 +177,10 @@ class ColorAgnosticPreprocessor:
         roi_clahe = roi_gray
 
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
-        road_sat, road_sat_mad = self._sample_road_saturation_stats(roi_hsv)
+        road_hue, road_sat, road_sat_mad = self._sample_road_color_stats(
+            roi_hsv=roi_hsv,
+            road_luma=road_luma,
+        )
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(
             roi_gray=roi_gray,
@@ -185,10 +188,16 @@ class ColorAgnosticPreprocessor:
             road_mad=road_mad,
             polarity=polarity,
             roi_hsv=roi_hsv,
+            road_hue=road_hue,
             road_sat=road_sat,
             road_sat_mad=road_sat_mad,
         )
-        sat_mask = self._compute_saturation_deviation_mask(roi_hsv, roi_gray, road_luma)
+        sat_mask = self._compute_saturation_deviation_mask(
+            roi_hsv=roi_hsv,
+            roi_gray=roi_gray,
+            road_luma=road_luma,
+            road_sat=road_sat,
+        )
         edge_mask = (
             self._compute_edge_mask(roi_gray)
             if compute_edges
@@ -271,27 +280,49 @@ class ColorAgnosticPreprocessor:
         bright_tail = max(0.0, high_p - median_luma)
         return (median_luma, mad, dark_tail, bright_tail)
 
-    def _sample_road_saturation_stats(
+    def _sample_road_color_stats(
         self,
         roi_hsv: Optional[np.ndarray],
-    ) -> tuple[Optional[float], float]:
-        """Estimate median HSV saturation and MAD of the road surface directly ahead of the bumper.
+        road_luma: float,
+    ) -> tuple[Optional[float], Optional[float], float]:
+        """Estimate circular median Hue, median Saturation, and Saturation MAD of the road surface ahead.
 
-        input: roi_hsv (Optional[np.ndarray]) HSV ROI image
-        output: tuple of (median_saturation_or_None, saturation_mad)
+        input: roi_hsv (Optional[np.ndarray]) HSV ROI image, road_luma (float) median road luminance
+        output: tuple of (circular_hue_or_None, median_saturation_or_None, saturation_mad)
         """
         if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
-            return (None, 0.0)
+            return (None, None, 0.0)
         sh, sw = roi_hsv.shape[:2]
         y0 = int(sh * settings.ROAD_PATCH_Y_START_RATIO)
         y1 = max(y0 + 1, int(sh * settings.ROAD_PATCH_Y_END_RATIO))
         x0 = int(sw * settings.ROAD_PATCH_X_START_RATIO)
         x1 = max(x0 + 1, int(sw * settings.ROAD_PATCH_X_END_RATIO))
-        sat_patch = roi_hsv[y0:y1, x0:x1, 1]
-        med_sat = self._fast_uint8_percentile(sat_patch.ravel(), settings.WHEEL_PERCENT_CENTER)
-        abs_dev = cv2.absdiff(sat_patch, int(round(med_sat)))
+        patch = roi_hsv[y0:y1, x0:x1]
+        v_patch = patch[:, :, 2]
+        s_patch = patch[:, :, 1]
+        h_patch = patch[:, :, 0]
+
+        # Exclude dark/bright lane strokes inside the sample patch so mat color stays pure
+        luma_ok = cv2.absdiff(v_patch, int(round(road_luma))) <= int(
+            round(settings.ROAD_SURFACE_BASE_TOLERANCE)
+        )
+        valid_s = s_patch[luma_ok]
+        valid_h = h_patch[luma_ok]
+        if valid_s.size < settings.MAT_VALIDATOR_MIN_SAMPLES:
+            valid_s = s_patch.ravel()
+            valid_h = h_patch.ravel()
+
+        med_sat = self._fast_uint8_percentile(valid_s, settings.WHEEL_PERCENT_CENTER)
+        abs_dev = cv2.absdiff(valid_s, int(round(med_sat)))
         sat_mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
-        return (med_sat, sat_mad)
+
+        # Circular mean hue handles pink/red wrapping cleanly across 179 <-> 0 in OpenCV HSV
+        period = float(settings.ROAD_SURFACE_HUE_PERIOD)
+        angles = valid_h.astype(np.float32) * (2.0 * float(np.pi) / period)
+        mean_sin = float(np.mean(np.sin(angles)))
+        mean_cos = float(np.mean(np.cos(angles)))
+        circ_hue = (float(np.arctan2(mean_sin, mean_cos)) * (period / (2.0 * float(np.pi)))) % period
+        return (circ_hue, med_sat, sat_mad)
 
     def _resolve_polarity(
         self,
@@ -369,12 +400,13 @@ class ColorAgnosticPreprocessor:
         road_mad: float,
         polarity: str = settings.POLARITY_DARK_ON_LIGHT,
         roi_hsv: Optional[np.ndarray] = None,
+        road_hue: Optional[float] = None,
         road_sat: Optional[float] = None,
         road_sat_mad: float = 0.0,
     ) -> np.ndarray:
-        """Isolate the connected track mat region via polarity-aware (luminance, saturation) similarity.
+        """Isolate the connected track mat region via background-color-agnostic (H, S, V) reference similarity.
 
-        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_sat (Optional[float]), road_sat_mad (float)
+        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_hue (Optional[float]), road_sat (Optional[float]), road_sat_mad (float)
         output: binary uint8 road mask (0 or 255) matching ROI shape, failing closed when off-mat
         """
         roi_h, roi_w = roi_gray.shape[:2]
@@ -431,8 +463,22 @@ class ColorAgnosticPreprocessor:
                 # while higher-saturation warm wood/beige floors are excluded cleanly.
                 in_surface = in_surface & (small_sat <= int(round(road_sat + sat_tol)))
             else:
+                # Saturated colored mats (e.g. Pink Track #4, blue, green): match circular Hue + Saturation
+                small_hue = cv2.resize(
+                    roi_hsv[:, :, 0],
+                    (small_w, small_h),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+                ref_hue = int(round(road_hue)) % settings.ROAD_SURFACE_HUE_PERIOD if road_hue is not None else 0
+                raw_dh = cv2.absdiff(small_hue, ref_hue)
+                circ_dh = np.minimum(raw_dh, settings.ROAD_SURFACE_HUE_PERIOD - raw_dh)
+                colored_sat_tol = max(sat_tol, settings.ROAD_SURFACE_COLORED_SAT_TOL)
                 sat_diff = cv2.absdiff(small_sat, int(round(road_sat)))
-                in_surface = in_surface & (sat_diff <= int(round(sat_tol)))
+                in_surface = (
+                    in_surface
+                    & (circ_dh <= settings.ROAD_SURFACE_COLORED_HUE_TOL)
+                    & (sat_diff <= int(round(colored_sat_tol)))
+                )
 
         surface_candidates = in_surface.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
@@ -506,14 +552,18 @@ class ColorAgnosticPreprocessor:
         roi_hsv: Optional[np.ndarray],
         roi_gray: np.ndarray,
         road_luma: float,
+        road_sat: Optional[float] = None,
     ) -> np.ndarray:
-        """Compute color-agnostic HSV saturation deviation mask excluding warm wood/beige floor hues.
+        """Compute color-agnostic HSV saturation deviation mask for colored ink on neutral mats only.
 
-        input: roi_hsv (Optional[np.ndarray] precomputed HSV ROI), roi_gray (np.ndarray blurred V-channel ROI), road_luma (float)
-        output: binary uint8 mask (0/255) highlighting high-saturation colored ink markings while rejecting warm floor hues
+        input: roi_hsv (Optional[np.ndarray] precomputed HSV ROI), roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), road_sat (Optional[float])
+        output: binary uint8 mask (0/255) highlighting high-saturation colored ink markings while rejecting warm floor hues and glare on colored mats
         """
         roi_h, roi_w = roi_gray.shape[:2]
         if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+        # On saturated colored mats (e.g. pink), low-saturation white glare must NOT trigger saturation markings
+        if road_sat is not None and road_sat > settings.ROAD_SURFACE_NEUTRAL_SAT_MAX:
             return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
         # Use pre-downsampled HSV ROI (or downsample if caller supplied full-res HSV) for <0.4 ms gating

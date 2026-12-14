@@ -29,6 +29,13 @@ class RoadBoundaryObserver:
             settings.WALL_OCCLUSION_DILATE_KERNEL_SIZE,
         ),
     )
+    _WALL_GLARE_SEAL_KERNEL: np.ndarray = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (
+            settings.BOUNDARY_GLARE_SEAL_KERNEL_SIZE,
+            settings.BOUNDARY_GLARE_SEAL_KERNEL_SIZE,
+        ),
+    )
 
     def __init__(self) -> None:
         """Initialize temporal smoothing and single-frame phantom-border gate state.
@@ -236,7 +243,20 @@ class RoadBoundaryObserver:
         all_polylines: List[List[Tuple[int, int]]] = []
         # Store (p_near, p_far, angle_rad, side) for collinear broken-border bridging
         wall_segments: List[Tuple[Tuple[float, float], Tuple[float, float], float, str]] = []
-        asymmetric_fragments: List[Tuple[int, int, int, int, np.ndarray, str, Tuple[float, float], Tuple[float, float], float]] = []
+        asymmetric_fragments: List[
+            Tuple[
+                int,
+                int,
+                int,
+                int,
+                np.ndarray,
+                str,
+                Tuple[float, float],
+                Tuple[float, float],
+                float,
+                List[Tuple[float, float]],
+            ]
+        ] = []
 
         w_scale = max(1.0, float(roi_w) / settings.VISION_REF_WIDTH_PX)
         area_scale = w_scale * w_scale
@@ -332,9 +352,28 @@ class RoadBoundaryObserver:
             slope_rad = math.atan2(far_x - near_x, dy_up)
 
             if not is_solid:
-                if flank_asym >= settings.DASH_FLANK_MAX_ASYMMETRY:
+                is_off_center_glare_frag = (
+                    (
+                        h_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_H_RATIO
+                        or w_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_W_RATIO
+                    )
+                    and abs(cx - cal_center_work)
+                    >= float(roi_w) * settings.BOUNDARY_GLARE_FRAG_MIN_CENTER_OFFSET_RATIO
+                )
+                if flank_asym >= settings.DASH_FLANK_MAX_ASYMMETRY or is_off_center_glare_frag:
                     asymmetric_fragments.append(
-                        (bx, y0, x1, y1, comp_sub, side, (near_x, near_y), (far_x, far_y), slope_rad)
+                        (
+                            bx,
+                            y0,
+                            x1,
+                            y1,
+                            comp_sub,
+                            side,
+                            (near_x, near_y),
+                            (far_x, far_y),
+                            slope_rad,
+                            work_pts,
+                        )
                     )
                 continue
 
@@ -373,12 +412,18 @@ class RoadBoundaryObserver:
 
             if side == settings.BOUNDARY_SIDE_LEFT:
                 margin = max(0.0, min(1.0, -x_norm))
-                if left_border_x_norm is None or x_norm > left_border_x_norm:
+                # Prefer genuine left-side borders (x_norm <= 0) closest to center; never let a right-side stroke overwrite one
+                if left_border_x_norm is None or (
+                    x_norm <= 0.0 and (left_border_x_norm > 0.0 or x_norm > left_border_x_norm)
+                ):
                     left_border_x_norm = x_norm
                     left_border_points = full_pts
             elif side == settings.BOUNDARY_SIDE_RIGHT:
                 margin = max(0.0, min(1.0, x_norm))
-                if right_border_x_norm is None or x_norm < right_border_x_norm:
+                # Prefer genuine right-side borders (x_norm >= 0) closest to center; never let a left-side stroke overwrite one
+                if right_border_x_norm is None or (
+                    x_norm >= 0.0 and (right_border_x_norm < 0.0 or x_norm < right_border_x_norm)
+                ):
                     right_border_x_norm = x_norm
                     right_border_points = full_pts
             else:
@@ -387,27 +432,59 @@ class RoadBoundaryObserver:
             if best_candidate is None or margin < best_candidate[0]:
                 best_candidate = (margin, side, x_norm, slope_rad, float(area))
 
-        # Bridge small glare gaps between collinear solid borders and asymmetric edge fragments
+        # Bridge small glare gaps between collinear solid borders and edge/glare fragments
         if wall_segments or len(asymmetric_fragments) >= settings.MIN_POINTS_FOR_SLOPE:
-            bridged_any = cls._bridge_collinear_wall_gaps(
+            bridged_indices = cls._bridge_collinear_wall_gaps(
                 solid_wall_mask=solid_wall_mask,
                 wall_segments=wall_segments,
                 asymmetric_fragments=asymmetric_fragments,
                 roi_w=roi_w,
             )
-            if bridged_any and best_candidate is None and asymmetric_fragments:
-                # Re-anchor best_candidate when glare split an entire border into collinear fragments
-                _, _, _, _, _, f_side, f_near, _, f_slope = asymmetric_fragments[0]
+            for f_idx in bridged_indices:
+                _, _, _, _, _, f_side, f_near, _, f_slope, f_work_pts = asymmetric_fragments[f_idx]
+                f_full_pts: List[Tuple[int, int]] = [
+                    (
+                        int(round(float(np.clip(px * eff_scale_x, 0.0, float(frame_width - 1))))),
+                        int(round(float(pre.roi_y_start) + py * eff_scale_y)),
+                    )
+                    for (px, py) in f_work_pts
+                ]
+                all_polylines.append(f_full_pts)
                 f_x_norm = float(np.clip((f_near[0] - cal_center_work) / half_roi_w, -1.0, 1.0))
-                f_margin = max(0.0, min(1.0, abs(f_x_norm)))
-                best_candidate = (f_margin, f_side, f_x_norm, f_slope, float(settings.BOUNDARY_MIN_AREA_PX))
+                if f_side == settings.BOUNDARY_SIDE_LEFT:
+                    f_margin = max(0.0, min(1.0, -f_x_norm))
+                    if left_border_x_norm is None or f_x_norm > left_border_x_norm:
+                        left_border_x_norm = f_x_norm
+                        left_border_points = f_full_pts
+                elif f_side == settings.BOUNDARY_SIDE_RIGHT:
+                    f_margin = max(0.0, min(1.0, f_x_norm))
+                    if right_border_x_norm is None or f_x_norm < right_border_x_norm:
+                        right_border_x_norm = f_x_norm
+                        right_border_points = f_full_pts
+                else:
+                    f_margin = max(0.0, min(1.0, abs(f_x_norm)))
+                if best_candidate is None or f_margin < best_candidate[0]:
+                    best_candidate = (
+                        f_margin,
+                        f_side,
+                        f_x_norm,
+                        f_slope,
+                        float(settings.BOUNDARY_MIN_AREA_PX),
+                    )
 
         if best_candidate is None:
             return RoadBoundaryObservation(drivable_corridor_mask=full_open_mask)
 
+        # Glare-seal morphological closing along validated solid borders seals specular marker gaps
+        sealed_wall_mask = cv2.morphologyEx(
+            solid_wall_mask,
+            cv2.MORPH_CLOSE,
+            cls._WALL_GLARE_SEAL_KERNEL,
+        )
+
         # Build opaque-wall drivable corridor mask (upward ray-cast intersected with bumper flood-fill)
         drivable_mask, front_wall_dist, open_bias = cls._build_wall_occlusion_mask(
-            solid_wall_mask=solid_wall_mask,
+            solid_wall_mask=sealed_wall_mask,
             cal_center_work=cal_center_work,
         )
         if drivable_mask.shape[:2] != (full_h, full_w):
@@ -452,14 +529,25 @@ class RoadBoundaryObserver:
         solid_wall_mask: np.ndarray,
         wall_segments: List[Tuple[Tuple[float, float], Tuple[float, float], float, str]],
         asymmetric_fragments: List[
-            Tuple[int, int, int, int, np.ndarray, str, Tuple[float, float], Tuple[float, float], float]
+            Tuple[
+                int,
+                int,
+                int,
+                int,
+                np.ndarray,
+                str,
+                Tuple[float, float],
+                Tuple[float, float],
+                float,
+                List[Tuple[float, float]],
+            ]
         ],
         roi_w: int,
-    ) -> bool:
-        """Bridge small glare gaps between collinear solid borders and asymmetric edge fragments.
+    ) -> List[int]:
+        """Bridge small glare gaps between collinear solid borders and edge/glare fragments.
 
         input: solid_wall_mask (np.ndarray uint8), wall_segments (list), asymmetric_fragments (list), roi_w (int)
-        output: True if any collinear border gap was bridged into solid_wall_mask
+        output: sorted list of asymmetric_fragments indices that were collinearly bridged into solid_wall_mask
         """
         max_gap_px = max(
             float(settings.BOUNDARY_GAP_BRIDGE_KERNEL_SIZE),
@@ -470,10 +558,10 @@ class RoadBoundaryObserver:
             (p0, p1, ang, sd, -1) for (p0, p1, ang, sd) in wall_segments
         ]
         for frag_idx, frag in enumerate(asymmetric_fragments):
-            _, _, _, _, _, f_side, f_near, f_far, f_ang = frag
+            _, _, _, _, _, f_side, f_near, f_far, f_ang, _ = frag
             all_segs.append((f_near, f_far, f_ang, f_side, frag_idx))
 
-        bridged = False
+        bridged_frags: set[int] = set()
         n_segs = len(all_segs)
         for i in range(n_segs):
             p0_a, p1_a, ang_a, side_a, frag_a = all_segs[i]
@@ -509,8 +597,9 @@ class RoadBoundaryObserver:
                 # Absorb bridged asymmetric fragments and draw connector stroke into solid_wall_mask
                 for f_idx in (frag_a, frag_b):
                     if f_idx >= 0:
-                        fbx, fy0, fx1, fy1, fsub, _, _, _, _ = asymmetric_fragments[f_idx]
+                        fbx, fy0, fx1, fy1, fsub, _, _, _, _, _ = asymmetric_fragments[f_idx]
                         solid_wall_mask[fy0:fy1, fbx:fx1][fsub] = settings.BINARY_MASK_MAX_VAL
+                        bridged_frags.add(f_idx)
                 w_scale = max(1, int(round(float(roi_w) / settings.VISION_REF_WIDTH_PX)))
                 cv2.line(
                     solid_wall_mask,
@@ -519,8 +608,7 @@ class RoadBoundaryObserver:
                     settings.BINARY_MASK_MAX_VAL,
                     settings.BOUNDARY_COLLINEAR_LINK_THICKNESS_PX * w_scale,
                 )
-                bridged = True
-        return bridged
+        return sorted(bridged_frags)
 
     @classmethod
     def _build_wall_occlusion_mask(
@@ -635,7 +723,8 @@ class RoadBoundaryObserver:
         if bh <= 0 or bw <= 0:
             return []
 
-        if bh >= bw:
+        # Use row-by-row x(y) tracing for vertical AND C-shaped curved hairpin arcs (single-valued in y)
+        if float(bh) >= float(bw) * settings.BOUNDARY_VERT_TRACE_ASPECT_RATIO:
             n_samples = min(bh, settings.BOUNDARY_MAX_GUARDRAIL_POINTS)
             rows = np.linspace(bh - 1, 0, n_samples, dtype=np.int32)
             sampled = comp_sub[rows]
@@ -651,10 +740,18 @@ class RoadBoundaryObserver:
             x_coords = np.arange(bw, dtype=np.float32)
             mean_xs = (sampled[valid].astype(np.float32) @ x_coords) / counts[valid]
             valid_rows = rows[valid]
-            pts_v: List[Tuple[float, float]] = [
-                (float(bx) + float(mx), float(by + int(r)))
-                for mx, r in zip(mean_xs.tolist(), valid_rows.tolist())
-            ]
+            pts_v: List[Tuple[float, float]] = []
+            max_step_dx = settings.BOUNDARY_TRACE_MAX_ROW_DX_PX
+            for mx, r in zip(mean_xs.tolist(), valid_rows.tolist()):
+                px = float(bx) + float(mx)
+                py = float(by + int(r))
+                if not pts_v or abs(px - pts_v[-1][0]) <= max_step_dx:
+                    pts_v.append((px, py))
+            if len(pts_v) < settings.MIN_POINTS_FOR_SLOPE:
+                pts_v = [
+                    (float(bx) + float(mx), float(by + int(r)))
+                    for mx, r in zip(mean_xs.tolist(), valid_rows.tolist())
+                ]
             return RoadBoundaryObserver._smooth_spine(pts_v)
 
         n_samples = min(bw, settings.BOUNDARY_MAX_GUARDRAIL_POINTS)
@@ -667,10 +764,18 @@ class RoadBoundaryObserver:
         y_coords = np.arange(bh, dtype=np.float32)
         mean_ys = (y_coords @ sampled_cols[:, valid_c].astype(np.float32)) / counts_c[valid_c]
         valid_cols = cols[valid_c]
-        pts_h: List[Tuple[float, float]] = [
-            (float(bx + int(c)), float(by) + float(my))
-            for c, my in zip(valid_cols.tolist(), mean_ys.tolist())
-        ]
+        pts_h: List[Tuple[float, float]] = []
+        max_step_dy = settings.BOUNDARY_TRACE_MAX_COL_DY_PX
+        for c, my in zip(valid_cols.tolist(), mean_ys.tolist()):
+            px = float(bx + int(c))
+            py = float(by) + float(my)
+            if not pts_h or abs(py - pts_h[-1][1]) <= max_step_dy:
+                pts_h.append((px, py))
+        if len(pts_h) < settings.MIN_POINTS_FOR_SLOPE:
+            pts_h = [
+                (float(bx + int(c)), float(by) + float(my))
+                for c, my in zip(valid_cols.tolist(), mean_ys.tolist())
+            ]
         # Preserve strict monotonic x-order (never sort by noisy y!) and orient closer end first
         if len(pts_h) >= 2 and pts_h[-1][1] > pts_h[0][1]:
             pts_h.reverse()
@@ -724,20 +829,28 @@ class RoadBoundaryObserver:
         if chord_len < min_len and not is_thin_horiz_wall:
             return False
 
-        # Smoothness / curvature check: allow smooth 90-deg hairpin arcs, reject jagged zigzag blobs
-        if len(work_pts) >= settings.BOUNDARY_SPINE_MIN_SMOOTH_PTS and chord_len > settings.EPSILON_SAFE_DIV:
-            dx = far_x - near_x
-            dy = far_y - near_y
-            max_resid = 0.0
-            for px, py in work_pts[1:-1]:
-                resid = abs(dy * (px - near_x) - dx * (py - near_y)) / chord_len
-                if resid > max_resid:
-                    max_resid = resid
+        # 2nd-order curved polynomial smoothness check: tracks 90/180-deg hairpin arcs cleanly,
+        # while strictly rejecting erratic high-residual zigzag noise blobs
+        if len(work_pts) >= settings.BOUNDARY_QUAD_MIN_POINTS and chord_len > settings.EPSILON_SAFE_DIV:
+            xs_arr = np.array([pt[0] for pt in work_pts], dtype=np.float32)
+            ys_arr = np.array([pt[1] for pt in work_pts], dtype=np.float32)
+            y_span = float(np.max(ys_arr) - np.min(ys_arr))
+            x_span = float(np.max(xs_arr) - np.min(xs_arr))
+            if y_span >= x_span and y_span > settings.EPSILON_SAFE_DIV:
+                coeffs = np.polyfit(ys_arr, xs_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
+                fitted = np.polyval(coeffs, ys_arr)
+                max_quad_resid = float(np.max(np.abs(xs_arr - fitted)))
+            elif x_span > settings.EPSILON_SAFE_DIV:
+                coeffs = np.polyfit(xs_arr, ys_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
+                fitted = np.polyval(coeffs, xs_arr)
+                max_quad_resid = float(np.max(np.abs(ys_arr - fitted)))
+            else:
+                max_quad_resid = 0.0
             allowed_resid = max(
-                settings.BOUNDARY_MAX_RESIDUAL_MIN_PX,
-                chord_len * settings.BOUNDARY_MAX_RESIDUAL_RATIO,
+                settings.BOUNDARY_QUAD_MAX_RESIDUAL_MIN_PX,
+                chord_len * settings.BOUNDARY_QUAD_MAX_RESIDUAL_RATIO,
             )
-            if max_resid > allowed_resid:
+            if max_quad_resid > allowed_resid:
                 return False
 
             # Count sharp back-and-forth lateral reversals along the spine (zigzag phantom detector)

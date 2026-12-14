@@ -115,15 +115,20 @@ class ColorAgnosticVisionPipeline:
         """
         self._is_live_rc_source = bool(is_live_rc)
         if self._is_live_rc_source:
-            active_ratio = self._profile.real_car_roi_top_ratio
+            active_ratio = (
+                self._profile.real_roi_top_ratio
+                if abs(self._profile.real_roi_top_ratio - settings.DEFAULT_REAL_ROI_TOP_RATIO)
+                > settings.EPSILON_SAFE_DIV
+                else self._profile.real_car_roi_top_ratio
+            )
             self._preprocessor.set_roi_top_override(active_ratio)
             self._chassis = replace(
                 settings.REAL_CHASSIS_PROFILE,
                 wheelbase_m=self._profile.real_wheelbase_m,
             )
         else:
-            active_ratio = self._profile.roi_top_ratio
-            self._preprocessor.set_roi_top_override(None)
+            active_ratio = self._profile.sim_roi_top_ratio
+            self._preprocessor.set_roi_top_override(active_ratio)
             self._chassis = settings.SIM_CHASSIS_PROFILE
         self._dynamic_lane_width_ratio = settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * 2.0
         self._dynamic_lane_width_m = self._chassis.lane_width_m
@@ -147,7 +152,15 @@ class ColorAgnosticVisionPipeline:
                 wheelbase_m=profile.real_wheelbase_m,
             )
             if not roi_changed:
-                self._preprocessor.set_roi_top_override(profile.real_car_roi_top_ratio)
+                active_real = (
+                    profile.real_roi_top_ratio
+                    if abs(profile.real_roi_top_ratio - settings.DEFAULT_REAL_ROI_TOP_RATIO)
+                    > settings.EPSILON_SAFE_DIV
+                    else profile.real_car_roi_top_ratio
+                )
+                self._preprocessor.set_roi_top_override(active_real)
+        elif not roi_changed:
+            self._preprocessor.set_roi_top_override(profile.sim_roi_top_ratio)
 
     def reset(self) -> None:
         """Clear temporal tracking, lane filter, dynamic lane width EMA, and polarity hysteresis state.
@@ -250,41 +263,23 @@ class ColorAgnosticVisionPipeline:
         tracking: LaneTrackingResult,
         frame_width: int,
     ) -> None:
-        """Update smooth EMA lane width estimate whenever both borders or center dash plus border are visible.
+        """Update bounded EMA lane width ONLY when BOTH left and right solid borders are simultaneously visible.
 
         input: boundary (RoadBoundaryObservation), tracking (LaneTrackingResult), frame_width (int)
         output: None
         """
-        measured_ratio: Optional[float] = None
+        del tracking, frame_width
         if (
-            boundary.left_border_x_norm is not None
-            and boundary.right_border_x_norm is not None
-            and boundary.right_border_x_norm > boundary.left_border_x_norm
+            not boundary.boundary_visible
+            or boundary.left_border_x_norm is None
+            or boundary.right_border_x_norm is None
+            or boundary.right_border_x_norm
+            <= (boundary.left_border_x_norm + settings.BOUNDARY_MIN_SEPARATION_NORM)
         ):
-            # Both solid borders visible: full width in image fraction = 0.5 * (x_right_norm - x_left_norm)
-            measured_ratio = 0.5 * (boundary.right_border_x_norm - boundary.left_border_x_norm)
-        elif tracking.detected and tracking.dashed_points and boundary.boundary_visible:
-            # One border + near center dash: full width = 2 * distance from dash to border
-            half_w = max(1.0, float(frame_width) * 0.5)
-            center_frac = 0.5 + (self._profile.camera_center_offset_pct / settings.PERCENT_SCALE)
-            cal_center = float(frame_width) * float(
-                np.clip(
-                    center_frac,
-                    settings.CAMERA_CENTER_FRACTION_MIN,
-                    settings.CAMERA_CENTER_FRACTION_MAX,
-                )
-            )
-            dash_x_norm = (float(tracking.dashed_points[0][0]) - cal_center) / half_w
-            border_x_norm: Optional[float] = None
-            if boundary.left_border_x_norm is not None and dash_x_norm > boundary.left_border_x_norm:
-                border_x_norm = boundary.left_border_x_norm
-            elif boundary.right_border_x_norm is not None and boundary.right_border_x_norm > dash_x_norm:
-                border_x_norm = boundary.right_border_x_norm
-            if border_x_norm is not None:
-                measured_ratio = abs(dash_x_norm - border_x_norm)
-
-        if measured_ratio is None:
             return
+
+        # Both solid borders visible: full width in image fraction = 0.5 * (x_right_norm - x_left_norm)
+        measured_ratio = 0.5 * (boundary.right_border_x_norm - boundary.left_border_x_norm)
         if not (
             settings.DYNAMIC_LANE_WIDTH_RATIO_MIN
             <= measured_ratio

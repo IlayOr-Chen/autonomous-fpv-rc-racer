@@ -19,10 +19,10 @@ And if you don't have the physical car on your desk right now? No problem! You c
 
 - **Process-Isolated Zero-Lag Video Acquisition (`IsolatedStreamGrabber`) & Frame Freshness Gate**: Decouples live RTSP/UDP H.264/MJPEG decoding into a Windows `spawn`-safe background OS process (`multiprocessing`, bounded `Queue(maxsize=1)`, `atexit` zero-orphan cleanup) so video decoding NEVER holds the main Python GIL. Pairs `OPENCV_FFMPEG_CAPTURE_OPTIONS` (`rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0` + automatic TCP fallback) and `CAP_PROP_BUFFERSIZE=1` with an explicit **Frame Freshness Gate** (`max_frame_age_ms = 350 ms`, `read_fresh()`, `stale_frames_dropped`) so the autopilot never steers on stale video.
 - **Dedicated Real-Time Driving Engine (`AutonomousEngineLoop`) Decoupled from PyQt6 GUI**: Runs the full `Grab Fresh Frame -> Vision -> Autopilot -> UDP -> Async Recording` pipeline in its own background thread off the PyQt6 main event loop, publishing immutable `EngineDisplaySnapshot` frames behind a microsecond lock. PyQt6 repaints lightly (~25 Hz), and manual `W/A/S/D` & `EMERGENCY STOP` dispatch UDP directly in **`< 1 ms`** (`0.058 ms` mean) with zero Windows key auto-repeat `STOP` spam and zero duplicate packet flooding.
-- **Full-Resolution 640px Color-Agnostic Vision with Fail-Closed Surface Isolation, Warm-Floor Hue Rejection & Dynamic Lane-Width Adaptation (`src/vision/`)**: Runs at **`9.54–11.45 ms` (`87.3–104.9 FPS` headless)** on `640×360`–`640×480` frames across *white mats*, *dark asphalt mats*, and *gray tracks*:
-  - **Fail-Closed Road Isolation + Warm-Hue Clutter Rejection (`ColorAgnosticPreprocessor`)**: Returns an empty zero mask when off-mat instead of failing open; eliminates CLAHE shadow amplification in favor of clean row-band percentile contrast fused with warm-floor hue exclusion (`H ∈ [8, 55]`, `SATURATION_DEVIATION_THRESHOLD = 90.0`) so beige/wood floors, shoes, and furniture never leak into the marking mask.
-  - **Polarity-Aware Mat Surface Validation, Tight Dash Chaining & 3-Line Dual-Border Reconstruction (`BottomUpLaneTracker`)**: Validates flanking HSV pixels against neutral light/dark mat signatures, chains dashes strictly (`38°` forward cone, `35°` delta, `0.20W` max lateral jump, `10°` min vertical angle) guided by `TemporalLaneFilter` spatial priors, dynamically adapts local lane width via smooth EMA for varying/hand-drawn tracks, and reconstructs centerlines from dual solid borders (with non-straightening turn-memory fallback).
-  - **Vectorized Solid-Border Opaque Wall Occlusion & Lowered Live-RC Horizon (`RoadBoundaryObserver`)**: Preserves foreshortened horizontal corner walls, bridges glare-fractured outer borders, erases everything beyond solid borders (`#2`, classroom clutter, adjacent loops) strictly BEFORE dash extraction, and lowers the Live-RC red horizon (`real_car_roi_top_ratio = 0.61`).
+- **Full-Resolution 640px Color-Agnostic Vision for Neutral & Colored Mats (White, Dark, Gray, Pink Track #4) (`src/vision/`)**: Runs at **`5.84–7.63 ms` (`131–171 FPS` headless)** with separated `sim_roi_top_ratio` (`0.52`) vs. `real_roi_top_ratio` (`0.583`) horizons so field-calibrating the real camera never blinds simulator lookahead:
+  - **Background-Color-Agnostic `(H, S, V)` Reference-Patch Isolation (`ColorAgnosticPreprocessor`)**: Segments neutral mats (White/Dark/Gray) AND saturated colored mats (e.g., Pink Track #4 with circular `179 ↔ 0` hue wraparound, skipping saturation-deviation glare artifacts on colored mats) while failing closed off-mat and rejecting warm wood/beige floors (`H ∈ [10, 55]`).
+  - **Curved Hairpin Polyline Tracking, Glare-Sealed Collinear Bridging & Opaque Wall Occlusion (`RoadBoundaryObserver`)**: Replaces straight-line rejection with row-by-row curved polyline `x(y)` tracing + 2nd-order quadratic smoothness validation so 90°/180° hairpins never drop out; bridges specular glare gaps across off-center borders and erases everything beyond solid borders (`#2`, corner numbers `20`, off-road camel warning signs) strictly BEFORE dash extraction.
+  - **Strict Corridor-Gated Bottom-Up Dash Chaining & Bounded Dual-Border Lane Width (`BottomUpLaneTracker`)**: Rejects any candidate blob outside tracked left/right solid borders or beyond lateral corridor limits, preserves curved-chain slope hints across brief 1-frame inter-dash blinks, and updates dynamic lane-width EMA strictly within `[0.65×, 1.50×]` only when BOTH solid borders are simultaneously visible.
 - **Real-Car vs. Simulator `ChassisKinematicsProfile` Separation & Smooth Asymmetric Knee Calibration**: Strictly separates physical mini-car dimensions (`REAL_CHASSIS_PROFILE`: `4.4 cm` wheelbase, `18.7°` max steer, `3.2 cm` lens height, `5 cm` lane width, piecewise nonlinear `speed_pct -> m/s` curve, grip-safe `30% / 28% / 16% / 24%` default speeds) from simulator scale (`SIM_CHASSIS_PROFILE`), reduces `STEERING_HARDWARE_DEADZONE_JUMP` from `12 -> 2` with a smooth `3.0%` center deadband, and calibrates balanced asymmetric knee steering (`steering_normal_left = 64`, `steering_normal_right = 61`, expanding to `127 / 96` past `90%`) + traction throttle (`0x8E..0xA6`).
 - **Unified Image-Space PD+FF Core, Corner Inner-Edge Protection & Hardened 3-Tier Control**:
   1. **Priority 1 — `DASHED_TRACK` (`near_dashed_valid == True`)**: Single unified Image-Space Normalized PD + speed-adaptive Feedforward core with Corner Inner-Edge Protection (anti-swing-out hold + inner-apex cap), single-layer kinematic `170 ms` latency compensation (no double gain damping), 3-frame trusted (`conf >= 0.50`) temporal relock with velocity decay on reject, derivative reset on every state/tier transition, and trusted-only anti-stall floor.
@@ -182,7 +182,7 @@ python scripts/track_setup.py --stopwatch
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **191** unit, pluggable zero-buffer RTSP backend (`pyav`/`ffmpeg_pipe`/`opencv` + SharedMemory double-buffer), real-vs-sim `ChassisKinematicsProfile`, decoupled driving engine, 640px shadow-immune/border-hardened/near-vs-far vision, apex-hugging cornering + gentle corner-exit speed ramp, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all **194** unit, pluggable zero-buffer RTSP backend (`pyav`/`ffmpeg_pipe`/`opencv` + SharedMemory double-buffer), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio` vs `real_roi_top_ratio`), decoupled driving engine, 640px colored-mat (Pink Track #4 + Camel Sign rejection) / curved-hairpin border / shadow-immune vision, apex-hugging cornering + inner-wall release guard, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -242,29 +242,30 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**191/191 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **63** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**194/194 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **63** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **19.27 s** | **0.157 m** | **0** | **42.4** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **19.00 s** | **0.159 m** | **0** | **47.2** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.67 s** | **0.160 m** | **0** | **46.3** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.73 s** | **0.166 m** | **0** | **44.3** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.83 s** | **0.165 m** | **0** | **47.6** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.33 s** | **0.166 m** | **0** | **61.7** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.37 s** | **0.176 m** | **0** | **18.3** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.70 s** | **0.173 m** | **0** | **95.7** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.70 s** | **0.183 m** | **0** | **86.4** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.40 s** | **0.178 m** | **0** | **93.1** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.30 s** | **0.169 m** | **0** | **92.8** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.13 s** | **0.185 m** | **0** | **94.3** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.13 s** | **0.174 m** | **0** | **92.6** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.03 s** | **0.170 m** | **0** | **33.1** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
 - **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).
 
-### 640px Vision, Zero-Lag RTSP & Real RC Car Performance Benchmarks
-| Metric | Before Overhaul | After Zero-Lag RTSP, Border Fix, Apex & Speed Upgrade |
+### 640px Vision, Curved Borders, Colored Mats & Zero-Lag RTSP Benchmarks
+| Metric | Before Overhaul | After Unified Curved-Border, Colored-Mat & Zero-Lag Upgrade |
 | :--- | :---: | :---: |
 | **Manual Keypress → UDP Dispatch** | Multi-second lag + auto-repeat STOP spam | **`0.058 ms` mean (`0.958 ms` max), 0 spam** |
-| **1280×720 Full Vision Pipeline (`3,083` frames)** | `9.96 ms` (`100.4 FPS`) + jagged borders | **`7.63 ms` (`131.1 FPS`)** (`pre 4.14` + `bnd 1.96` + `trk 1.53 ms`) |
-| **Weird Borders / Phantom Border Jumps (`recordings/`)** | `749` weird borders / `45` jumps | **`404` (-46.1%, 0 jagged zigzags) / `23` (-48.9%) jumps** |
+| **Hairpin Recording (`154419`, 1,067 frames)** | `78.4%` dual borders / `83.3%` near dash / `0.7%` low-conf | **`90.4%` dual borders (+12.0%) / `95.1%` near dash (+11.8%) / `0.0%` low-conf (`5.84 ms`)** |
+| **1280×720 Live Footage (`3,083` frames)** | `9.96 ms` (`100.4 FPS`) + jagged borders | **`7.63 ms` (`131.1 FPS`)** (`-46.1%` weird borders, `-48.9%` border jumps) |
+| **Colored Mat + Off-Road Sign (`Pink Track #4`)** | Neutral-only isolation / glare-split border leaks | **Circular `(H,S,V)` isolation + glare-sealed collinear walls + strict corridor bound** |
 | **Zero-Buffer Live RTSP Backend (`auto`)** | OpenCV multi-thread H.264 buffer (~1 s) | **Single-threaded `PYAV-UDP` (`thread_count=1`) + SharedMemory + `--stopwatch`** |
-| **Sim-to-Real (`170 ms` Delay + Glare + Noise)** | Untested / clipped corners | **2 clean laps (`23.37 s`, `0.176 m` CTE, `0` off-track)** |
+| **Sim-to-Real (`170 ms` Delay + Glare + Noise)** | Untested / clipped corners | **2 clean laps (`23.03 s`, `0.170 m` CTE, `0` off-track, `33.1 FPS`)** |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

@@ -1140,3 +1140,109 @@ class TestTeslaOverlayRenderer:
             bx=95,
             x1=150,
         ) is False
+
+    def test_pink_mat_with_glare_gap_and_off_road_camel_sign_tracks_only_center_dashes(self) -> None:
+        """Verify saturated pink mat isolation accepts pink surface, seals glare gap, and occludes off-road camel sign.
+
+        input: none
+        output: None
+        """
+        # Saturated Pink Track #4 foam mat (BGR=(185, 115, 235) -> OpenCV H~164, S~130, V~235)
+        frame = np.full((480, 640, 3), (185, 115, 235), dtype=np.uint8)
+        frame[:240, :] = (112, 110, 108)
+        # Curved black solid left and right outer borders
+        cv2.line(frame, (150, 479), (225, 265), (20, 20, 20), 12)
+        cv2.line(frame, (515, 479), (435, 265), (20, 20, 20), 12)
+        # Glossy white specular glare gap across the left black solid border
+        cv2.rectangle(frame, (184, 360), (198, 372), (242, 240, 245), -1)
+        # Triangular red/white/black camel warning sign placed on the pink board OUTSIDE the left border
+        tri_pts = np.array([[45, 420], [115, 420], [80, 355]], dtype=np.int32)
+        cv2.fillPoly(frame, [tri_pts], (245, 245, 245))
+        cv2.polylines(frame, [tri_pts], True, (30, 30, 235), 6)
+        cv2.rectangle(frame, (72, 385), (88, 412), (22, 22, 22), -1)
+        # Corner number clutter '20' outside right border
+        cv2.putText(frame, "20", (545, 365), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (22, 22, 22), 3)
+        # Genuine black center dashes along the middle of the pink track
+        for dy in (425, 365, 305):
+            cv2.rectangle(frame, (318, dy), (334, dy + 24), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        assert vis.boundary_visible is True
+        assert vis.boundary.left_border_x_norm is not None
+        assert vis.boundary.right_border_x_norm is not None
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.dashed_points) >= 2
+        # Every tracked dash must lie strictly along the center line (x~326), NEVER on the camel sign (x~80)
+        for px, _ in vis.tracking.dashed_points:
+            assert 285 <= px <= 370
+        assert abs(vis.slope.lateral_error) < 0.15
+
+    def test_curved_hairpin_solid_border_tracked_smoothly_without_dropping_out(self) -> None:
+        """Verify RoadBoundaryObserver tracks curved 90-degree hairpin arc borders smoothly without linear rejection.
+
+        input: none
+        output: None
+        """
+        frame = np.full((480, 640, 3), (226, 226, 226), dtype=np.uint8)
+        frame[:240, :] = (115, 112, 110)
+        # Smooth sweeping 90-degree right-turn curved solid borders (outer left arc + inner right arc)
+        left_arc = np.array(
+            [
+                [35, 478],
+                [85, 425],
+                [160, 375],
+                [265, 332],
+                [395, 300],
+                [540, 285],
+            ],
+            dtype=np.int32,
+        )
+        right_arc = np.array(
+            [
+                [530, 478],
+                [495, 435],
+                [485, 395],
+                [525, 365],
+                [605, 352],
+            ],
+            dtype=np.int32,
+        )
+        cv2.polylines(frame, [left_arc], False, (20, 20, 20), 12)
+        cv2.polylines(frame, [right_arc], False, (20, 20, 20), 12)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.boundary_visible is True
+        assert len(vis.boundary.guardrail_polylines) >= 1
+        assert vis.boundary.left_border_x_norm is not None
+        assert vis.boundary.right_border_x_norm is not None
+
+    def test_real_vs_sim_horizon_separation_preserves_simulator_lookahead(self, tmp_path: object) -> None:
+        """Verify calibrating real_roi_top_ratio never overwrites or blinds sim_roi_top_ratio.
+
+        input: tmp_path (object) pytest temporary directory fixture
+        output: None
+        """
+        from pathlib import Path
+        from src.config import ProfileManager
+
+        profile = TunableProfile(sim_roi_top_ratio=0.52, real_roi_top_ratio=0.62, real_car_roi_top_ratio=0.62)
+        saved_path = Path(str(tmp_path)) / "profile.json"
+        ProfileManager.save(profile, saved_path)
+        reloaded = ProfileManager.load(saved_path)
+        assert reloaded.sim_roi_top_ratio == pytest.approx(0.52)
+        assert reloaded.real_roi_top_ratio == pytest.approx(0.62)
+
+        frame = np.full((480, 640, 3), (225, 225, 225), dtype=np.uint8)
+        pipeline = ColorAgnosticVisionPipeline(profile=reloaded)
+        sim_ratio = pipeline.configure_source_roi(is_live_rc=False)
+        vis_sim = pipeline.process(frame)
+        real_ratio = pipeline.configure_source_roi(is_live_rc=True)
+        vis_real = pipeline.process(frame)
+        assert sim_ratio == pytest.approx(0.52)
+        assert real_ratio == pytest.approx(0.62)
+        assert vis_sim.roi_y_start == int(round(480 * 0.52))
+        assert vis_real.roi_y_start == int(round(480 * 0.62))
+        assert vis_sim.roi_y_start < vis_real.roi_y_start

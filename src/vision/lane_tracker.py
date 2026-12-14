@@ -220,6 +220,31 @@ class BottomUpLaneTracker:
             half_lane_work = float(roi_w) * effective_lane_ratio * 0.5
             prior_x_work = cal_center_work + float(prior_center_x_norm) * half_lane_work
 
+        # Strict corridor lateral bound: reject any off-road blob (camel sign / corner text) outside tracked borders
+        dash_blobs = self._filter_blobs_inside_corridor(
+            blobs=dash_blobs,
+            boundary=boundary,
+            roi_y_start=pre.roi_y_start,
+            scale_x=scale_x,
+            scale_y=scale_y,
+            prior_x_work=prior_x_work,
+            roi_w=roi_w,
+        )
+        if not dash_blobs:
+            recon = self._reconstruct_from_dual_borders(
+                pre=pre,
+                boundary=boundary,
+                frame_width=frame_width,
+                cal_center_full=cal_center_full,
+                effective_lane_ratio=effective_lane_ratio,
+                rejected_borders=rejected_borders,
+            )
+            if recon is not None:
+                return recon
+            fallback = self._build_turn_memory_fallback(frame_width)
+            fallback.rejected_border_contours = rejected_borders
+            return fallback
+
         prev_slope_rad: Optional[float] = (
             math.atan(self._last_slope_dx_dy)
             if self._last_chain_len >= settings.MIN_POINTS_FOR_SLOPE
@@ -287,7 +312,9 @@ class BottomUpLaneTracker:
                 )
                 if recon is not None:
                     return recon
-                self._last_chain_len = 0
+                self._blind_frames += 1
+                if self._blind_frames > settings.MAX_BLIND_FRAMES_MEMORY:
+                    self._last_chain_len = 0
                 return LaneTrackingResult(
                     detected=False,
                     using_turn_memory=False,
@@ -1214,6 +1241,98 @@ class BottomUpLaneTracker:
             near_border_proximity=0.0,
             last_known_lane_side=self._last_known_lane_side,
         )
+
+    @staticmethod
+    def _interpolate_border_x_at_y(
+        border_points: List[Tuple[int, int]],
+        target_y: float,
+    ) -> Optional[float]:
+        """Interpolate a tracked solid border polyline's x coordinate at a given full-frame row y.
+
+        input: border_points (List[Tuple[int, int]]), target_y (float)
+        output: interpolated full-frame x coordinate float, or None when target_y is outside border vertical span
+        """
+        if len(border_points) < settings.MIN_POINTS_FOR_SLOPE:
+            return None
+        ys = [float(pt[1]) for pt in border_points]
+        min_y = min(ys)
+        max_y = max(ys)
+        if target_y < min_y or target_y > max_y:
+            return None
+        best_x: Optional[float] = None
+        best_dist = float("inf")
+        for idx in range(len(border_points) - 1):
+            x0, y0 = float(border_points[idx][0]), float(border_points[idx][1])
+            x1, y1 = float(border_points[idx + 1][0]), float(border_points[idx + 1][1])
+            lo_y, hi_y = (y0, y1) if y0 <= y1 else (y1, y0)
+            if lo_y <= target_y <= hi_y:
+                dy = y1 - y0
+                if abs(dy) <= settings.EPSILON_SAFE_DIV:
+                    return 0.5 * (x0 + x1)
+                frac = (target_y - y0) / dy
+                return x0 + frac * (x1 - x0)
+            dist = min(abs(target_y - y0), abs(target_y - y1))
+            if dist < best_dist:
+                best_dist = dist
+                best_x = x0 if abs(target_y - y0) <= abs(target_y - y1) else x1
+        return best_x
+
+    @classmethod
+    def _filter_blobs_inside_corridor(
+        cls,
+        blobs: List[DashBlob],
+        boundary: Optional[RoadBoundaryObservation],
+        roi_y_start: int,
+        scale_x: float,
+        scale_y: float,
+        prior_x_work: Optional[float],
+        roi_w: int,
+    ) -> List[DashBlob]:
+        """Reject any candidate dash blob outside tracked left/right solid borders or corridor lateral limits.
+
+        input: blobs (List[DashBlob]), boundary (Optional[RoadBoundaryObservation]), roi_y_start (int), scale_x (float), scale_y (float), prior_x_work (Optional[float]), roi_w (int)
+        output: filtered list of DashBlob instances strictly inside the drivable road corridor
+        """
+        if not blobs:
+            return []
+        left_pts = (
+            boundary.left_border_points
+            if (
+                boundary is not None
+                and boundary.left_border_x_norm is not None
+                and boundary.left_border_x_norm < 0.0
+            )
+            else []
+        )
+        right_pts = (
+            boundary.right_border_points
+            if (
+                boundary is not None
+                and boundary.right_border_x_norm is not None
+                and boundary.right_border_x_norm > 0.0
+            )
+            else []
+        )
+        clearance_full = settings.DASH_BORDER_INNER_CLEARANCE_PX * max(1.0, scale_x)
+        max_prior_dx = float(roi_w) * settings.DASH_MAX_CORRIDOR_LATERAL_OFFSET_RATIO
+
+        kept: List[DashBlob] = []
+        for blob in blobs:
+            full_x = blob.cx * scale_x
+            full_y = float(roi_y_start) + blob.cy * scale_y
+            lx = cls._interpolate_border_x_at_y(left_pts, full_y) if left_pts else None
+            rx = cls._interpolate_border_x_at_y(right_pts, full_y) if right_pts else None
+            if lx is not None and rx is not None and lx >= rx:
+                lx = None
+                rx = None
+            if lx is not None and full_x <= (lx + clearance_full):
+                continue
+            if rx is not None and full_x >= (rx - clearance_full):
+                continue
+            if prior_x_work is not None and abs(blob.cx - prior_x_work) > max_prior_dx:
+                continue
+            kept.append(blob)
+        return kept
 
 
 PureDashedLineTracker = BottomUpLaneTracker
