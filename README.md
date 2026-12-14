@@ -176,10 +176,13 @@ python scripts/track_setup.py --horizon
 
 # Interactive live RC car calibration (motor floors/cap, asymmetric knee & trim, RTSP latency; 10x stop safety)
 python scripts/track_setup.py --hardware
+
+# Side-by-side millisecond stopwatch + live RC camera feed to measure exact glass-to-glass latency
+python scripts/track_setup.py --stopwatch
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **184** unit, real-vs-sim `ChassisKinematicsProfile`, process-isolated grabber & freshness gate, decoupled driving engine, 640px fail-closed/warm-hue/surface-validated vision & dynamic lane-width EMA, unified Image-Space PD+FF + Inner-Edge Protection + 3-frame temporal filter control, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all **191** unit, pluggable zero-buffer RTSP backend (`pyav`/`ffmpeg_pipe`/`opencv` + SharedMemory double-buffer), real-vs-sim `ChassisKinematicsProfile`, decoupled driving engine, 640px shadow-immune/border-hardened/near-vs-far vision, apex-hugging cornering + gentle corner-exit speed ramp, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -188,7 +191,7 @@ pytest -v
 
 ## Hardware Protocol Summary
 
-- **Live Video**: `rtsp://172.16.11.1/live/ch00_1` (process-isolated `IsolatedStreamGrabber` + `350 ms` freshness gate)
+- **Live Video**: `rtsp://172.16.11.1/live/ch00_1` (process-isolated `IsolatedStreamGrabber` with zero-copy SharedMemory double-buffer seqlock, pluggable single-threaded `pyav` / `ffmpeg_pipe` / hardened `opencv` RTSP backends (`rtsp_backend: "auto"`), and `350 ms` freshness gate)
 - **UDP Control Target**: `172.16.11.1:23458`
 - **16-Byte Base Packet**: `ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99`
   - **Byte 9 (Steering)**: Asymmetric two-stage **knee curve** around `0x80 + steering_trim` with smooth `±2`-byte deadzone offset outside `±3.0%` center deadband (eliminating harsh straightaway center-step zig-zags): normal range `64` Left / `61` Right up to `90%` deflection (`steering_knee_threshold = 0.90`), sharply expanding to `127` Left (`0x01`) / `96` Right (`0xE0`) in the final `10%` for tight hairpins (safely clamped `[0, 255]`, optional `invert_steering`).
@@ -239,29 +242,29 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**184/184 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **62** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**191/191 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **63** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.87 s** | **0.158 m** | **0** | **32.0** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **19.10 s** | **0.169 m** | **0** | **36.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **25.10 s** | **0.076 m** | **0** | **33.7** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.10 s** | **0.171 m** | **0** | **34.1** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.40 s** | **0.181 m** | **0** | **36.7** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **22.07 s** | **0.074 m** | **0** | **35.7** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.37 s** | **0.168 m** | **0** | **11.5** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **19.27 s** | **0.157 m** | **0** | **42.4** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **19.00 s** | **0.159 m** | **0** | **47.2** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.67 s** | **0.160 m** | **0** | **46.3** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.73 s** | **0.166 m** | **0** | **44.3** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.83 s** | **0.165 m** | **0** | **47.6** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.33 s** | **0.166 m** | **0** | **61.7** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.37 s** | **0.176 m** | **0** | **18.3** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
 - **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).
 
-### 640px Vision & Real RC Car Performance Benchmarks
-| Metric | Before Overhaul | After Deep Physics, 640px Vision & Control Fix |
+### 640px Vision, Zero-Lag RTSP & Real RC Car Performance Benchmarks
+| Metric | Before Overhaul | After Zero-Lag RTSP, Border Fix, Apex & Speed Upgrade |
 | :--- | :---: | :---: |
 | **Manual Keypress → UDP Dispatch** | Multi-second lag + auto-repeat STOP spam | **`0.058 ms` mean (`0.958 ms` max), 0 spam** |
-| **640×360 / 640×480 Full Vision Runtime** | 320px CLAHE + side-shadow leakage | **`9.54 ms` (`104.9 FPS`) / `11.45 ms` (`87.3 FPS`) headless** |
-| **Real FPV Videos (`data/4–8.mp4`, 5,268 frames)** | 38 mid-turn flips, ~61 FPS | **`0` mid-turn flips, fail-closed & warm-hue filtered** |
-| **Beyond-Wall / Far-Only Locks (`recordings/`)** | 95 / 118 false locks | **30 (-68.4%) / 19 (-83.9%) false locks** |
-| **Sim-to-Real (`170 ms` Delay + Glare + Noise)** | Untested / clipped corners | **2 clean laps (`23.37 s`, `0.168 m` CTE, `0` off-track)** |
+| **1280×720 Full Vision Pipeline (`3,083` frames)** | `9.96 ms` (`100.4 FPS`) + jagged borders | **`7.63 ms` (`131.1 FPS`)** (`pre 4.14` + `bnd 1.96` + `trk 1.53 ms`) |
+| **Weird Borders / Phantom Border Jumps (`recordings/`)** | `749` weird borders / `45` jumps | **`404` (-46.1%, 0 jagged zigzags) / `23` (-48.9%) jumps** |
+| **Zero-Buffer Live RTSP Backend (`auto`)** | OpenCV multi-thread H.264 buffer (~1 s) | **Single-threaded `PYAV-UDP` (`thread_count=1`) + SharedMemory + `--stopwatch`** |
+| **Sim-to-Real (`170 ms` Delay + Glare + Noise)** | Untested / clipped corners | **2 clean laps (`23.37 s`, `0.176 m` CTE, `0` off-track)** |
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md), [docs/TESTING.md](docs/TESTING.md), and [docs/RESULTS.md](docs/RESULTS.md) for complete tables, calibration methodology, traceability matrix, and lessons learned.

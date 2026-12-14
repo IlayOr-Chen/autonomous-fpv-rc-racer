@@ -161,14 +161,12 @@ class TeslaOverlayRenderer:
         )
         dash_len = settings.ZONE_DIVIDER_DASH_LEN_PX
         gap_len = settings.ZONE_DIVIDER_GAP_LEN_PX
+        period = max(1, dash_len + gap_len)
+        dash_cols = (np.arange(width, dtype=np.int32) % period) < dash_len
         for y_line, label, color in zone_specs:
             if y_line <= vision.roi_y_start or y_line >= height:
                 continue
-            x = 0
-            while x < width:
-                x_end = min(width - 1, x + dash_len)
-                cv2.line(canvas, (x, y_line), (x_end, y_line), color, 1, cv2.LINE_AA)
-                x += dash_len + gap_len
+            canvas[y_line, dash_cols] = color
             cv2.putText(
                 canvas,
                 label,
@@ -231,18 +229,10 @@ class TeslaOverlayRenderer:
         """
         dash_len = settings.HORIZON_DASH_LENGTH_PX
         gap_len = settings.HORIZON_GAP_LENGTH_PX
-        x = 0
-        while x < width:
-            x_end = min(width - 1, x + dash_len)
-            cv2.line(
-                canvas,
-                (x, roi_y),
-                (x_end, roi_y),
-                settings.COLOR_HORIZON_LINE_BGR,
-                1,
-                cv2.LINE_AA,
-            )
-            x += dash_len + gap_len
+        period = max(1, dash_len + gap_len)
+        dash_cols = (np.arange(width, dtype=np.int32) % period) < dash_len
+        if 0 <= roi_y < canvas.shape[0]:
+            canvas[roi_y, dash_cols] = settings.COLOR_HORIZON_LINE_BGR
         cv2.putText(
             canvas,
             "ROI HORIZON",

@@ -80,6 +80,7 @@ class TunableProfile:
     real_target_cruise_speed_pct: float = settings.DEFAULT_REAL_TARGET_CRUISE_SPEED_PCT
     real_min_curve_speed_pct: float = settings.DEFAULT_REAL_MIN_CURVE_SPEED_PCT
     real_max_safe_corner_speed_pct: float = settings.DEFAULT_REAL_MAX_SAFE_CORNER_SPEED_PCT
+    rtsp_backend: str = settings.RTSP_DEFAULT_BACKEND
 
     @property
     def roi_horizon_ratio(self) -> float:
@@ -156,6 +157,12 @@ class TunableProfile:
             raise ValueError(
                 f"polarity_mode must be one of {settings.VALID_POLARITY_MODES}, "
                 f"got '{self.polarity_mode}'."
+            )
+
+        if self.rtsp_backend not in settings.VALID_RTSP_BACKENDS:
+            raise ValueError(
+                f"rtsp_backend must be one of {settings.VALID_RTSP_BACKENDS}, "
+                f"got '{self.rtsp_backend}'."
             )
 
         for name, value in (

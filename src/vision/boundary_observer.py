@@ -4,6 +4,7 @@ input: PreprocessOutput (binary marking mask, isolated road mask, ROI scaling me
 output: RoadBoundaryObservation containing solid wall telemetry and binary drivable_corridor_mask
 """
 
+from dataclasses import replace
 import math
 from typing import List, Optional, Tuple
 
@@ -15,10 +16,10 @@ from src.vision.models import PreprocessOutput, RoadBoundaryObservation
 
 
 class RoadBoundaryObserver:
-    """Detects continuous solid road borders and builds an opaque-wall occlusion mask.
+    """Detects continuous solid road borders, filters geometric/temporal outliers, and builds wall masks.
 
     input: none
-    output: initialized stateless RoadBoundaryObserver
+    output: initialized RoadBoundaryObserver with optional temporal smoothing and phantom-jump gating
     """
 
     _WALL_DILATE_KERNEL: np.ndarray = cv2.getStructuringElement(
@@ -28,6 +29,134 @@ class RoadBoundaryObserver:
             settings.WALL_OCCLUSION_DILATE_KERNEL_SIZE,
         ),
     )
+
+    def __init__(self) -> None:
+        """Initialize temporal smoothing and single-frame phantom-border gate state.
+
+        input: none
+        output: None
+        """
+        self._smooth_left_x: Optional[float] = None
+        self._smooth_right_x: Optional[float] = None
+        self._smooth_slope: Optional[float] = None
+        self._smooth_x_norm: Optional[float] = None
+        self._left_pending_x: Optional[float] = None
+        self._left_pending_count: int = 0
+        self._right_pending_x: Optional[float] = None
+        self._right_pending_count: int = 0
+
+    def reset(self) -> None:
+        """Clear temporal border smoothing and pending jump confirmation buffers.
+
+        input: none
+        output: None
+        """
+        self._smooth_left_x = None
+        self._smooth_right_x = None
+        self._smooth_slope = None
+        self._smooth_x_norm = None
+        self._left_pending_x = None
+        self._left_pending_count = 0
+        self._right_pending_x = None
+        self._right_pending_count = 0
+
+    def _gate_and_smooth_side(
+        self,
+        raw_val: Optional[float],
+        prev_smooth: Optional[float],
+        pending_val: Optional[float],
+        pending_count: int,
+    ) -> Tuple[Optional[float], Optional[float], Optional[float], int, bool]:
+        """Reject single-frame phantom border jumps and EMA-smooth confirmed border positions.
+
+        input: raw_val (Optional[float]), prev_smooth (Optional[float]), pending_val (Optional[float]), pending_count (int)
+        output: tuple of (filtered_val, updated_smooth, updated_pending, updated_pending_count, was_rejected)
+        """
+        if raw_val is None:
+            return (None, None, None, 0, False)
+        if prev_smooth is None:
+            return (raw_val, raw_val, None, 0, False)
+        jump = abs(raw_val - prev_smooth)
+        if jump > settings.BOUNDARY_MAX_SINGLE_FRAME_JUMP_NORM:
+            if (
+                pending_val is not None
+                and abs(raw_val - pending_val) <= settings.BOUNDARY_MAX_SINGLE_FRAME_JUMP_NORM * 0.5
+            ):
+                new_count = pending_count + 1
+            else:
+                new_count = 1
+            if new_count < settings.BOUNDARY_RELOCK_CONFIRM_FRAMES:
+                return (prev_smooth, prev_smooth, raw_val, new_count, True)
+            # Confirmed jump over consecutive frames -> accept new position cleanly
+            return (raw_val, raw_val, None, 0, False)
+
+        # Smooth tiny jitter (< micro_delta) while tracking fast real turn motion with zero phase lag
+        alpha = (
+            settings.BOUNDARY_TEMPORAL_EMA_ALPHA
+            if jump < settings.BOUNDARY_SMOOTH_MICRO_DELTA_NORM
+            else 1.0
+        )
+        smoothed = (1.0 - alpha) * prev_smooth + alpha * raw_val
+        return (smoothed, smoothed, None, 0, False)
+
+    def observe_tracked(
+        self,
+        pre: PreprocessOutput,
+        frame_width: int,
+        camera_center_offset_pct: float = settings.DEFAULT_CAMERA_CENTER_OFFSET_PCT,
+    ) -> RoadBoundaryObservation:
+        """Run stateless border observation followed by temporal EMA smoothing and phantom-jump gating.
+
+        input: pre (PreprocessOutput), frame_width (int), camera_center_offset_pct (float)
+        output: temporally stabilized RoadBoundaryObservation with smooth border coordinates
+        """
+        obs = self.observe(
+            pre=pre,
+            frame_width=frame_width,
+            camera_center_offset_pct=camera_center_offset_pct,
+        )
+        if not obs.boundary_visible:
+            self.reset()
+            return obs
+
+        filt_left, self._smooth_left_x, self._left_pending_x, self._left_pending_count, _ = (
+            self._gate_and_smooth_side(
+                obs.left_border_x_norm,
+                self._smooth_left_x,
+                self._left_pending_x,
+                self._left_pending_count,
+            )
+        )
+        filt_right, self._smooth_right_x, self._right_pending_x, self._right_pending_count, _ = (
+            self._gate_and_smooth_side(
+                obs.right_border_x_norm,
+                self._smooth_right_x,
+                self._right_pending_x,
+                self._right_pending_count,
+            )
+        )
+
+        if self._smooth_x_norm is None or self._smooth_slope is None:
+            self._smooth_x_norm = obs.boundary_x_norm
+            self._smooth_slope = obs.boundary_slope
+        else:
+            delta_x = abs(obs.boundary_x_norm - self._smooth_x_norm)
+            delta_s = abs(obs.boundary_slope - self._smooth_slope)
+            is_micro_jitter = (
+                delta_x < settings.BOUNDARY_SMOOTH_MICRO_DELTA_NORM
+                and delta_s < settings.BOUNDARY_SMOOTH_MICRO_DELTA_NORM
+            )
+            alpha = settings.BOUNDARY_TEMPORAL_EMA_ALPHA if is_micro_jitter else 1.0
+            self._smooth_x_norm = (1.0 - alpha) * self._smooth_x_norm + alpha * obs.boundary_x_norm
+            self._smooth_slope = (1.0 - alpha) * self._smooth_slope + alpha * obs.boundary_slope
+
+        return replace(
+            obs,
+            boundary_x_norm=float(self._smooth_x_norm),
+            boundary_slope=float(self._smooth_slope),
+            left_border_x_norm=filt_left,
+            right_border_x_norm=filt_right,
+        )
 
     @classmethod
     def observe(
@@ -191,12 +320,14 @@ class RoadBoundaryObserver:
                 or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
             )
             comp_sub = labels[by_rel : by_rel + (y1 - y0), bx:x1] == cid
-            work_pts = cls._sample_component_spine(comp_sub=comp_sub, bx=bx, by=by)
+            work_pts = cls._sample_component_spine(comp_sub=comp_sub, bx=bx, by=by, roi_w=roi_w)
             if len(work_pts) < settings.MIN_POINTS_FOR_SLOPE:
                 continue
 
-            near_x, near_y = work_pts[0]
-            far_x, far_y = work_pts[-1]
+            # Use closest (max y) and farthest (min y) spine points for margin/slope
+            # while preserving strict monotonic spine order in work_pts for smooth guardrails
+            near_x, near_y = max(work_pts, key=lambda pt: pt[1])
+            far_x, far_y = min(work_pts, key=lambda pt: pt[1])
             dy_up = max(1.0, near_y - far_y)
             slope_rad = math.atan2(far_x - near_x, dy_up)
 
@@ -205,6 +336,25 @@ class RoadBoundaryObserver:
                     asymmetric_fragments.append(
                         (bx, y0, x1, y1, comp_sub, side, (near_x, near_y), (far_x, far_y), slope_rad)
                     )
+                continue
+
+            # Strict geometric validation: reject tiny, jagged, unanchored, or wrong-way phantom strokes
+            if not cls._is_valid_border_geometry(
+                work_pts=work_pts,
+                bw=bw,
+                bh=bh,
+                roi_w=roi_w,
+                side=side,
+                slope_rad=slope_rad,
+                left_road=left_road,
+                right_road=right_road,
+                is_thin_horiz_wall=is_thin_horiz_wall,
+                road_bool=road_bool,
+                by=by,
+                y1=y1,
+                bx=bx,
+                x1=x1,
+            ):
                 continue
 
             solid_wall_mask[y0:y1, bx:x1][comp_sub] = settings.BINARY_MASK_MAX_VAL
@@ -266,6 +416,19 @@ class RoadBoundaryObserver:
                 (full_w, full_h),
                 interpolation=cv2.INTER_NEAREST,
             )
+
+        # Non-crossing sanity check: left border must stay strictly left of right border
+        if (
+            left_border_x_norm is not None
+            and right_border_x_norm is not None
+            and left_border_x_norm >= (right_border_x_norm - settings.BOUNDARY_MIN_SEPARATION_NORM)
+        ):
+            if abs(left_border_x_norm) <= abs(right_border_x_norm):
+                right_border_x_norm = None
+                right_border_points = []
+            else:
+                left_border_x_norm = None
+                left_border_points = []
 
         margin, side, x_norm, slope_rad, _ = best_candidate
         return RoadBoundaryObservation(
@@ -461,10 +624,11 @@ class RoadBoundaryObserver:
         comp_sub: np.ndarray,
         bx: int,
         by: int,
+        roi_w: int = int(settings.VISION_REF_WIDTH_PX),
     ) -> List[Tuple[float, float]]:
         """Sample an ordered bottom-to-top centerline spine along one solid border component.
 
-        input: comp_sub (np.ndarray boolean bounding mask), bx (int left offset), by (int top offset)
+        input: comp_sub (np.ndarray boolean bounding mask), bx (int left offset), by (int top offset), roi_w (int working ROI width)
         output: bottom-to-top list of (x_work, y_work) spine coordinates
         """
         bh, bw = comp_sub.shape[:2]
@@ -478,7 +642,7 @@ class RoadBoundaryObserver:
             counts = sampled.sum(axis=1)
             max_row_w = max(
                 settings.DASH_EDGE_MARGIN_PX * 2,
-                int(round(float(bw) * settings.BOUNDARY_SPINE_MAX_ROW_WIDTH_RATIO)),
+                int(round(float(roi_w) * settings.BOUNDARY_SPINE_MAX_ROW_WIDTH_RATIO)),
             )
             narrow_valid = (counts > 0) & (counts <= max_row_w)
             valid = narrow_valid if np.count_nonzero(narrow_valid) >= settings.MIN_POINTS_FOR_SLOPE else (counts > 0)
@@ -487,10 +651,11 @@ class RoadBoundaryObserver:
             x_coords = np.arange(bw, dtype=np.float32)
             mean_xs = (sampled[valid].astype(np.float32) @ x_coords) / counts[valid]
             valid_rows = rows[valid]
-            return [
+            pts_v: List[Tuple[float, float]] = [
                 (float(bx) + float(mx), float(by + int(r)))
                 for mx, r in zip(mean_xs.tolist(), valid_rows.tolist())
             ]
+            return RoadBoundaryObserver._smooth_spine(pts_v)
 
         n_samples = min(bw, settings.BOUNDARY_MAX_GUARDRAIL_POINTS)
         cols = np.linspace(0, bw - 1, n_samples, dtype=np.int32)
@@ -506,5 +671,114 @@ class RoadBoundaryObserver:
             (float(bx + int(c)), float(by) + float(my))
             for c, my in zip(valid_cols.tolist(), mean_ys.tolist())
         ]
-        pts_h.sort(key=lambda pt: pt[1], reverse=True)
-        return pts_h
+        # Preserve strict monotonic x-order (never sort by noisy y!) and orient closer end first
+        if len(pts_h) >= 2 and pts_h[-1][1] > pts_h[0][1]:
+            pts_h.reverse()
+        return RoadBoundaryObserver._smooth_spine(pts_h)
+
+    @staticmethod
+    def _smooth_spine(pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        """Apply lightweight 3-point moving average to remove pixel-quantization kinks while preserving endpoints.
+
+        input: pts (List[Tuple[float, float]]) ordered spine points
+        output: smoothed ordered spine points
+        """
+        if len(pts) < settings.BOUNDARY_SPINE_MIN_SMOOTH_PTS:
+            return pts
+        wc = settings.BOUNDARY_SPINE_SMOOTH_WEIGHT_CENTER
+        ws = settings.BOUNDARY_SPINE_SMOOTH_WEIGHT_SIDE
+        out: List[Tuple[float, float]] = [pts[0]]
+        for idx in range(1, len(pts) - 1):
+            px = ws * pts[idx - 1][0] + wc * pts[idx][0] + ws * pts[idx + 1][0]
+            py = ws * pts[idx - 1][1] + wc * pts[idx][1] + ws * pts[idx + 1][1]
+            out.append((px, py))
+        out.append(pts[-1])
+        return out
+
+    @staticmethod
+    def _is_valid_border_geometry(
+        work_pts: List[Tuple[float, float]],
+        bw: int,
+        bh: int,
+        roi_w: int,
+        side: str,
+        slope_rad: float,
+        left_road: float,
+        right_road: float,
+        is_thin_horiz_wall: bool,
+        road_bool: np.ndarray,
+        by: int,
+        y1: int,
+        bx: int,
+        x1: int,
+    ) -> bool:
+        """Validate minimum stroke length, linearity smoothness, road adjacency, and plausible perspective slope.
+
+        input: work_pts (list), bw (int), bh (int), roi_w (int), side (str), slope_rad (float), left_road (float), right_road (float), is_thin_horiz_wall (bool), road_bool (np.ndarray), by (int), y1 (int), bx (int), x1 (int)
+        output: True when the border candidate passes all geometric and road-contact checks
+        """
+        near_x, near_y = work_pts[0]
+        far_x, far_y = work_pts[-1]
+        chord_len = math.hypot(far_x - near_x, far_y - near_y)
+        min_len = float(roi_w) * settings.BOUNDARY_MIN_STROKE_LENGTH_RATIO
+        if chord_len < min_len and not is_thin_horiz_wall:
+            return False
+
+        # Smoothness / curvature check: allow smooth 90-deg hairpin arcs, reject jagged zigzag blobs
+        if len(work_pts) >= settings.BOUNDARY_SPINE_MIN_SMOOTH_PTS and chord_len > settings.EPSILON_SAFE_DIV:
+            dx = far_x - near_x
+            dy = far_y - near_y
+            max_resid = 0.0
+            for px, py in work_pts[1:-1]:
+                resid = abs(dy * (px - near_x) - dx * (py - near_y)) / chord_len
+                if resid > max_resid:
+                    max_resid = resid
+            allowed_resid = max(
+                settings.BOUNDARY_MAX_RESIDUAL_MIN_PX,
+                chord_len * settings.BOUNDARY_MAX_RESIDUAL_RATIO,
+            )
+            if max_resid > allowed_resid:
+                return False
+
+            # Count sharp back-and-forth lateral reversals along the spine (zigzag phantom detector)
+            reversals = 0
+            prev_step_sign = 0
+            min_step = settings.BOUNDARY_ZIGZAG_MIN_STEP_PX
+            for idx in range(len(work_pts) - 1):
+                step_dx = work_pts[idx + 1][0] - work_pts[idx][0]
+                if abs(step_dx) < min_step:
+                    continue
+                cur_sign = 1 if step_dx > 0.0 else -1
+                if prev_step_sign != 0 and cur_sign != prev_step_sign:
+                    reversals += 1
+                    if reversals > settings.BOUNDARY_ZIGZAG_MAX_REVERSALS:
+                        return False
+                prev_step_sign = cur_sign
+
+        # Inner road-surface adjacency check (or below-wall road adjacency for horizontal hairpin walls)
+        is_horiz_like = is_thin_horiz_wall or (float(bw) >= float(max(1, bh)) * settings.BOUNDARY_HORIZ_ASPECT_EXEMPT)
+        if is_horiz_like:
+            below_y1 = min(
+                road_bool.shape[0],
+                y1 + max(settings.BOUNDARY_BELOW_PROBE_MIN_PX, settings.DASH_EDGE_MARGIN_PX * 2),
+            )
+            below_road = (
+                float(np.count_nonzero(road_bool[y1:below_y1, bx:x1]))
+                / float(max(1, (below_y1 - y1) * max(1, x1 - bx)))
+                if below_y1 > y1
+                else max(left_road, right_road)
+            )
+            if max(below_road, left_road, right_road) < settings.BOUNDARY_MIN_INNER_ROAD_RATIO:
+                return False
+            return True
+
+        inner_road = right_road if side == settings.BOUNDARY_SIDE_LEFT else left_road
+        if max(inner_road, left_road, right_road) < settings.BOUNDARY_MIN_INNER_ROAD_RATIO:
+            return False
+
+        # Plausible perspective side orientation (non-horizontal left borders lean right going up, right lean left)
+        if side == settings.BOUNDARY_SIDE_LEFT and slope_rad < -settings.BOUNDARY_MAX_WRONG_SIDE_SLOPE_RAD:
+            return False
+        if side == settings.BOUNDARY_SIDE_RIGHT and slope_rad > settings.BOUNDARY_MAX_WRONG_SIDE_SLOPE_RAD:
+            return False
+        return True

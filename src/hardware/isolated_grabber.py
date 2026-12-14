@@ -14,17 +14,23 @@ import time
 from typing import Any, Optional, Tuple, Union
 import weakref
 
-import cv2
 import numpy as np
 
 from src.config import settings
 from src.hardware.frame_grabber import CaptureFactory, FramePacket, LatestFrameGrabber
+from src.hardware.rtsp_backends import (
+    ZeroLagStreamReader,
+    is_rtsp_source,
+    open_zero_lag_stream,
+    resolve_rtsp_backend,
+)
 
 # SharedMemory seqlock layout indices (int64 header + 2 int64 slot headers + 2 uint8 frame buffers)
 _HDR_LATEST_SEQ: int = 0
 _HDR_FRAMES_GRABBED: int = 1
 _HDR_FRAMES_DROPPED: int = 2
 _HDR_IS_OPENED: int = 3
+_HDR_CAPTURE_FPS_MILLI: int = 4
 
 _SLOT_BEGIN_SEQ: int = 0
 _SLOT_END_SEQ: int = 1
@@ -82,39 +88,9 @@ def _attach_shm_views(
     return (header, slots_meta, payloads)
 
 
-def _grab_freshest_frame(cap: cv2.VideoCapture) -> Tuple[bool, Optional[np.ndarray]]:
-    """Drain any socket-buffered RTSP frames via fast grab() before decoding only the newest frame.
-
-    input: cap (cv2.VideoCapture) opened video capture handle
-    output: tuple of (success_bool, newest_bgr_frame_or_None)
-    """
-    if not (hasattr(cap, "grab") and hasattr(cap, "retrieve")):
-        ret, frame = cap.read()
-        return (bool(ret), frame)
-
-    t0 = time.perf_counter()
-    if not bool(cap.grab()):
-        return (False, None)
-    elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
-
-    # If grab() returned almost instantaneously, frames were queued in the buffer — drain burst
-    drain_count = 0
-    while (
-        elapsed_ms < settings.RTSP_DRAIN_FAST_GRAB_MS
-        and drain_count < settings.RTSP_MAX_DRAIN_GRABS
-    ):
-        t_next = time.perf_counter()
-        if not bool(cap.grab()):
-            break
-        elapsed_ms = (time.perf_counter() - t_next) * settings.MS_PER_SECOND
-        drain_count += 1
-
-    ret, frame = cap.retrieve()
-    return (bool(ret), frame)
-
-
 def _isolated_stream_worker(
     source: Union[str, int],
+    rtsp_backend: str,
     rtsp_transport: str,
     poll_sleep_sec: float,
     reconnect_delay_sec: float,
@@ -124,21 +100,26 @@ def _isolated_stream_worker(
 ) -> None:
     """Decode RTSP/camera video in an isolated OS process and publish zero-copy via SharedMemory seqlock.
 
-    input: source (Union[str, int]), rtsp_transport (str), poll_sleep_sec (float), reconnect_delay_sec (float), stop_event (Event), shm_name (str), status_queue (Queue)
+    input: source (Union[str, int]), rtsp_backend (str), rtsp_transport (str), poll_sleep_sec (float), reconnect_delay_sec (float), stop_event (Event), shm_name (str), status_queue (Queue)
     output: None
     """
     shm: Optional[shared_memory.SharedMemory] = None
-    cap: Optional[cv2.VideoCapture] = None
+    reader: Optional[ZeroLagStreamReader] = None
     frame_id = 0
     seq = 0
     consecutive_fails = 0
     source_fps = settings.DEFAULT_VIDEO_FPS
+    capture_fps = 0.0
+    last_frame_mono: Optional[float] = None
     reconnect_count = 0
+    is_live_rtsp = is_rtsp_source(source)
+    _, default_tag = resolve_rtsp_backend(rtsp_backend, source)
+    backend_label = f"{default_tag}-{rtsp_transport.upper()}" if is_live_rtsp else "CV-LOCAL"
 
-    def _emit_status(is_opened: bool, err: Optional[str], reconnects: int) -> None:
-        """Push latest connection status into the tiny bounded status queue.
+    def _emit_status(is_opened: bool, err: Optional[str], reconnects: int, label: str) -> None:
+        """Push latest connection status and active backend tag into the bounded status queue.
 
-        input: is_opened (bool), err (Optional[str]), reconnects (int)
+        input: is_opened (bool), err (Optional[str]), reconnects (int), label (str)
         output: None
         """
         while True:
@@ -147,7 +128,7 @@ def _isolated_stream_worker(
             except (queue.Empty, OSError, ValueError):
                 break
         try:
-            status_queue.put_nowait((is_opened, err, reconnects))
+            status_queue.put_nowait((is_opened, err, reconnects, label))
         except (queue.Full, OSError, ValueError):
             pass
 
@@ -156,61 +137,83 @@ def _isolated_stream_worker(
         header, slots_meta, payloads = _attach_shm_views(shm.buf)
 
         while not stop_event.is_set():
-            if cap is None:
+            if reader is None:
                 try:
-                    candidate = LatestFrameGrabber._default_capture_factory(
-                        source,
+                    candidate = open_zero_lag_stream(
+                        source=source,
+                        backend=rtsp_backend,
                         transport=rtsp_transport,
                     )
-                    if candidate is not None and candidate.isOpened():
-                        cap = candidate
-                        reported = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                        source_fps = reported if reported > 0.0 else settings.DEFAULT_VIDEO_FPS
+                    if candidate is not None and candidate.is_opened:
+                        reader = candidate
+                        source_fps = reader.source_fps
+                        backend_label = reader.backend_label
                         consecutive_fails = 0
+                        last_frame_mono = None
                         header[_HDR_IS_OPENED] = 1
-                        _emit_status(True, None, reconnect_count)
+                        _emit_status(True, None, reconnect_count, backend_label)
                     else:
                         if candidate is not None:
                             candidate.release()
                         reconnect_count += 1
                         header[_HDR_IS_OPENED] = 0
-                        _emit_status(False, f"Unable to open stream: {source}", reconnect_count)
+                        _emit_status(
+                            False,
+                            f"Unable to open stream: {source}",
+                            reconnect_count,
+                            backend_label,
+                        )
                         stop_event.wait(timeout=reconnect_delay_sec)
                         continue
                 except Exception as exc:
                     reconnect_count += 1
                     header[_HDR_IS_OPENED] = 0
-                    _emit_status(False, f"Capture open error: {exc}", reconnect_count)
+                    _emit_status(False, f"Capture open error: {exc}", reconnect_count, backend_label)
                     stop_event.wait(timeout=reconnect_delay_sec)
                     continue
 
             try:
-                ret, frame = _grab_freshest_frame(cap)
+                ret, frame = reader.read_frame()
             except Exception as exc:
                 ret, frame = False, None
-                _emit_status(False, f"Capture read error: {exc}", reconnect_count)
+                _emit_status(False, f"Capture read error: {exc}", reconnect_count, backend_label)
 
             if not ret or frame is None or frame.size == 0:
                 consecutive_fails += 1
                 if consecutive_fails >= settings.FRAME_GRABBER_MAX_CONSECUTIVE_FAILS:
                     try:
-                        cap.release()
+                        reader.release()
                     except Exception:
                         pass
-                    cap = None
+                    reader = None
                     reconnect_count += 1
                     header[_HDR_IS_OPENED] = 0
                     _emit_status(
                         False,
                         f"Stream interrupted ({source}); reconnecting...",
                         reconnect_count,
+                        backend_label,
                     )
                     stop_event.wait(timeout=reconnect_delay_sec)
-                else:
+                elif not is_live_rtsp:
+                    # Zero sleep on live RTSP streams; brief yield only for local file/webcam EOF poll
                     stop_event.wait(timeout=poll_sleep_sec)
                 continue
 
             consecutive_fails = 0
+            now_mono = time.perf_counter()
+            if last_frame_mono is not None:
+                dt_cap = now_mono - last_frame_mono
+                if dt_cap > settings.EPSILON_SAFE_DIV:
+                    inst_fps = 1.0 / dt_cap
+                    alpha = settings.RTSP_CAPTURE_FPS_EMA_ALPHA
+                    capture_fps = (
+                        inst_fps
+                        if capture_fps <= 0.0
+                        else (1.0 - alpha) * capture_fps + alpha * inst_fps
+                    )
+            last_frame_mono = now_mono
+
             if not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
             h, w = frame.shape[:2]
@@ -235,12 +238,13 @@ def _isolated_stream_worker(
             slots_meta[slot_idx, _SLOT_FPS_MILLI] = int(round(source_fps * _FPS_MILLI_SCALE))
             slots_meta[slot_idx, _SLOT_END_SEQ] = seq
             header[_HDR_FRAMES_GRABBED] = frame_id
+            header[_HDR_CAPTURE_FPS_MILLI] = int(round(capture_fps * _FPS_MILLI_SCALE))
             header[_HDR_IS_OPENED] = 1
             header[_HDR_LATEST_SEQ] = seq
     finally:
-        if cap is not None:
+        if reader is not None:
             try:
-                cap.release()
+                reader.release()
             except Exception:
                 pass
         if shm is not None:
@@ -266,10 +270,11 @@ class IsolatedStreamGrabber:
         reconnect_delay_sec: float = settings.FRAME_GRABBER_RECONNECT_DELAY_SEC,
         max_frame_age_ms: float = settings.MAX_FRESH_FRAME_AGE_MS,
         rtsp_transport: str = settings.RTSP_DEFAULT_TRANSPORT,
+        rtsp_backend: str = settings.RTSP_DEFAULT_BACKEND,
     ) -> None:
         """Initialize SharedMemory process-isolated or in-process grabber backend and freshness gate.
 
-        input: source (Union[str, int]), use_process (bool), capture_factory (Optional[CaptureFactory]), poll_sleep_sec (float), reconnect_delay_sec (float), max_frame_age_ms (float), rtsp_transport (str)
+        input: source (Union[str, int]), use_process (bool), capture_factory (Optional[CaptureFactory]), poll_sleep_sec (float), reconnect_delay_sec (float), max_frame_age_ms (float), rtsp_transport (str), rtsp_backend (str)
         output: None
         """
         self._source: Union[str, int] = source
@@ -278,6 +283,13 @@ class IsolatedStreamGrabber:
         self._reconnect_delay_sec: float = reconnect_delay_sec
         self._max_frame_age_ms: float = max(0.0, float(max_frame_age_ms))
         self._rtsp_transport: str = rtsp_transport.lower().strip()
+        self._rtsp_backend: str = (rtsp_backend or settings.RTSP_DEFAULT_BACKEND).lower().strip()
+        _, resolved_tag = resolve_rtsp_backend(self._rtsp_backend, source)
+        self._active_backend_label: str = (
+            f"{resolved_tag}-{self._rtsp_transport.upper()}"
+            if is_rtsp_source(source)
+            else "CV-LOCAL"
+        )
 
         self._fallback: Optional[LatestFrameGrabber] = (
             None
@@ -322,10 +334,15 @@ class IsolatedStreamGrabber:
             return
         while True:
             try:
-                is_opened, err_msg, reconnects = status_q.get_nowait()
-                self._is_opened = bool(is_opened)
-                self._last_error = err_msg
-                self._reconnect_attempts = int(reconnects)
+                payload = status_q.get_nowait()
+                self._is_opened = bool(payload[0])
+                self._last_error = payload[1]
+                self._reconnect_attempts = int(payload[2])
+                if (
+                    len(payload) >= settings.SHM_STATUS_TUPLE_LEN
+                    and payload[settings.SHM_STATUS_BACKEND_INDEX]
+                ):
+                    self._active_backend_label = str(payload[settings.SHM_STATUS_BACKEND_INDEX])
             except (queue.Empty, OSError, ValueError):
                 break
 
@@ -396,6 +413,42 @@ class IsolatedStreamGrabber:
             return self._dropped_frames
 
     @property
+    def dropped_frames_count(self) -> int:
+        """Return total count of overwritten or skipped frames in zero-backlog capture.
+
+        input: none
+        output: integer count of dropped frames
+        """
+        return self.dropped_frames
+
+    @property
+    def capture_fps(self) -> float:
+        """Return live smoothed capture frame rate measured in the isolated decoder process.
+
+        input: none
+        output: measured capture FPS float (0.0 until frames arrive)
+        """
+        if self._fallback is not None:
+            return self._fallback.capture_fps
+        with self._lock:
+            if self._shm_header is not None:
+                return float(int(self._shm_header[_HDR_CAPTURE_FPS_MILLI])) / _FPS_MILLI_SCALE
+            return 0.0
+
+    @property
+    def active_backend_label(self) -> str:
+        """Return concise active RTSP backend and transport tag (e.g., PYAV-UDP or CV-UDP).
+
+        input: none
+        output: active backend label string
+        """
+        if self._fallback is not None:
+            return self._fallback.active_backend_label
+        with self._lock:
+            self._poll_status_queue()
+            return self._active_backend_label
+
+    @property
     def stale_frames_dropped(self) -> int:
         """Return total frames rejected by the freshness age gate.
 
@@ -464,6 +517,7 @@ class IsolatedStreamGrabber:
                 target=_isolated_stream_worker,
                 args=(
                     self._source,
+                    self._rtsp_backend,
                     self._rtsp_transport,
                     self._poll_sleep_sec,
                     self._reconnect_delay_sec,
@@ -599,14 +653,8 @@ class IsolatedStreamGrabber:
                 is_stale=age_ms > self._max_frame_age_ms,
             )
             self._latest_packet = pkt
-            return FramePacket(
-                frame=pkt.frame.copy() if copy else pkt.frame,
-                timestamp=pkt.timestamp,
-                frame_id=pkt.frame_id,
-                source_fps=pkt.source_fps,
-                frame_age_ms=pkt.frame_age_ms,
-                is_stale=pkt.is_stale,
-            )
+            # frame_copy is already a freshly allocated NumPy array from SharedMemory; avoid double-copy
+            return pkt
 
     def read_fresh(
         self,

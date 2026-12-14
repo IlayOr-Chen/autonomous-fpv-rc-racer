@@ -12,7 +12,6 @@ from pathlib import Path
 import time
 from typing import Optional
 
-import cv2
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
 from PyQt6.QtGui import QCloseEvent, QImage, QKeyEvent, QPixmap, QResizeEvent
@@ -825,6 +824,13 @@ class MissionControlWindow(QMainWindow):
                         record_frame=False,
                         paint_now=True,
                     )
+                    if self._live_grabber is not None:
+                        self._set_status(
+                            f"LIVE RC | Backend: {self._live_grabber.active_backend_label} | "
+                            f"Cap: {self._live_grabber.capture_fps:.1f} FPS | "
+                            f"Age: {self._live_grabber.frame_age_ms:.1f} ms | "
+                            f"Dropped: {self._live_grabber.dropped_frames_count}"
+                        )
                 return
 
         # No new fresh RTSP frame this tick: surface offline/reconnecting status cleanly
@@ -1238,7 +1244,11 @@ class MissionControlWindow(QMainWindow):
         self._last_live_frame_mono = time.monotonic()
         self._live_watchdog_tripped = False
 
-        grabber = IsolatedStreamGrabber(source=rtsp_url, use_process=True)
+        grabber = IsolatedStreamGrabber(
+            source=rtsp_url,
+            use_process=True,
+            rtsp_backend=self._profile.rtsp_backend,
+        )
         grabber.start(blocking=False)
         self._live_grabber = grabber
 
@@ -1332,9 +1342,13 @@ class MissionControlWindow(QMainWindow):
         """
         target_w = max(1, self._video_label.width())
         target_h = max(1, self._video_label.height())
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        bgr = (
+            frame_bgr
+            if frame_bgr.flags["C_CONTIGUOUS"]
+            else np.ascontiguousarray(frame_bgr)
+        )
+        h, w, ch = bgr.shape
+        qimg = QImage(bgr.data, w, h, ch * w, QImage.Format.Format_BGR888)
         pix = QPixmap.fromImage(qimg).scaled(
             target_w,
             target_h,

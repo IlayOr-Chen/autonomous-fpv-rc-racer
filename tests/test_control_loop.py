@@ -2331,3 +2331,120 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         )
         assert st_curve in (settings.SPEED_STATE_APPROACHING_TURN, settings.SPEED_STATE_TURNING)
         assert curve_val < straight_val
+
+    def test_apex_hugging_inner_margin_committed_turn_and_gentle_exit_ramp(self) -> None:
+        """Verify inside-apex hugging respects inner-wall clearance, decays to center on exit, and exits with gentle speed ramp.
+
+        input: none
+        output: None
+        """
+        from src.vision.models import RoadBoundaryObservation
+        import numpy as np
+
+        profile = TunableProfile()
+        auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
+
+        # 1. Right turn with ample right-border clearance -> positive apex hug toward inside right
+        right_turn_open = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=280,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(320, 440), (385, 380), (465, 325)],
+                dashed_points=[(320, 440), (385, 380), (465, 325)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (385, 380), 1.08, 47.2)],
+                near_slope=0.55,
+                far_slope=0.75,
+                curvature=0.65,
+                lateral_error=0.05,
+                target_point=(385, 380),
+                curvature_delta=0.20,
+                cross_track_error_m=0.0,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                boundary_x_norm=0.75,
+                boundary_margin=0.75,
+                right_border_x_norm=0.75,
+            ),
+        )
+        for _ in range(5):
+            cmd_turn = auto.compute_command(right_turn_open, dt=0.04)
+        apex_open = auto.active_apex_hug_offset
+        assert apex_open > 0.02
+        assert cmd_turn.wheel_pct > 55.0
+
+        # 2. Inner solid border moves dangerously close (right_border_x_norm=0.22 < HARD margin) -> apex hug pulls back!
+        right_turn_tight_inner = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=280,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=right_turn_open.tracking,
+            slope=right_turn_open.slope,
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                boundary_x_norm=0.22,
+                boundary_margin=0.22,
+                right_border_x_norm=0.22,
+            ),
+        )
+        for _ in range(6):
+            auto.compute_command(right_turn_tight_inner, dt=0.04)
+        assert auto.active_apex_hug_offset < apex_open * 0.5
+
+        # 3. Straightaway exit -> apex hug decays smoothly back to 0.0 AND speed ramps gently (rate-limited!)
+        straight_exit = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=280,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.95,
+                center_points=[(320, 440), (320, 380), (320, 320)],
+                dashed_points=[(320, 440), (320, 380), (320, 320)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (320, 380), 0.0, 0.0)],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=(320, 380),
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+        )
+        prev_spd = cmd_turn.speed_pct
+        max_single_step_jump = 0.0
+        for _ in range(18):
+            cmd_ex = auto.compute_command(straight_exit, dt=0.04)
+            max_single_step_jump = max(max_single_step_jump, cmd_ex.speed_pct - prev_spd)
+            prev_spd = cmd_ex.speed_pct
+        assert abs(auto.active_apex_hug_offset) < 0.01
+        # Gentle corner-exit ramp must NEVER jump by more than ~2.5% per 40ms frame right out of the corner
+        assert max_single_step_jump <= (settings.CORNER_EXIT_ACCEL_PCT_PER_SEC * 0.04) + 1.5

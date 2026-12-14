@@ -421,6 +421,10 @@ class BottomUpLaneTracker:
         if abs(anchor_x - cal_center_full) > settings.MIN_RECONSTRUCTED_HALF_WIDTH_PX:
             self._last_known_lane_side = 1.0 if anchor_x > cal_center_full else -1.0
 
+        near_pid_y_min_full = float(pre.roi_y_start) + near_pid_y_min_work * scale_y
+        near_dashed_points = [pt for pt in dashed_points if float(pt[1]) >= near_pid_y_min_full]
+        far_preview_points = [pt for pt in dashed_points if float(pt[1]) < near_pid_y_min_full]
+
         return LaneTrackingResult(
             detected=True,
             using_turn_memory=False,
@@ -434,6 +438,8 @@ class BottomUpLaneTracker:
             last_known_lane_side=self._last_known_lane_side,
             rejected_border_contours=rejected_borders,
             near_dashed_valid=True,
+            near_dashed_points=near_dashed_points,
+            far_preview_points=far_preview_points,
         )
 
     @staticmethod

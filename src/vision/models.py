@@ -116,6 +116,8 @@ class LaneTrackingResult:
     rejected_border_contours: List[np.ndarray] = field(default_factory=list)
     near_dashed_valid: bool = False
     reconstructed_from_borders: bool = False
+    near_dashed_points: List[Tuple[int, int]] = field(default_factory=list)
+    far_preview_points: List[Tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

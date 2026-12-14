@@ -320,6 +320,8 @@ class TemporalLaneFilter:
             rejected_border_contours=tracking.rejected_border_contours,
             near_dashed_valid=tracking.near_dashed_valid,
             reconstructed_from_borders=tracking.reconstructed_from_borders,
+            near_dashed_points=tracking.near_dashed_points,
+            far_preview_points=tracking.far_preview_points,
         )
 
     @staticmethod

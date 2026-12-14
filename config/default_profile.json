@@ -34,5 +34,6 @@
   "real_max_straight_speed_pct": 48.0,
   "real_target_cruise_speed_pct": 35.0,
   "real_min_curve_speed_pct": 20.0,
-  "real_max_safe_corner_speed_pct": 28.0
+  "real_max_safe_corner_speed_pct": 28.0,
+  "rtsp_backend": "auto"
 }

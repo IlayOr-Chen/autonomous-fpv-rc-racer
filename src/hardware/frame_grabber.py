@@ -254,6 +254,39 @@ class LatestFrameGrabber:
             return self._dropped_frames
 
     @property
+    def dropped_frames_count(self) -> int:
+        """Return total overwritten unread frame count matching IsolatedStreamGrabber API.
+
+        input: none
+        output: integer count of dropped frames
+        """
+        return self.dropped_frames
+
+    @property
+    def capture_fps(self) -> float:
+        """Return live smoothed capture frame rate computed from inter-frame arrival interval.
+
+        input: none
+        output: measured capture FPS float
+        """
+        with self._lock:
+            interval = self._capture_interval_ms
+        if interval <= settings.EPSILON_SAFE_DIV:
+            return 0.0
+        return settings.MS_PER_SECOND / interval
+
+    @property
+    def active_backend_label(self) -> str:
+        """Return active OpenCV transport label for in-process grabber status reporting.
+
+        input: none
+        output: backend label string such as CV-UDP or CV-LOCAL
+        """
+        if isinstance(self._source, str) and self._source.lower().startswith("rtsp://"):
+            return f"CV-{self._rtsp_transport.upper()}"
+        return "CV-LOCAL"
+
+    @property
     def stale_frames_dropped(self) -> int:
         """Return number of frames rejected by the freshness age gate.
 

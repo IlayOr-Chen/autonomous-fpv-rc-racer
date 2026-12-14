@@ -53,6 +53,7 @@ class AdaptiveSpeedController:
         self._brake_pulse_frames: int = 0
         self._prev_turn_queued: bool = False
         self._is_live_rc: bool = False
+        self._corner_exit_timer_sec: float = 0.0
 
     @property
     def is_live_rc(self) -> bool:
@@ -118,6 +119,7 @@ class AdaptiveSpeedController:
         self._last_commanded_speed = None
         self._brake_pulse_frames = 0
         self._prev_turn_queued = False
+        self._corner_exit_timer_sec = 0.0
 
     @property
     def last_corner_phase(self) -> str:
@@ -561,7 +563,15 @@ class AdaptiveSpeedController:
             min(settings.SPEED_PERCENT_MAX, float(target_speed)),
         )
 
-        # 6. Asymmetric speed rate limiting (instant cut on Turn Queue/brake pulse, gradual accel)
+        if self._speed_state in (
+            settings.SPEED_STATE_TURNING,
+            settings.SPEED_STATE_APPROACHING_TURN,
+        ) or turn_active_now:
+            self._corner_exit_timer_sec = settings.CORNER_EXIT_RAMP_DURATION_SEC
+        elif self._corner_exit_timer_sec > 0.0:
+            self._corner_exit_timer_sec = max(0.0, self._corner_exit_timer_sec - safe_dt)
+
+        # 6. Asymmetric speed rate limiting (instant cut on Turn Queue/brake pulse, gentle corner-exit ramp)
         if (
             self._last_commanded_speed is None
             or target_speed <= settings.SPEED_PERCENT_MIN
@@ -573,11 +583,18 @@ class AdaptiveSpeedController:
             max_drop = settings.SPEED_MAX_DECEL_PCT_PER_SEC * safe_dt
             slewed_speed = max(target_speed, self._last_commanded_speed - max_drop)
         else:
-            accel_rate = (
-                settings.REAL_SPEED_MAX_ACCEL_PCT_PER_SEC
-                if self._is_live_rc
-                else settings.SPEED_MAX_ACCEL_PCT_PER_SEC
-            )
+            if self._corner_exit_timer_sec > 0.0:
+                accel_rate = (
+                    settings.CORNER_EXIT_ACCEL_PCT_PER_SEC
+                    if self._is_live_rc
+                    else settings.SIM_CORNER_EXIT_ACCEL_PCT_PER_SEC
+                )
+            else:
+                accel_rate = (
+                    settings.REAL_SPEED_MAX_ACCEL_PCT_PER_SEC
+                    if self._is_live_rc
+                    else settings.SPEED_MAX_ACCEL_PCT_PER_SEC
+                )
             max_rise = accel_rate * safe_dt
             slewed_speed = min(target_speed, self._last_commanded_speed + max_rise)
 

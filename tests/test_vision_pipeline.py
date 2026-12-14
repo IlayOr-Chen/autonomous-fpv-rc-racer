@@ -1077,3 +1077,66 @@ class TestTeslaOverlayRenderer:
         assert abs(vis.slope.lateral_error) < 0.15
         assert vis.boundary.left_border_x_norm is not None
         assert vis.boundary.right_border_x_norm is not None
+
+    def test_erratic_phantom_border_rejected_and_distant_unchained_clutter_ignored(self) -> None:
+        """Verify erratic non-road blobs never form crossing borders and unchained distant clutter is ignored.
+
+        input: none
+        output: None
+        """
+        import time
+
+        frame = np.full((480, 640, 3), (225, 225, 225), dtype=np.uint8)
+        frame[:240, :] = (115, 112, 110)
+        # Clean left and right perspective borders
+        cv2.line(frame, (105, 479), (195, 268), (20, 20, 20), 10)
+        cv2.line(frame, (535, 479), (445, 268), (20, 20, 20), 10)
+        # Genuine bottom-up centered dashes (near + chained far preview)
+        for dy in (425, 365, 305):
+            cv2.rectangle(frame, (313, dy), (327, dy + 22), (20, 20, 20), -1)
+        # Distant isolated clutter blob far off to the right in upper ROI (not chained to track!)
+        cv2.rectangle(frame, (575, 275), (605, 295), (20, 20, 20), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.process(frame, dt=settings.SIM_DT_SEC, build_debug_mask=False)
+        t0 = time.perf_counter()
+        n_runs = 20
+        vis = None
+        for _ in range(n_runs):
+            vis = pipeline.process(frame, dt=settings.SIM_DT_SEC, build_debug_mask=False)
+        avg_ms = ((time.perf_counter() - t0) * settings.MS_PER_SECOND) / float(n_runs)
+
+        assert vis is not None
+        assert avg_ms < 15.0
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.near_dashed_points) >= 1
+        assert len(vis.tracking.far_preview_points) >= 1
+        # Every tracked dash stays centered (distant clutter at x=590 completely ignored)
+        for px, _ in vis.tracking.dashed_points:
+            assert abs(px - 320) < 35
+        # Borders never cross and stay smoothly ordered
+        assert vis.boundary.left_border_x_norm is not None
+        assert vis.boundary.right_border_x_norm is not None
+        assert vis.boundary.left_border_x_norm < vis.boundary.right_border_x_norm
+
+        # Erratic crumpled zig-zag stroke must be rejected by smoothness geometry gate
+        from src.vision import RoadBoundaryObserver
+
+        zigzag_pts = [(100.0, 140.0), (145.0, 120.0), (95.0, 100.0), (150.0, 80.0), (105.0, 60.0)]
+        dummy_road = np.full((160, 320), True, dtype=bool)
+        assert RoadBoundaryObserver._is_valid_border_geometry(
+            work_pts=zigzag_pts,
+            bw=55,
+            bh=80,
+            roi_w=320,
+            side=settings.BOUNDARY_SIDE_LEFT,
+            slope_rad=0.1,
+            left_road=0.1,
+            right_road=0.9,
+            is_thin_horiz_wall=False,
+            road_bool=dummy_road,
+            by=60,
+            y1=140,
+            bx=95,
+            x1=150,
+        ) is False

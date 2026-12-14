@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import ProfileManager, TunableProfile, settings
-from src.hardware import LatestFrameGrabber, RCCarDriver, UDPProtocol
+from src.hardware import IsolatedStreamGrabber, LatestFrameGrabber, RCCarDriver, UDPProtocol
 from src.vision import ColorAgnosticVisionPipeline
 
 
@@ -418,6 +418,206 @@ class TrackSetupWizard:
         )
         return median_ms
 
+    @staticmethod
+    def render_stopwatch_panel(
+        now_wall_sec: float,
+        backend_label: str,
+        capture_fps: float,
+        frame_age_ms: float,
+        dropped_count: int,
+    ) -> np.ndarray:
+        """Render the high-contrast millisecond clock and sweeping timing bar for glass-to-glass calibration.
+
+        input: now_wall_sec (float), backend_label (str), capture_fps (float), frame_age_ms (float), dropped_count (int)
+        output: BGR uint8 stopwatch canvas matching STOPWATCH_PANEL_HEIGHT_PX x STOPWATCH_PANEL_WIDTH_PX
+        """
+        w = settings.STOPWATCH_PANEL_WIDTH_PX
+        h = settings.STOPWATCH_PANEL_HEIGHT_PX
+        panel = np.full(
+            (h, w, settings.BGR_CHANNEL_COUNT),
+            settings.COLOR_HUD_BG_BGR,
+            dtype=np.uint8,
+        )
+
+        total_ms = int(round(now_wall_sec * settings.MS_PER_SECOND))
+        ms_part = total_ms % settings.STOPWATCH_CYCLE_MS
+        lt = time.localtime(now_wall_sec)
+        clock_text = f"{lt.tm_hour:02d}:{lt.tm_min:02d}:{lt.tm_sec:02d}.{ms_part:03d}"
+
+        cv2.putText(
+            panel,
+            "LIVE GLASS-TO-GLASS STOPWATCH",
+            (settings.STOPWATCH_BAR_MARGIN_X_PX, settings.STOPWATCH_TITLE_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_TITLE_FONT_SCALE,
+            settings.COLOR_CYAN_CARPET_BGR,
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            clock_text,
+            (settings.STOPWATCH_BAR_MARGIN_X_PX, settings.STOPWATCH_CLOCK_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_CLOCK_FONT_SCALE,
+            settings.COLOR_YELLOW_CENTER_BGR,
+            settings.STOPWATCH_CLOCK_THICKNESS,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            f"MS CYCLE: {ms_part:03d} ms",
+            (settings.STOPWATCH_BAR_MARGIN_X_PX, settings.STOPWATCH_MS_LABEL_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_MS_FONT_SCALE,
+            settings.COLOR_HUD_TEXT_BGR,
+            2,
+            cv2.LINE_AA,
+        )
+
+        # Sweeping 1000 ms progress bar with 100 ms tick grid
+        bar_x0 = settings.STOPWATCH_BAR_MARGIN_X_PX
+        bar_x1 = w - settings.STOPWATCH_BAR_MARGIN_X_PX
+        bar_w = max(1, bar_x1 - bar_x0)
+        bar_y0 = settings.STOPWATCH_BAR_TOP_Y_PX
+        bar_y1 = bar_y0 + settings.STOPWATCH_BAR_HEIGHT_PX
+        cv2.rectangle(panel, (bar_x0, bar_y0), (bar_x1, bar_y1), settings.COLOR_DEBUG_BORDER_BGR, 2)
+        fill_x = bar_x0 + int(round((float(ms_part) / float(settings.STOPWATCH_CYCLE_MS)) * float(bar_w)))
+        cv2.rectangle(
+            panel,
+            (bar_x0 + 2, bar_y0 + 2),
+            (max(bar_x0 + 2, fill_x), bar_y1 - 2),
+            settings.COLOR_YELLOW_CENTER_BGR,
+            -1,
+        )
+        for tick_ms in range(0, settings.STOPWATCH_CYCLE_MS + 1, settings.STOPWATCH_TICK_STEP_MS):
+            tx = bar_x0 + int(round((float(tick_ms) / float(settings.STOPWATCH_CYCLE_MS)) * float(bar_w)))
+            cv2.line(
+                panel,
+                (tx, bar_y0),
+                (tx, bar_y1 + settings.STOPWATCH_TICK_OVERHANG_PX),
+                settings.COLOR_HUD_TEXT_BGR,
+                1,
+            )
+
+        cv2.putText(
+            panel,
+            f"Backend: {backend_label} | Cap: {capture_fps:.1f} FPS",
+            (bar_x0, bar_y1 + settings.STOPWATCH_STATUS1_OFFSET_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_STATUS_FONT_SCALE,
+            settings.COLOR_HUD_TEXT_BGR,
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            f"Frame Age: {frame_age_ms:.1f} ms | Dropped: {dropped_count}",
+            (bar_x0, bar_y1 + settings.STOPWATCH_STATUS2_OFFSET_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_STATUS_FONT_SCALE,
+            settings.COLOR_CYAN_CARPET_BGR,
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            "Point RC camera here -> snap phone photo -> press Q",
+            (bar_x0, h - settings.STOPWATCH_FOOTER_MARGIN_Y_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.STOPWATCH_FOOTER_FONT_SCALE,
+            settings.COLOR_HUD_TEXT_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+        return panel
+
+    def run_stopwatch_calibration(
+        self,
+        rtsp_url: str = settings.DEFAULT_RTSP_URL,
+        dry_run: bool = False,
+    ) -> float:
+        """Display side-by-side millisecond stopwatch + live RC camera feed and save measured glass-to-glass latency.
+
+        input: rtsp_url (str) live RTSP stream URL, dry_run (bool) skip JSON persistence when True
+        output: saved real_car_latency_ms float value
+        """
+        profile = ProfileManager.load(self._profile_path)
+        grabber = IsolatedStreamGrabber(
+            source=rtsp_url,
+            use_process=True,
+            rtsp_backend=profile.rtsp_backend,
+        )
+        print("\n=== GLASS-TO-GLASS LATENCY STOPWATCH ===")
+        print(f"Stream: {rtsp_url} (backend={profile.rtsp_backend})")
+        print("Point the RC car camera at this window, snap a phone photo, then press Q or ESC.")
+        grabber.start(blocking=False)
+
+        w = settings.STOPWATCH_PANEL_WIDTH_PX
+        h = settings.STOPWATCH_PANEL_HEIGHT_PX
+        try:
+            while True:
+                pkt = grabber.read_latest(copy=False)
+                left_panel = self.render_stopwatch_panel(
+                    now_wall_sec=time.time(),
+                    backend_label=grabber.active_backend_label,
+                    capture_fps=grabber.capture_fps,
+                    frame_age_ms=grabber.frame_age_ms,
+                    dropped_count=grabber.dropped_frames_count,
+                )
+                if pkt is not None and pkt.frame is not None and pkt.frame.size > 0:
+                    right_panel = cv2.resize(pkt.frame, (w, h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    right_panel = np.full(
+                        (h, w, settings.BGR_CHANNEL_COUNT),
+                        settings.COLOR_HUD_BG_BGR,
+                        dtype=np.uint8,
+                    )
+                    cv2.putText(
+                        right_panel,
+                        "Waiting for Live RC RTSP Feed...",
+                        (settings.STOPWATCH_BAR_MARGIN_X_PX, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        settings.STOPWATCH_WAIT_FONT_SCALE,
+                        settings.COLOR_CYAN_CARPET_BGR,
+                        2,
+                        cv2.LINE_AA,
+                    )
+                combined = np.hstack((left_panel, right_panel))
+                cv2.imshow(settings.STOPWATCH_WINDOW_TITLE, combined)
+                key = cv2.waitKey(settings.STOPWATCH_REFRESH_WAIT_MS) & settings.STOPWATCH_KEY_MASK
+                if key in (ord("q"), ord("Q"), settings.STOPWATCH_ESC_KEY_CODE):
+                    break
+        finally:
+            grabber.stop()
+            cv2.destroyAllWindows()
+
+        raw_ms = input(
+            f"Enter measured glass-to-glass latency in ms "
+            f"(press Enter to keep {profile.real_car_latency_ms:.1f} ms): "
+        ).strip()
+        measured_ms = profile.real_car_latency_ms
+        if raw_ms:
+            try:
+                parsed = float(raw_ms)
+                measured_ms = round(
+                    max(
+                        settings.MIN_SYSTEM_LATENCY_MS,
+                        min(settings.MAX_SYSTEM_LATENCY_MS, parsed),
+                    ),
+                    1,
+                )
+            except ValueError:
+                print(f"Invalid number '{raw_ms}'; keeping {measured_ms:.1f} ms.")
+
+        if not dry_run:
+            updated = TunableProfile.from_dict(
+                {**profile.to_dict(), "real_car_latency_ms": measured_ms}
+            )
+            ProfileManager.save(updated, self._profile_path)
+            print(f"[Stopwatch] Saved real_car_latency_ms = {measured_ms:.1f} ms to {self._profile_path}")
+        return measured_ms
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for scripts/track_setup.py.
@@ -437,6 +637,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hardware",
         action="store_true",
         help="Run interactive live RC car motor floor, steering trim/max-lock, and RTSP latency calibration.",
+    )
+    parser.add_argument(
+        "--stopwatch",
+        action="store_true",
+        help="Open side-by-side millisecond stopwatch and live RTSP feed to measure glass-to-glass latency.",
     )
     parser.add_argument(
         "--data-dir",
@@ -472,7 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if not args.horizon and not args.hardware:
+    if not args.horizon and not args.hardware and not args.stopwatch:
         parser.print_help()
         return 0
 
@@ -481,6 +686,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wizard.run_horizon_calibration(dry_run=bool(args.dry_run))
     if args.hardware:
         wizard.run_hardware_calibration(rtsp_url=args.rtsp_url)
+    if args.stopwatch:
+        wizard.run_stopwatch_calibration(rtsp_url=args.rtsp_url, dry_run=bool(args.dry_run))
     return 0
 
 

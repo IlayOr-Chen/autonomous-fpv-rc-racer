@@ -147,7 +147,7 @@ class ColorAgnosticPreprocessor:
                 int(round(float(roi_h) * float(work_w) / float(max(1, width)))),
             )
             work_h = min(roi_h, work_h)
-            roi_work_bgr = cv2.resize(roi_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            roi_work_bgr = cv2.resize(roi_bgr, (work_w, work_h), interpolation=cv2.INTER_LINEAR)
         else:
             work_h = roi_h
             roi_work_bgr = roi_bgr
@@ -245,7 +245,16 @@ class ColorAgnosticPreprocessor:
         x0 = int(roi_w * settings.ROAD_PATCH_X_START_RATIO)
         x1 = max(x0 + 1, int(roi_w * settings.ROAD_PATCH_X_END_RATIO))
         patch = roi_gray[y0:y1, x0:x1]
-        counts = np.bincount(patch.ravel())
+        median_luma = self._fast_uint8_percentile(patch.ravel(), settings.WHEEL_PERCENT_CENTER)
+        abs_dev = cv2.absdiff(patch, int(round(median_luma)))
+        mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
+
+        # Sample dark/bright contrast tails over wider lower ROI so inter-dash gaps never flip polarity
+        ty0 = int(roi_h * settings.POLARITY_TAIL_Y_START_RATIO)
+        tx0 = int(roi_w * settings.POLARITY_TAIL_X_START_RATIO)
+        tx1 = max(tx0 + 1, int(roi_w * settings.POLARITY_TAIL_X_END_RATIO))
+        tail_patch = roi_gray[ty0:y1:settings.VISION_DEBUG_STRIDE, tx0:tx1:settings.VISION_DEBUG_STRIDE]
+        counts = np.bincount(tail_patch.ravel())
         cdf = np.cumsum(counts)
         total = float(max(1, int(cdf[-1])))
         low_p = float(
@@ -253,18 +262,11 @@ class ColorAgnosticPreprocessor:
                 cdf, max(1, int(round((settings.POLARITY_TAIL_LOW_PERCENTILE / settings.PERCENT_SCALE) * total)))
             )
         )
-        median_luma = float(
-            np.searchsorted(
-                cdf, max(1, int(round((settings.WHEEL_PERCENT_CENTER / settings.PERCENT_SCALE) * total)))
-            )
-        )
         high_p = float(
             np.searchsorted(
                 cdf, max(1, int(round((settings.POLARITY_TAIL_HIGH_PERCENTILE / settings.PERCENT_SCALE) * total)))
             )
         )
-        abs_dev = cv2.absdiff(patch, int(round(median_luma)))
-        mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
         dark_tail = max(0.0, median_luma - low_p)
         bright_tail = max(0.0, high_p - median_luma)
         return (median_luma, mad, dark_tail, bright_tail)
@@ -326,6 +328,7 @@ class ColorAgnosticPreprocessor:
             return self._last_polarity
         if (
             bright_tail > (dark_tail + margin)
+            and road_luma < settings.POLARITY_MID_DARK_MAX_LUMA
             and (
                 self._last_polarity != settings.POLARITY_DARK_ON_LIGHT
                 or bright_tail >= settings.POLARITY_BARE_FLOOR_BRIGHT_MIN_TAIL

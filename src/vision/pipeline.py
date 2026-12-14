@@ -57,6 +57,7 @@ class ColorAgnosticVisionPipeline:
         self._preprocessor: ColorAgnosticPreprocessor = ColorAgnosticPreprocessor(
             self._profile
         )
+        self._boundary_observer: RoadBoundaryObserver = RoadBoundaryObserver()
         self._tracker: BottomUpLaneTracker = BottomUpLaneTracker()
         self._lane_filter: TemporalLaneFilter = TemporalLaneFilter()
         self._is_live_rc_source: bool = False
@@ -155,6 +156,7 @@ class ColorAgnosticVisionPipeline:
         output: None
         """
         self._preprocessor.reset()
+        self._boundary_observer.reset()
         self._tracker.reset()
         self._lane_filter.reset()
         self._dynamic_lane_width_ratio = settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * 2.0
@@ -179,8 +181,8 @@ class ColorAgnosticVisionPipeline:
         step_dt = float(dt) if dt is not None else settings.SIM_DT_SEC
 
         pre = self._preprocessor.process(frame_bgr, compute_edges=build_debug_mask)
-        # 1. Detect solid outer road borders FIRST and build opaque-wall occlusion mask
-        boundary = RoadBoundaryObserver.observe(
+        # 1. Detect solid outer road borders FIRST with temporal smoothing & build opaque-wall occlusion mask
+        boundary = self._boundary_observer.observe_tracked(
             pre=pre,
             frame_width=width,
             camera_center_offset_pct=self._profile.camera_center_offset_pct,

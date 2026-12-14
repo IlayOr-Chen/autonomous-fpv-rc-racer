@@ -91,6 +91,7 @@ class AutopilotController:
         self._straight_smooth_wheel: float = settings.WHEEL_PERCENT_CENTER
         self._straight_outlier_streak: int = 0
         self._in_straight_lock: bool = False
+        self._apex_hug_offset: float = 0.0
 
     @property
     def mode(self) -> str:
@@ -139,6 +140,15 @@ class AutopilotController:
             str: Active driving state identifier.
         """
         return self._fsm.state
+
+    @property
+    def active_apex_hug_offset(self) -> float:
+        """Return currently smoothed inside-apex lateral target offset in [-APEX_HUG_OFFSET_RATIO, +APEX_HUG_OFFSET_RATIO].
+
+        input: none
+        output: signed lateral apex-hug offset float (<0 hugs left inside apex, >0 hugs right inside apex, 0.0 center)
+        """
+        return self._apex_hug_offset
 
     @property
     def committed_turn_dir(self) -> int:
@@ -305,10 +315,12 @@ class AutopilotController:
         self._straight_dropout_frames = 0
         self._was_calm_straight = False
         self._smooth_near_slope = None
+        self._apex_hug_offset = 0.0
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
+        self._apex_hug_offset = 0.0
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -368,10 +380,12 @@ class AutopilotController:
         self._straight_dropout_frames = 0
         self._was_calm_straight = False
         self._smooth_near_slope = None
+        self._apex_hug_offset = 0.0
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
+        self._apex_hug_offset = 0.0
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -418,10 +432,12 @@ class AutopilotController:
         self._straight_dropout_frames = 0
         self._was_calm_straight = False
         self._smooth_near_slope = None
+        self._apex_hug_offset = 0.0
         self._smooth_far_slope = None
         self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
+        self._apex_hug_offset = 0.0
 
     def compute_command(
         self,
@@ -560,28 +576,7 @@ class AutopilotController:
             comp_near_err = vision.e_near
             comp_far_err = vision.e_far
 
-        # 1. Light integral/derivative trim via dt-normalized PID + unified Image-Space PD+FF Core
-        _, p_term, i_term, d_term, ff_term = self._pid.compute(
-            lateral_error=comp_lat_err,
-            curvature=curv,
-            dt=safe_dt,
-        )
-        hybrid_out = self._hybrid.compute(
-            near_slope=comp_near_slope,
-            far_slope=comp_far_slope,
-            curvature_delta=comp_delta,
-            cross_track_error_m=comp_cte_m,
-            speed_mps=est_speed_mps,
-            ground_points=comp_ground_pts,
-            pid_trim_pct=i_term + d_term,
-            lateral_error=comp_lat_err,
-            far_lateral_error=comp_far_err,
-            latency_ms=self._latency_comp.latency_ms,
-            dt=safe_dt,
-            near_lateral_error=comp_near_err,
-        )
-
-        # 2. Predictive Turn Memory Planner (queues upcoming turns strictly from genuine chained dashes)
+        # 1. Predictive Turn Memory Planner (queues upcoming turns strictly from genuine chained dashes)
         num_dashes = len(vision.tracking.dashed_points)
         chain_tip_x_norm = self._compute_chain_tip_x_norm(vision)
         tm_decision = self._turn_memory.update(
@@ -606,6 +601,43 @@ class AutopilotController:
             max(vision.bend_metric, tm_decision.upcoming_turn.sharpness)
             if (tm_decision.upcoming_turn is not None and tm_decision.executing)
             else vision.bend_metric
+        )
+
+        # 1b. Slight inside-apex hugging bounded safely away from the inside solid border
+        apex_offset = self._update_apex_hug_offset(
+            vision=vision,
+            comp_near_slope=comp_near_slope,
+            comp_far_slope=comp_far_slope,
+            comp_lat_err=comp_lat_err,
+            queued_dir=(
+                tm_decision.upcoming_turn.direction
+                if tm_decision.upcoming_turn is not None
+                else 0
+            ),
+        )
+        apex_lat_err = max(-1.0, min(1.0, comp_lat_err + apex_offset))
+        apex_near_err = max(-1.0, min(1.0, comp_near_err + apex_offset))
+        apex_cte_m = comp_cte_m + apex_offset * half_lane_m
+
+        # 2. Light integral/derivative trim via dt-normalized PID + unified Image-Space PD+FF Core
+        _, p_term, i_term, d_term, ff_term = self._pid.compute(
+            lateral_error=apex_lat_err,
+            curvature=curv,
+            dt=safe_dt,
+        )
+        hybrid_out = self._hybrid.compute(
+            near_slope=comp_near_slope,
+            far_slope=comp_far_slope,
+            curvature_delta=comp_delta,
+            cross_track_error_m=apex_cte_m,
+            speed_mps=est_speed_mps,
+            ground_points=comp_ground_pts,
+            pid_trim_pct=i_term + d_term,
+            lateral_error=apex_lat_err,
+            far_lateral_error=comp_far_err,
+            latency_ms=self._latency_comp.latency_ms,
+            dt=safe_dt,
+            near_lateral_error=apex_near_err,
         )
 
         # 3. Preview-based adaptive longitudinal speed (early high-speed braking + front-wall caution)
@@ -966,6 +998,13 @@ class AutopilotController:
                     turn_dir = -1
             if turn_dir == 0 and abs(vision.open_corridor_bias) >= settings.WALL_OPEN_BIAS_THRESHOLD:
                 turn_dir = 1 if vision.open_corridor_bias > 0.0 else -1
+            elif (
+                turn_dir == 0
+                and vision.boundary_margin > settings.BOUNDARY_TURN_TIGHT_MARGIN_NORM
+                and abs(vision.boundary_slope) >= settings.APEX_HUG_MIN_SLOPE_RAD
+            ):
+                # Border is comfortably far away and curving -> follow its curve direction around the corner
+                turn_dir = 1 if vision.boundary_slope > 0.0 else -1
             elif turn_dir == 0 and vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
                 turn_dir = 1
             elif turn_dir == 0 and vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT:
@@ -1241,6 +1280,82 @@ class AutopilotController:
             emergency_stop=False,
             allow_reverse=allow_reverse,
         )
+
+    def _update_apex_hug_offset(
+        self,
+        vision: VisionResult,
+        comp_near_slope: float,
+        comp_far_slope: float,
+        comp_lat_err: float,
+        queued_dir: int,
+    ) -> float:
+        """Compute smooth inside-apex lateral target offset bounded strictly away from inner road border.
+
+        input: vision (VisionResult), comp_near_slope (float), comp_far_slope (float), comp_lat_err (float), queued_dir (int)
+        output: smoothed signed lateral target offset float (<0 hugs left apex, >0 hugs right apex, 0.0 center)
+        """
+        turn_signal = (
+            settings.APEX_HUG_NEAR_SLOPE_WEIGHT * comp_near_slope
+            + settings.APEX_HUG_FAR_SLOPE_WEIGHT * comp_far_slope
+        )
+        abs_sig = abs(turn_signal)
+        target_offset = 0.0
+
+        apex_max_ratio = (
+            settings.APEX_HUG_OFFSET_RATIO
+            if self._is_live_rc_source
+            else settings.SIM_APEX_HUG_OFFSET_RATIO
+        )
+        if queued_dir != 0 and abs_sig < settings.APEX_HUG_MIN_SLOPE_RAD:
+            # Proactive mild inside-apex pre-positioning when TurnMemory queues an upcoming corner
+            target_offset = (
+                float(queued_dir)
+                * apex_max_ratio
+                * settings.APEX_HUG_QUEUED_SCALE
+            )
+        elif abs_sig >= settings.APEX_HUG_MIN_SLOPE_RAD:
+            span = max(
+                settings.EPSILON_SAFE_DIV,
+                settings.APEX_HUG_FULL_SLOPE_RAD - settings.APEX_HUG_MIN_SLOPE_RAD,
+            )
+            strength = min(1.0, (abs_sig - settings.APEX_HUG_MIN_SLOPE_RAD) / span)
+            sign = 1.0 if turn_signal > 0.0 else -1.0
+            target_offset = sign * apex_max_ratio * strength
+
+        # If car is already positioned toward the inside of the turn, never pull further inward
+        if abs(target_offset) > settings.EPSILON_SAFE_DIV:
+            turn_sign = 1.0 if target_offset > 0.0 else -1.0
+            if (turn_sign * comp_lat_err) < -settings.APEX_HUG_INSIDE_LAT_ERR_LIMIT:
+                target_offset = 0.0
+
+        # Strict inner-wall safety margin guard: never push target into or near the inside solid border!
+        if abs(target_offset) > settings.EPSILON_SAFE_DIV and vision.boundary_visible:
+            inner_clearance: Optional[float] = None
+            if target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
+                inner_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
+            elif target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
+                inner_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
+            if inner_clearance is not None and inner_clearance < settings.APEX_HUG_MIN_INNER_WALL_MARGIN:
+                margin_span = max(
+                    settings.EPSILON_SAFE_DIV,
+                    settings.APEX_HUG_MIN_INNER_WALL_MARGIN - settings.APEX_HUG_HARD_INNER_WALL_MARGIN,
+                )
+                safe_scale = max(
+                    0.0,
+                    min(1.0, (inner_clearance - settings.APEX_HUG_HARD_INNER_WALL_MARGIN) / margin_span),
+                )
+                target_offset *= safe_scale
+
+        # Smoothly engage into corner and smoothly decay back to 0.0 dead-center on exit
+        alpha = (
+            settings.APEX_HUG_ENGAGE_ALPHA
+            if abs(target_offset) > abs(self._apex_hug_offset)
+            else settings.APEX_HUG_RELEASE_ALPHA
+        )
+        self._apex_hug_offset = (1.0 - alpha) * self._apex_hug_offset + alpha * target_offset
+        if abs(self._apex_hug_offset) < settings.APEX_HUG_ZERO_SNAP_EPS and target_offset == 0.0:
+            self._apex_hug_offset = 0.0
+        return self._apex_hug_offset
 
     @staticmethod
     def apply_to_car(car: CarInterface, command: ControlCommand) -> None:

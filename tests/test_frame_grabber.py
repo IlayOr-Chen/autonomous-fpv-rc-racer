@@ -583,6 +583,78 @@ class TestLatestFrameGrabber:
         assert grabber._proc is None
         assert grabber._shm is None
 
+    def test_rtsp_backend_selection_ffmpeg_pipe_cmd_and_stopwatch_panel(self) -> None:
+        """Verify zero-buffer RTSP backend resolution, single-threaded FFmpeg command flags, and stopwatch UI panel.
+
+        input: none
+        output: None
+        """
+        from scripts.track_setup import TrackSetupWizard
+        from src.hardware import (
+            IsolatedStreamGrabber,
+            build_ffmpeg_pipe_command,
+            resolve_rtsp_backend,
+        )
+
+        # 1. Explicit opencv and local-file sources resolve cleanly to opencv
+        assert resolve_rtsp_backend("opencv", "rtsp://172.16.11.1/live/ch00_1") == ("opencv", "CV")
+        assert resolve_rtsp_backend("auto", "data/4.mp4") == ("opencv", "CV")
+        auto_backend, auto_tag = resolve_rtsp_backend("auto", "rtsp://172.16.11.1/live/ch00_1")
+        assert auto_backend in settings.VALID_RTSP_BACKENDS
+        assert auto_tag in ("PYAV", "FFMPEG", "CV")
+
+        # 2. Hardened OpenCV RTSP options include zero-buffer & socket buffer_size flags
+        udp_opts = LatestFrameGrabber._resolve_rtsp_option_candidates(settings.RTSP_TRANSPORT_UDP)[0]
+        for token in (
+            "rtsp_transport;udp",
+            "fflags;nobuffer",
+            "flags;low_delay",
+            "probesize;32",
+            "analyzeduration;0",
+            "reorder_queue_size;0",
+            "max_delay;0",
+            "buffer_size;262144",
+        ):
+            assert token in udp_opts
+
+        # 3. Direct FFmpeg subprocess pipe command enforces single-threaded decode & zero-delay flags
+        cmd = build_ffmpeg_pipe_command("rtsp://172.16.11.1/live/ch00_1", "udp", 640, 480)
+        assert "-threads" in cmd and cmd[cmd.index("-threads") + 1] == "1"
+        assert "nobuffer" in cmd
+        assert "low_delay" in cmd
+        assert "bgr24" in cmd
+        assert "pipe:1" in cmd
+
+        # 4. Zero-backlog grabber exposes dropped_frames_count, capture_fps, and active_backend_label
+        mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.001)
+        g = IsolatedStreamGrabber(
+            source="rtsp://172.16.11.1/live/ch00_1",
+            use_process=False,
+            capture_factory=lambda _s: mock_cap,
+        )
+        assert g.start(blocking=True) is True
+        try:
+            time.sleep(0.05)
+            assert g.dropped_frames_count >= 1
+            assert g.capture_fps > 0.0
+            assert "CV-" in g.active_backend_label
+        finally:
+            g.stop()
+
+        # 5. Glass-to-glass stopwatch panel renders valid BGR canvas cleanly
+        panel = TrackSetupWizard.render_stopwatch_panel(
+            now_wall_sec=time.time(),
+            backend_label=f"{auto_tag}-UDP",
+            capture_fps=27.5,
+            frame_age_ms=8.2,
+            dropped_count=12,
+        )
+        assert panel.shape == (
+            settings.STOPWATCH_PANEL_HEIGHT_PX,
+            settings.STOPWATCH_PANEL_WIDTH_PX,
+            settings.BGR_CHANNEL_COUNT,
+        )
+
 
 class TestVideoFilePlayer:
     """Tests local video playback controls (Play, Pause, Step, Replay, Loop).
