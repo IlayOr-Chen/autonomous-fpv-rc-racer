@@ -618,10 +618,15 @@ class TestLatestFrameGrabber:
             assert token in udp_opts
 
         # 3. Direct FFmpeg subprocess pipe command enforces single-threaded decode & low-bandwidth yuv420p
-        cmd = build_ffmpeg_pipe_command("rtsp://172.16.11.1/live/ch00_1", "udp", 640, 480)
+        cmd = build_ffmpeg_pipe_command("rtsp://172.16.11.1/live/ch00_1", "udp", 640, 360)
+        assert "-nostats" in cmd
         assert "-threads" in cmd and cmd[cmd.index("-threads") + 1] == "1"
-        assert "nobuffer" in cmd
-        assert "low_delay" in cmd
+        assert "-fflags" in cmd and cmd[cmd.index("-fflags") + 1] == settings.RTSP_FFMPEG_PIPE_FFLAGS
+        assert "-flags" in cmd and cmd[cmd.index("-flags") + 1] == "low_delay"
+        assert "-probesize" in cmd and cmd[cmd.index("-probesize") + 1] == "32768"
+        assert "-analyzeduration" in cmd and cmd[cmd.index("-analyzeduration") + 1] == "100000"
+        assert "-fps_mode" in cmd and cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+        assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "640x360"
         assert "yuv420p" in cmd
         assert "pipe:1" in cmd
 
@@ -804,3 +809,268 @@ class TestVideoFilePlayer:
             assert grabber.stale_frames_dropped >= 1
         finally:
             grabber.stop()
+
+    def test_ffmpeg_pipe_partial_chunks_single_slot_overwrite_flags_and_stopwatch(
+        self,
+        monkeypatch: object,
+    ) -> None:
+        """Verify chunked _read_exact, zero-queue single-slot overwrite, Popen devnull/bufsize=0 flags, and --stopwatch resilience.
+
+        input: monkeypatch (object) pytest monkeypatch fixture
+        output: None
+        """
+        import subprocess
+        from scripts.track_setup import TrackSetupWizard
+        from src.hardware import (
+            DirectFFmpegStreamGrabber,
+            FFmpegPipeZeroLagStream,
+            FramePacket,
+            build_ffmpeg_pipe_command,
+        )
+
+        # 1. _read_exact handles fragmented/partial Windows pipe chunks cleanly across multiple frames
+        class _FragmentedPipe:
+            """Binary stream stub returning small irregular byte chunks like Windows pipes.
+
+            input: payload (bytes), chunk_sizes (tuple[int, ...]), use_readinto (bool)
+            output: fragmented pipe reader stub
+            """
+
+            def __init__(
+                self,
+                payload: bytes,
+                chunk_sizes: Tuple[int, ...],
+                use_readinto: bool,
+            ) -> None:
+                """Initialize fragmented stream buffer and irregular chunk schedule.
+
+                input: payload (bytes), chunk_sizes (Tuple[int, ...]), use_readinto (bool)
+                output: None
+                """
+                self._payload = payload
+                self._pos = 0
+                self._chunks = chunk_sizes
+                self._idx = 0
+                if not use_readinto:
+                    self.read = self._read_only  # type: ignore[method-assign]
+                else:
+                    self.readinto = self._readinto_chunk  # type: ignore[attr-defined]
+
+            def _next_size(self, limit: int) -> int:
+                """Return next irregular chunk length bounded by limit.
+
+                input: limit (int)
+                output: positive chunk byte count
+                """
+                size = self._chunks[self._idx % len(self._chunks)]
+                self._idx += 1
+                return min(limit, size)
+
+            def _readinto_chunk(self, mv: memoryview) -> int:
+                """Copy one small partial chunk into target memoryview.
+
+                input: mv (memoryview)
+                output: number of bytes written (0 on EOF)
+                """
+                if self._pos >= len(self._payload):
+                    return 0
+                n = self._next_size(min(len(mv), len(self._payload) - self._pos))
+                mv[:n] = self._payload[self._pos : self._pos + n]
+                self._pos += n
+                return n
+
+            def _read_only(self, n_max: int) -> bytes:
+                """Return one small partial bytes slice without readinto support.
+
+                input: n_max (int)
+                output: partial bytes slice (empty on EOF)
+                """
+                if self._pos >= len(self._payload):
+                    return b""
+                n = self._next_size(min(n_max, len(self._payload) - self._pos))
+                out = self._payload[self._pos : self._pos + n]
+                self._pos += n
+                return out
+
+        frame_a = bytes([17]) * 120
+        frame_b = bytes([93]) * 120
+        frame_c = bytes([205]) * 120
+        combined_payload = frame_a + frame_b + frame_c
+        for use_readinto in (True, False):
+            pipe = _FragmentedPipe(combined_payload, chunk_sizes=(7, 13, 3, 29, 11), use_readinto=use_readinto)
+            buf = bytearray(120)
+            mv = memoryview(buf)
+            assert FFmpegPipeZeroLagStream._read_exact(pipe, mv) is True
+            assert bytes(buf) == frame_a
+            assert FFmpegPipeZeroLagStream._read_exact(pipe, mv) is True
+            assert bytes(buf) == frame_b
+            assert FFmpegPipeZeroLagStream._read_exact(pipe, mv) is True
+            assert bytes(buf) == frame_c
+            assert FFmpegPipeZeroLagStream._read_exact(pipe, mv) is False
+
+        # 2. Single-slot latest-frame overwrite (queue size = 0): 10 pushes while consumer idle -> ONLY frame #10 & 9 drops
+        direct_grabber = DirectFFmpegStreamGrabber(source="rtsp://172.16.11.1/live/ch00_1")
+        for idx in range(1, 11):
+            img = np.full((16, 16, 3), idx * 20, dtype=np.uint8)
+            direct_grabber.publish_frame(img, capture_mono=time.perf_counter())
+        latest = direct_grabber.read_latest(copy=True)
+        assert latest is not None
+        assert latest.frame_id == 10
+        assert int(latest.frame[0, 0, 0]) == 200
+        assert direct_grabber.dropped_frames_count == 9
+        assert direct_grabber.frames_grabbed == 10
+
+        # 3. Verify ffmpeg_pipe launches with stderr=DEVNULL, bufsize=0, exact low-delay flags, and 640x360 yuv420p bytes
+        popen_capture: dict[str, object] = {}
+
+        class _MockPopen:
+            """Subprocess.Popen stub recording invocation arguments cleanly.
+
+            input: cmd (list[str]), kwargs (dict)
+            output: mock running process with dummy stdout
+            """
+
+            def __init__(self, cmd: list[str], **kwargs: object) -> None:
+                """Record CLI tokens and Popen keyword options.
+
+                input: cmd (list[str]), kwargs (dict)
+                output: None
+                """
+                popen_capture["cmd"] = cmd
+                popen_capture["kwargs"] = kwargs
+                self.stdout = _FragmentedPipe(b"", (1,), True)
+                self._alive = True
+
+            def poll(self) -> Optional[int]:
+                """Return None while active, 0 once terminated.
+
+                input: none
+                output: Optional[int] exit code
+                """
+                return None if self._alive else 0
+
+            def terminate(self) -> None:
+                """Mark process terminated.
+
+                input: none
+                output: None
+                """
+                self._alive = False
+
+            def wait(self, timeout: Optional[float] = None) -> int:
+                """Return cleanly after termination.
+
+                input: timeout (Optional[float])
+                output: int exit code 0
+                """
+                _ = timeout
+                return 0
+
+        monkeypatch.setattr("src.hardware.rtsp_backends.is_ffmpeg_cli_available", lambda: True)  # type: ignore[attr-defined]
+        monkeypatch.setattr(subprocess, "Popen", _MockPopen)  # type: ignore[attr-defined]
+
+        stream = FFmpegPipeZeroLagStream(url="rtsp://172.16.11.1/live/ch00_1", transport="udp")
+        try:
+            assert stream.is_opened is True
+            assert stream._frame_bytes == (640 * 360 * 3) // 2
+            kwargs = popen_capture["kwargs"]
+            assert isinstance(kwargs, dict)
+            assert kwargs["stderr"] is subprocess.DEVNULL
+            assert kwargs["stdout"] is subprocess.PIPE
+            assert kwargs["bufsize"] == 0
+            cmd_tokens = popen_capture["cmd"]
+            assert isinstance(cmd_tokens, list)
+            expected_cmd = build_ffmpeg_pipe_command("rtsp://172.16.11.1/live/ch00_1", "udp")
+            assert cmd_tokens == expected_cmd
+            assert "-threads" in cmd_tokens and cmd_tokens[cmd_tokens.index("-threads") + 1] == "1"
+            assert "-fps_mode" in cmd_tokens and cmd_tokens[cmd_tokens.index("-fps_mode") + 1] == "passthrough"
+            assert "-probesize" in cmd_tokens and cmd_tokens[cmd_tokens.index("-probesize") + 1] == "32768"
+            assert "-analyzeduration" in cmd_tokens and cmd_tokens[cmd_tokens.index("-analyzeduration") + 1] == "100000"
+            assert "-s" in cmd_tokens and cmd_tokens[cmd_tokens.index("-s") + 1] == "640x360"
+            assert "-flush_packets" in cmd_tokens and cmd_tokens[cmd_tokens.index("-flush_packets") + 1] == "1"
+            assert "-an" in cmd_tokens and "-sn" in cmd_tokens and "-dn" in cmd_tokens
+        finally:
+            stream.release()
+
+        # 4. --stopwatch handles initial None frames cleanly without exiting early before live frames arrive
+        class _DelayedStubGrabber:
+            """Grabber stub yielding None for initial reads before producing a valid live frame.
+
+            input: none_count (int)
+            output: grabber stub for deterministic stopwatch testing
+            """
+
+            def __init__(self, none_count: int = 5) -> None:
+                """Configure how many initial read_latest calls return None.
+
+                input: none_count (int)
+                output: None
+                """
+                self._none_count = none_count
+                self._calls = 0
+                self.active_backend_label = "FFMPEG-UDP"
+                self.capture_fps = 25.0
+                self.frame_age_ms = 6.5
+                self.dropped_frames_count = 3
+                self.last_error: Optional[str] = None
+
+            def start(self, blocking: bool = False) -> bool:
+                """Report immediate non-blocking start.
+
+                input: blocking (bool)
+                output: True
+                """
+                _ = blocking
+                return True
+
+            def read_latest(self, copy: bool = False) -> Optional[FramePacket]:
+                """Return None for the first none_count calls, then a live 640x360 BGR frame.
+
+                input: copy (bool)
+                output: Optional[FramePacket]
+                """
+                _ = copy
+                self._calls += 1
+                if self._calls <= self._none_count:
+                    return None
+                return FramePacket(
+                    frame=np.full((360, 640, 3), 140, dtype=np.uint8),
+                    timestamp=time.perf_counter(),
+                    frame_id=self._calls - self._none_count,
+                    source_fps=25.0,
+                )
+
+            def stop(self) -> None:
+                """No-op stub teardown.
+
+                input: none
+                output: None
+                """
+                return None
+
+        rendered_iters: list[int] = []
+
+        def _fake_display(combined: np.ndarray, it: int) -> int:
+            """Verify side-by-side canvas dimensions and simulate pressing Q on iteration 8.
+
+            input: combined (np.ndarray), it (int)
+            output: key code (-1 to continue, ord('q') on iteration 8)
+            """
+            assert combined.shape == (
+                settings.STOPWATCH_PANEL_HEIGHT_PX,
+                settings.STOPWATCH_WINDOW_WIDTH_PX,
+                settings.BGR_CHANNEL_COUNT,
+            )
+            rendered_iters.append(it)
+            return ord("q") if it >= 8 else 255
+
+        wizard = TrackSetupWizard()
+        stub_grabber = _DelayedStubGrabber(none_count=5)
+        wizard.run_stopwatch_calibration(
+            rtsp_url="rtsp://172.16.11.1/live/ch00_1",
+            dry_run=True,
+            grabber=stub_grabber,
+            display_hook=_fake_display,
+            prompt_for_latency=False,
+        )
+        assert rendered_iters == [1, 2, 3, 4, 5, 6, 7, 8]

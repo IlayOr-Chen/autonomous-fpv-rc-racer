@@ -129,6 +129,7 @@ class MissionControlWindow(QMainWindow):
         self._last_overlay_frame: Optional[np.ndarray] = None
         self._last_source_fps: float = settings.DEFAULT_VIDEO_FPS
         self._last_live_frame_id: int = 0
+        self._last_rendered_frame_id: int = 0
         self._last_live_frame_mono: float = time.monotonic()
         self._live_watchdog_tripped: bool = False
         self._last_command: ControlCommand = ControlCommand(
@@ -782,9 +783,14 @@ class MissionControlWindow(QMainWindow):
             self._tick_in_progress = False
             if self._timer_running:
                 elapsed_ms = (time.monotonic() - tick_start) * settings.MS_PER_SECOND
+                target_interval_ms = (
+                    settings.GUI_LIVE_POLL_INTERVAL_MS
+                    if self._active_source == settings.SOURCE_LIVE_RC_CAR
+                    else settings.GUI_REFRESH_INTERVAL_MS
+                )
                 next_delay = max(
                     settings.GUI_TIMER_MIN_IDLE_MS,
-                    int(round(float(settings.GUI_REFRESH_INTERVAL_MS) - elapsed_ms)),
+                    int(round(float(target_interval_ms) - elapsed_ms)),
                 )
                 self._timer.start(next_delay)
 
@@ -801,8 +807,23 @@ class MissionControlWindow(QMainWindow):
             )
             self._driving_engine.set_manual_input(self._manual_keys)
             snap = self._driving_engine.get_latest_snapshot()
-            if snap is not None and snap.frame_id != self._last_live_frame_id:
+            if snap is not None and snap.frame_id == self._last_rendered_frame_id:
+                # No new frame since last repaint: skip UI work cleanly on the fast 10 ms poll
+                if self._autopilot.mode == settings.MODE_MANUAL:
+                    cmd = self._autopilot.compute_command(
+                        vision=None,
+                        dt=wall_dt,
+                        manual_input=self._manual_keys,
+                    )
+                    self._last_command = cmd
+                    if self._rc_driver is not None and self._rc_driver.is_connected:
+                        self._autopilot.apply_to_car(self._rc_driver, cmd)
+                    self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
+                return
+
+            if snap is not None and snap.frame_id != self._last_rendered_frame_id:
                 self._last_live_frame_id = snap.frame_id
+                self._last_rendered_frame_id = snap.frame_id
                 self._last_live_frame_mono = snap.timestamp_mono
                 self._live_watchdog_tripped = False
                 self._last_source_fps = snap.source_fps
@@ -810,7 +831,8 @@ class MissionControlWindow(QMainWindow):
                 self._last_command = snap.command
                 self._last_raw_frame = snap.raw_frame
                 self._last_overlay_frame = snap.overlay_frame
-                if snap.vision is not None and self._is_ui_paint_due():
+                if snap.vision is not None:
+                    # Paint immediately when a new live frame_id arrives (zero artificial timer phase lag)
                     self._display_and_record(
                         raw_frame=snap.raw_frame,
                         overlay_frame=snap.overlay_frame,
@@ -827,8 +849,8 @@ class MissionControlWindow(QMainWindow):
                     if self._live_grabber is not None:
                         self._set_status(
                             f"LIVE RC | Backend: {self._live_grabber.active_backend_label} | "
-                            f"Cap: {self._live_grabber.capture_fps:.1f} FPS | "
-                            f"Age: {self._live_grabber.frame_age_ms:.1f} ms | "
+                            f"Capture: {self._live_grabber.capture_fps:.1f} FPS | "
+                            f"Internal Age: {self._live_grabber.frame_age_ms:.1f} ms | "
                             f"Dropped: {self._live_grabber.dropped_frames_count}"
                         )
                 return
@@ -836,11 +858,15 @@ class MissionControlWindow(QMainWindow):
         # No new fresh RTSP frame this tick: surface offline/reconnecting status cleanly
         if self._live_grabber is not None and not self._live_grabber.is_opened:
             err = self._live_grabber.last_error
+            backend = self._live_grabber.active_backend_label
             rtsp_url = self._rtsp_input.text().strip() or settings.DEFAULT_RTSP_URL
             if err:
                 self._video_label.setText(
-                    f"Live RTSP Stream Offline\n({rtsp_url})\n"
-                    "Connect laptop to RC Car WiFi — auto-retrying..."
+                    f"Live RTSP Stream Offline [{backend}]\n({rtsp_url})\n"
+                    f"{err}\nConnect laptop to RC Car WiFi — auto-retrying..."
+                )
+                self._set_status(
+                    f"LIVE RC | Backend: {backend} | Offline: {err}"
                 )
 
         # Manual UDP driving works seamlessly even while video stream is offline
@@ -1247,6 +1273,7 @@ class MissionControlWindow(QMainWindow):
         self._rc_driver = driver
 
         self._last_live_frame_id = 0
+        self._last_rendered_frame_id = 0
         self._last_live_frame_mono = time.monotonic()
         self._live_watchdog_tripped = False
 
@@ -1257,6 +1284,7 @@ class MissionControlWindow(QMainWindow):
         )
         grabber.start(blocking=False)
         self._live_grabber = grabber
+        active_backend = grabber.active_backend_label
 
         engine = AutonomousEngineLoop(
             grabber=grabber,
@@ -1275,11 +1303,12 @@ class MissionControlWindow(QMainWindow):
         self._driving_engine = engine
 
         self._video_label.setText(
-            f"Connecting to Live RTSP Stream...\n({rtsp_url})\n"
-            "Isolated Decoder + Decoupled Engine Ready (MANUAL)"
+            f"Connecting to Live RTSP Stream [{active_backend}]...\n({rtsp_url})\n"
+            "Zero-Queue Decoder + Decoupled Engine Ready (MANUAL)"
         )
         self._set_status(
-            f"Live RC: Isolated Decoder + Decoupled Engine + {self._profile.real_car_latency_ms:.0f}ms Latency Comp (MANUAL)"
+            f"LIVE RC | Backend: {active_backend} | Connecting... | "
+            f"{self._profile.real_car_latency_ms:.0f}ms Latency Comp (MANUAL)"
         )
 
     def _teardown_non_sim_sources(self) -> None:

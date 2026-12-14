@@ -19,6 +19,7 @@ import numpy as np
 from src.config import settings
 from src.hardware.frame_grabber import CaptureFactory, FramePacket, LatestFrameGrabber
 from src.hardware.rtsp_backends import (
+    DirectFFmpegStreamGrabber,
     ZeroLagStreamReader,
     is_rtsp_source,
     open_zero_lag_stream,
@@ -284,24 +285,38 @@ class IsolatedStreamGrabber:
         self._max_frame_age_ms: float = max(0.0, float(max_frame_age_ms))
         self._rtsp_transport: str = rtsp_transport.lower().strip()
         self._rtsp_backend: str = (rtsp_backend or settings.RTSP_DEFAULT_BACKEND).lower().strip()
-        _, resolved_tag = resolve_rtsp_backend(self._rtsp_backend, source)
+        effective_backend, resolved_tag = resolve_rtsp_backend(self._rtsp_backend, source)
         self._active_backend_label: str = (
             f"{resolved_tag}-{self._rtsp_transport.upper()}"
             if is_rtsp_source(source)
             else "CV-LOCAL"
         )
 
-        self._fallback: Optional[LatestFrameGrabber] = (
-            None
-            if self._use_process
-            else LatestFrameGrabber(
+        # Avoid double-IPC for ffmpeg_pipe: ffmpeg.exe is already its own OS process (zero Python GIL),
+        # so delegate directly to DirectFFmpegStreamGrabber with single-slot overwrite (queue size = 0).
+        use_direct_ffmpeg = (
+            self._use_process
+            and is_rtsp_source(source)
+            and effective_backend == settings.RTSP_BACKEND_FFMPEG_PIPE
+        )
+        self._fallback: Optional[Union[LatestFrameGrabber, DirectFFmpegStreamGrabber]]
+        if use_direct_ffmpeg:
+            self._fallback = DirectFFmpegStreamGrabber(
+                source=str(source),
+                rtsp_transport=self._rtsp_transport,
+                max_frame_age_ms=self._max_frame_age_ms,
+                reconnect_delay_sec=reconnect_delay_sec,
+            )
+        elif not self._use_process:
+            self._fallback = LatestFrameGrabber(
                 source=source,
                 capture_factory=capture_factory,
                 poll_sleep_sec=poll_sleep_sec,
                 reconnect_delay_sec=reconnect_delay_sec,
                 rtsp_transport=self._rtsp_transport,
             )
-        )
+        else:
+            self._fallback = None
 
         self._lock: threading.Lock = threading.Lock()
         self._mp_ctx: Any = multiprocessing.get_context("spawn")

@@ -16,6 +16,7 @@ from src.hardware.frame_grabber import (
 from src.hardware.isolated_grabber import IsolatedStreamGrabber
 from src.hardware.rc_car_driver import RCCarDriver
 from src.hardware.rtsp_backends import (
+    DirectFFmpegStreamGrabber,
     FFmpegPipeZeroLagStream,
     OpenCVZeroLagStream,
     PyAVZeroLagStream,
@@ -27,6 +28,7 @@ from src.hardware.udp_protocol import UDPProtocol
 
 __all__ = [
     "CarInterface",
+    "DirectFFmpegStreamGrabber",
     "FFmpegPipeZeroLagStream",
     "FramePacket",
     "IsolatedStreamGrabber",

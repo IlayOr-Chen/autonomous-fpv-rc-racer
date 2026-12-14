@@ -5,17 +5,22 @@ output: unified single-threaded low-delay stream reader with guaranteed clean su
 """
 
 from abc import ABC, abstractmethod
+import atexit
 import importlib.util
+import os
+from pathlib import Path
 import shutil
 import subprocess
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import weakref
 
 import cv2
 import numpy as np
 
 from src.config import settings
-from src.hardware.frame_grabber import LatestFrameGrabber
+from src.hardware.frame_grabber import FramePacket, LatestFrameGrabber
 
 
 def is_rtsp_source(source: Union[str, int]) -> bool:
@@ -36,13 +41,36 @@ def is_pyav_available() -> bool:
     return importlib.util.find_spec("av") is not None
 
 
-def is_ffmpeg_cli_available() -> bool:
-    """Check whether a standalone ffmpeg executable is reachable on the system PATH.
+def _find_ffmpeg_binary() -> Optional[str]:
+    """Locate the ffmpeg executable on PATH or standard Windows WinGet installation paths.
 
     input: none
-    output: True when ffmpeg binary is available on PATH
+    output: absolute path string to ffmpeg executable, or None if unavailable
     """
-    return shutil.which("ffmpeg") is not None
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        winget_root = Path(local_app_data) / "Microsoft" / "WinGet"
+        link_exe = winget_root / "Links" / "ffmpeg.exe"
+        if link_exe.is_file():
+            return str(link_exe)
+        pkg_root = winget_root / "Packages"
+        if pkg_root.is_dir():
+            for match in pkg_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"):
+                if match.is_file():
+                    return str(match)
+    return None
+
+
+def is_ffmpeg_cli_available() -> bool:
+    """Check whether a standalone ffmpeg executable is reachable on PATH or WinGet packages.
+
+    input: none
+    output: True when ffmpeg binary is available
+    """
+    return _find_ffmpeg_binary() is not None
 
 
 def resolve_rtsp_backend(
@@ -95,7 +123,7 @@ def build_ffmpeg_pipe_command(
     width: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_WIDTH,
     height: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_HEIGHT,
 ) -> List[str]:
-    """Build a single-threaded zero-buffer FFmpeg subprocess command outputting raw YUV420p frames.
+    """Build a single-threaded zero-delay FFmpeg subprocess command outputting raw YUV420p frames.
 
     input: url (str) RTSP URL, transport (str) udp or tcp, width (int) target frame width, height (int) target frame height
     output: list of CLI tokens suitable for subprocess.Popen
@@ -107,44 +135,43 @@ def build_ffmpeg_pipe_command(
     )
     even_w = max(2, int(width) & ~1)
     even_h = max(2, int(height) & ~1)
-    ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+    ffmpeg_bin = _find_ffmpeg_binary() or "ffmpeg"
     return [
         ffmpeg_bin,
-        "-hide_banner",
+        "-nostats",
         "-loglevel",
-        "error",
+        settings.RTSP_FFMPEG_PIPE_LOGLEVEL,
         "-fflags",
-        "nobuffer",
+        settings.RTSP_FFMPEG_PIPE_FFLAGS,
         "-flags",
         "low_delay",
-        "-flags2",
-        "fast",
-        "-avioflags",
-        "direct",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
         "-rtsp_transport",
         norm_transport,
         "-reorder_queue_size",
         "0",
         "-max_delay",
         "0",
-        "-buffer_size",
-        str(settings.RTSP_SOCKET_BUFFER_SIZE_BYTES),
+        "-probesize",
+        str(settings.RTSP_FFMPEG_PIPE_PROBESIZE_BYTES),
+        "-analyzeduration",
+        str(settings.RTSP_FFMPEG_PIPE_ANALYZEDURATION_US),
         "-threads",
         str(settings.RTSP_PYAV_THREAD_COUNT),
         "-i",
         url,
-        "-vf",
-        f"scale={even_w}:{even_h}",
+        "-an",
+        "-sn",
+        "-dn",
+        "-fps_mode",
+        settings.RTSP_FFMPEG_PIPE_FPS_MODE,
         "-f",
         "rawvideo",
         "-pix_fmt",
         settings.RTSP_FFMPEG_PIPE_PIX_FMT,
-        "-an",
-        "-sn",
+        "-s",
+        f"{even_w}x{even_h}",
+        "-flush_packets",
+        str(settings.RTSP_FFMPEG_PIPE_FLUSH_PACKETS),
         "pipe:1",
     ]
 
@@ -354,11 +381,19 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
             self._height * settings.RTSP_YUV420_NUMERATOR
         ) // settings.RTSP_YUV420_DENOMINATOR
         self._frame_bytes: int = self._width * self._yuv_rows
-        self._yuv_buf: bytearray = bytearray(self._frame_bytes)
-        self._yuv_mv: memoryview = memoryview(self._yuv_buf)
-        self._yuv_view: np.ndarray = np.frombuffer(self._yuv_buf, dtype=np.uint8).reshape(
-            (self._yuv_rows, self._width)
+        self._yuv_bufs: Tuple[bytearray, ...] = tuple(
+            bytearray(self._frame_bytes)
+            for _ in range(settings.RTSP_FFMPEG_PIPE_DOUBLE_BUFFERS)
         )
+        self._yuv_mvs: Tuple[memoryview, ...] = tuple(memoryview(buf) for buf in self._yuv_bufs)
+        self._yuv_views: Tuple[np.ndarray, ...] = tuple(
+            np.frombuffer(buf, dtype=np.uint8).reshape((self._yuv_rows, self._width))
+            for buf in self._yuv_bufs
+        )
+        self._buf_idx: int = 0
+        self._yuv_buf: bytearray = self._yuv_bufs[0]
+        self._yuv_mv: memoryview = self._yuv_mvs[0]
+        self._yuv_view: np.ndarray = self._yuv_views[0]
         self._source_fps: float = settings.DEFAULT_VIDEO_FPS
         norm_tr = (
             settings.RTSP_TRANSPORT_TCP
@@ -368,8 +403,10 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         self._backend_label: str = f"FFMPEG-{norm_tr.upper()}"
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._opened: bool = False
+        self._last_error: Optional[str] = None
 
         if not is_ffmpeg_cli_available():
+            self._last_error = "ffmpeg executable not found on PATH or WinGet packages"
             return
 
         cmd = build_ffmpeg_pipe_command(
@@ -383,10 +420,11 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                bufsize=self._frame_bytes,
+                bufsize=settings.RTSP_FFMPEG_PIPE_BUFSIZE,
             )
             self._opened = self._proc.poll() is None and self._proc.stdout is not None
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"FFmpeg subprocess launch error: {exc}"
             self.release()
 
     @property
@@ -431,8 +469,8 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         return self._yuv_view[: self._height, :]
 
     @staticmethod
-    def _read_exact_into(stream: Any, target_mv: memoryview) -> bool:
-        """Fill target_mv completely from a binary pipe using zero-allocation readinto calls.
+    def _read_exact(stream: Any, target_mv: memoryview) -> bool:
+        """Fill target_mv completely from a binary pipe handling partial Windows pipe chunks cleanly.
 
         input: stream (Any binary reader supporting readinto or read), target_mv (memoryview)
         output: True if all bytes were read cleanly, False on EOF or pipe error
@@ -446,14 +484,26 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
                     return False
                 offset += int(n_read)
             return True
-        raw = stream.read(total)
-        if not raw or len(raw) != total:
-            return False
-        target_mv[:] = raw
+        while offset < total:
+            chunk = stream.read(total - offset)
+            if not chunk:
+                return False
+            end = offset + len(chunk)
+            target_mv[offset:end] = chunk
+            offset = end
         return True
 
+    @classmethod
+    def _read_exact_into(cls, stream: Any, target_mv: memoryview) -> bool:
+        """Alias for partial-read-safe _read_exact into a pre-allocated memoryview buffer.
+
+        input: stream (Any binary reader supporting readinto or read), target_mv (memoryview)
+        output: True if all bytes were read cleanly, False on EOF or pipe error
+        """
+        return cls._read_exact(stream, target_mv)
+
     def read_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        """Read one exact YUV420p frame via pre-allocated readinto buffer and convert cleanly to BGR.
+        """Read one exact YUV420p frame into the active double buffer and convert cleanly to BGR.
 
         input: none
         output: tuple of (success_bool, bgr_ndarray_or_None)
@@ -461,7 +511,12 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         if not self.is_opened or self._proc is None or self._proc.stdout is None:
             return (False, None)
         try:
-            if not self._read_exact_into(self._proc.stdout, self._yuv_mv):
+            if hasattr(self, "_yuv_mvs") and self._yuv_mvs:
+                self._buf_idx = (self._buf_idx + 1) % len(self._yuv_mvs)
+                self._yuv_buf = self._yuv_bufs[self._buf_idx]
+                self._yuv_mv = self._yuv_mvs[self._buf_idx]
+                self._yuv_view = self._yuv_views[self._buf_idx]
+            if not self._read_exact(self._proc.stdout, self._yuv_mv):
                 self._opened = False
                 return (False, None)
             bgr = cv2.cvtColor(self._yuv_view, cv2.COLOR_YUV2BGR_I420)
@@ -636,3 +691,442 @@ def open_zero_lag_stream(
         return cv_reader
     cv_reader.release()
     return None
+
+
+StreamReaderFactory = Callable[[str, str, int, int], ZeroLagStreamReader]
+
+
+class DirectFFmpegStreamGrabber:
+    """Direct FFmpeg subprocess grabber with a single latest-frame slot (queue size = 0) and zero double-IPC.
+
+    input: source (str) RTSP URL, rtsp_transport (str), max_frame_age_ms (float), reconnect_delay_sec (float), width (int), height (int), reader_factory (Optional[StreamReaderFactory])
+    output: initialized DirectFFmpegStreamGrabber exposing non-blocking latest-frame reads and dropped count
+    """
+
+    def __init__(
+        self,
+        source: str = settings.DEFAULT_RTSP_URL,
+        rtsp_transport: str = settings.RTSP_DEFAULT_TRANSPORT,
+        max_frame_age_ms: float = settings.MAX_FRESH_FRAME_AGE_MS,
+        reconnect_delay_sec: float = settings.FRAME_GRABBER_RECONNECT_DELAY_SEC,
+        width: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_WIDTH,
+        height: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_HEIGHT,
+        reader_factory: Optional[StreamReaderFactory] = None,
+    ) -> None:
+        """Initialize direct FFmpeg reader thread state and single latest-frame overwrite slot.
+
+        input: source (str), rtsp_transport (str), max_frame_age_ms (float), reconnect_delay_sec (float), width (int), height (int), reader_factory (Optional[StreamReaderFactory])
+        output: None
+        """
+        self._source: str = str(source)
+        self._rtsp_transport: str = (
+            rtsp_transport.lower().strip()
+            if rtsp_transport
+            else settings.RTSP_DEFAULT_TRANSPORT
+        )
+        self._max_frame_age_ms: float = max(0.0, float(max_frame_age_ms))
+        self._reconnect_delay_sec: float = max(0.0, float(reconnect_delay_sec))
+        self._width: int = max(2, int(width) & ~1)
+        self._height: int = max(2, int(height) & ~1)
+        self._reader_factory: StreamReaderFactory = (
+            reader_factory
+            if reader_factory is not None
+            else (lambda url, tr, w, h: FFmpegPipeZeroLagStream(url=url, transport=tr, width=w, height=h))
+        )
+
+        self._lock: threading.Lock = threading.Lock()
+        self._stop_event: threading.Event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._active_reader: Optional[ZeroLagStreamReader] = None
+        self._atexit_cb: Optional[Callable[[], None]] = None
+
+        # Single latest-frame overwrite slot (queue size = 0)
+        self._latest_packet: Optional[FramePacket] = None
+        self._unread: bool = False
+        self._frame_id: int = 0
+        self._dropped_frames: int = 0
+        self._stale_frames_dropped: int = 0
+        self._capture_fps: float = 0.0
+        self._last_frame_mono: Optional[float] = None
+        self._reconnect_attempts: int = 0
+        self._is_running: bool = False
+        self._is_opened: bool = False
+        self._last_error: Optional[str] = None
+        norm_tr = (
+            settings.RTSP_TRANSPORT_TCP
+            if self._rtsp_transport == settings.RTSP_TRANSPORT_TCP
+            else settings.RTSP_TRANSPORT_UDP
+        )
+        self._active_backend_label: str = f"FFMPEG-{norm_tr.upper()}"
+
+    @property
+    def is_running(self) -> bool:
+        """Return True while the direct FFmpeg reader thread is running.
+
+        input: none
+        output: boolean active running flag
+        """
+        with self._lock:
+            return self._is_running
+
+    @property
+    def is_opened(self) -> bool:
+        """Return True once the direct FFmpeg pipe stream is open and producing frames.
+
+        input: none
+        output: boolean open status
+        """
+        with self._lock:
+            return self._is_opened
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """Return latest stream/subprocess error message, or None when healthy.
+
+        input: none
+        output: Optional[str] error string
+        """
+        with self._lock:
+            return self._last_error
+
+    @property
+    def frames_grabbed(self) -> int:
+        """Return total decoded frames published into the single latest-frame slot.
+
+        input: none
+        output: integer frame count
+        """
+        with self._lock:
+            return self._frame_id
+
+    @property
+    def dropped_frames(self) -> int:
+        """Return total unread frames overwritten in the single-slot zero-queue buffer.
+
+        input: none
+        output: integer dropped frame count
+        """
+        with self._lock:
+            return self._dropped_frames
+
+    @property
+    def dropped_frames_count(self) -> int:
+        """Alias returning total unread frames overwritten in the single-slot zero-queue buffer.
+
+        input: none
+        output: integer dropped frame count
+        """
+        return self.dropped_frames
+
+    @property
+    def capture_fps(self) -> float:
+        """Return smoothed live capture FPS measured directly in the FFmpeg pipe reader thread.
+
+        input: none
+        output: positive float FPS estimate (0.0 until frames arrive)
+        """
+        with self._lock:
+            return self._capture_fps
+
+    @property
+    def active_backend_label(self) -> str:
+        """Return concise active backend/transport tag (FFMPEG-UDP or FFMPEG-TCP).
+
+        input: none
+        output: uppercase backend label string
+        """
+        with self._lock:
+            return self._active_backend_label
+
+    @property
+    def stale_frames_dropped(self) -> int:
+        """Return total frames rejected by the freshness age gate.
+
+        input: none
+        output: integer stale frame count
+        """
+        with self._lock:
+            return self._stale_frames_dropped
+
+    @property
+    def reconnect_attempts(self) -> int:
+        """Return number of FFmpeg reconnect/transport fallback attempts performed.
+
+        input: none
+        output: integer reconnect count
+        """
+        with self._lock:
+            return self._reconnect_attempts
+
+    @property
+    def frame_age_ms(self) -> float:
+        """Return internal age in milliseconds of the single latest-frame slot.
+
+        input: none
+        output: elapsed milliseconds since frame arrival (0.0 if no frame yet)
+        """
+        with self._lock:
+            pkt = self._latest_packet
+        if pkt is None:
+            return 0.0
+        return max(0.0, (time.perf_counter() - pkt.timestamp) * settings.MS_PER_SECOND)
+
+    def publish_frame(
+        self,
+        frame: np.ndarray,
+        capture_mono: Optional[float] = None,
+        source_fps: float = settings.DEFAULT_VIDEO_FPS,
+    ) -> int:
+        """Atomically overwrite the single latest-frame slot (queue size = 0) and track dropped overwrites.
+
+        input: frame (np.ndarray BGR image), capture_mono (Optional[float]), source_fps (float)
+        output: new monotonic integer frame_id assigned to this frame
+        """
+        now_mono = time.perf_counter() if capture_mono is None else float(capture_mono)
+        with self._lock:
+            if self._unread:
+                self._dropped_frames += 1
+            if self._last_frame_mono is not None:
+                dt_cap = now_mono - self._last_frame_mono
+                if dt_cap > settings.EPSILON_SAFE_DIV:
+                    inst_fps = 1.0 / dt_cap
+                    alpha = settings.RTSP_CAPTURE_FPS_EMA_ALPHA
+                    self._capture_fps = (
+                        inst_fps
+                        if self._capture_fps <= 0.0
+                        else (1.0 - alpha) * self._capture_fps + alpha * inst_fps
+                    )
+            self._last_frame_mono = now_mono
+            self._frame_id += 1
+            fid = self._frame_id
+            self._latest_packet = FramePacket(
+                frame=frame,
+                timestamp=now_mono,
+                frame_id=fid,
+                source_fps=source_fps if source_fps > 0.0 else settings.DEFAULT_VIDEO_FPS,
+                frame_age_ms=0.0,
+                is_stale=False,
+            )
+            self._unread = True
+            self._is_opened = True
+            self._last_error = None
+            return fid
+
+    def start(self, blocking: bool = False) -> bool:
+        """Start the dedicated daemon FFmpeg stdout reader thread without blocking the caller.
+
+        input: blocking (bool) unused for non-blocking subprocess pipe startup
+        output: True when reader thread is active
+        """
+        _ = blocking
+        with self._lock:
+            if self._is_running:
+                return True
+            self._stop_event.clear()
+            self._latest_packet = None
+            self._unread = False
+            self._frame_id = 0
+            self._dropped_frames = 0
+            self._stale_frames_dropped = 0
+            self._capture_fps = 0.0
+            self._last_frame_mono = None
+            self._reconnect_attempts = 0
+            self._is_opened = False
+            self._last_error = None
+            self._is_running = True
+
+            worker = threading.Thread(
+                target=self._reader_loop,
+                name="DirectFFmpegPipeReader",
+                daemon=True,
+            )
+            self._thread = worker
+            self_ref = weakref.ref(self)
+
+            def _cleanup_on_exit() -> None:
+                """Terminate direct ffmpeg subprocess cleanly on interpreter exit.
+
+                input: none
+                output: None
+                """
+                inst = self_ref()
+                if inst is not None and inst.is_running:
+                    inst.stop()
+
+            self._atexit_cb = _cleanup_on_exit
+            atexit.register(_cleanup_on_exit)
+            worker.start()
+            return True
+
+    def _reader_loop(self) -> None:
+        """Continuously drain ffmpeg stdout with zero sleep and swap frames into the single slot.
+
+        input: none
+        output: None
+        """
+        transports = (
+            (settings.RTSP_TRANSPORT_TCP, settings.RTSP_TRANSPORT_UDP)
+            if self._rtsp_transport == settings.RTSP_TRANSPORT_TCP
+            else (settings.RTSP_TRANSPORT_UDP, settings.RTSP_TRANSPORT_TCP)
+        )
+        transport_idx = 0
+
+        while not self._stop_event.is_set():
+            tr = transports[transport_idx % len(transports)]
+            reader: Optional[ZeroLagStreamReader] = None
+            frames_from_reader = 0
+            try:
+                reader = self._reader_factory(self._source, tr, self._width, self._height)
+                with self._lock:
+                    self._active_reader = reader
+                    self._active_backend_label = reader.backend_label
+                    self._is_opened = reader.is_opened
+                if not reader.is_opened:
+                    err_detail = getattr(reader, "_last_error", None) or f"Unable to start FFmpeg ({tr.upper()})"
+                    with self._lock:
+                        self._last_error = str(err_detail)
+                        self._reconnect_attempts += 1
+                    reader.release()
+                    with self._lock:
+                        self._active_reader = None
+                    transport_idx += 1
+                    self._stop_event.wait(timeout=self._reconnect_delay_sec)
+                    continue
+
+                # Drain ffmpeg stdout continuously with ZERO time.sleep() while stream is healthy
+                while not self._stop_event.is_set() and reader.is_opened:
+                    ok, bgr = reader.read_frame()
+                    if ok and bgr is not None and bgr.size > 0:
+                        frames_from_reader += 1
+                        self.publish_frame(
+                            frame=bgr,
+                            capture_mono=time.perf_counter(),
+                            source_fps=reader.source_fps,
+                        )
+                    else:
+                        break
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"FFmpeg reader error: {exc}"
+            finally:
+                if reader is not None:
+                    try:
+                        reader.release()
+                    except Exception:
+                        pass
+                with self._lock:
+                    if self._active_reader is reader:
+                        self._active_reader = None
+                    self._is_opened = False
+
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                self._reconnect_attempts += 1
+                if not self._last_error:
+                    self._last_error = f"FFmpeg stream ({tr.upper()}) ended; reconnecting..."
+            if frames_from_reader == 0:
+                transport_idx += 1
+            self._stop_event.wait(timeout=self._reconnect_delay_sec)
+
+    def read_latest(self, copy: bool = True) -> Optional[FramePacket]:
+        """Return the single latest decoded frame non-blockingly under a microsecond lock.
+
+        input: copy (bool) whether to return an independent NumPy image copy
+        output: latest FramePacket with live frame_age_ms and is_stale flag, or None
+        """
+        with self._lock:
+            pkt = self._latest_packet
+            if pkt is None:
+                return None
+            self._unread = False
+            frame = pkt.frame.copy() if copy else pkt.frame
+            ts = pkt.timestamp
+            fid = pkt.frame_id
+            src_fps = pkt.source_fps
+
+        age_ms = max(0.0, (time.perf_counter() - ts) * settings.MS_PER_SECOND)
+        return FramePacket(
+            frame=frame,
+            timestamp=ts,
+            frame_id=fid,
+            source_fps=src_fps,
+            frame_age_ms=age_ms,
+            is_stale=age_ms > self._max_frame_age_ms,
+        )
+
+    def read_fresh(
+        self,
+        copy: bool = True,
+        max_age_ms: Optional[float] = None,
+    ) -> Optional[FramePacket]:
+        """Return the latest frame ONLY if within the freshness gate, rejecting stale frames.
+
+        input: copy (bool), max_age_ms (Optional[float]) override freshness limit in ms
+        output: fresh FramePacket or None when unavailable or stale
+        """
+        limit = self._max_frame_age_ms if max_age_ms is None else max(0.0, float(max_age_ms))
+        pkt = self.read_latest(copy=copy)
+        if pkt is None:
+            return None
+        if pkt.frame_age_ms > limit:
+            with self._lock:
+                self._stale_frames_dropped += 1
+            return None
+        return pkt
+
+    def get_latest_frame(self, copy: bool = True) -> Optional[FramePacket]:
+        """Alias returning the newest decoded frame packet non-blockingly.
+
+        input: copy (bool)
+        output: latest FramePacket or None
+        """
+        return self.read_latest(copy=copy)
+
+    def stop(self) -> None:
+        """Stop the reader thread and terminate ffmpeg.exe cleanly with zero zombie processes.
+
+        input: none
+        output: None
+        """
+        with self._lock:
+            self._stop_event.set()
+            reader = self._active_reader
+            thread = self._thread
+            atexit_cb = self._atexit_cb
+            self._active_reader = None
+            self._thread = None
+            self._atexit_cb = None
+            self._is_running = False
+            self._is_opened = False
+
+        if atexit_cb is not None:
+            atexit.unregister(atexit_cb)
+
+        if reader is not None:
+            try:
+                reader.release()
+            except Exception:
+                pass
+
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=settings.THREAD_JOIN_TIMEOUT_SEC)
+
+    def __enter__(self) -> "DirectFFmpegStreamGrabber":
+        """Start the direct FFmpeg grabber on context entry.
+
+        input: none
+        output: running DirectFFmpegStreamGrabber instance
+        """
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Stop the direct FFmpeg grabber cleanly on context exit.
+
+        input: exc_type (Any), exc_val (Any), exc_tb (Any)
+        output: None
+        """
+        _ = (exc_type, exc_val, exc_tb)
+        self.stop()

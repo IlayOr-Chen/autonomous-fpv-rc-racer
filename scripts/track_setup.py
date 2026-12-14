@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import sys
 import time
-from typing import List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -507,7 +507,7 @@ class TrackSetupWizard:
 
         cv2.putText(
             panel,
-            f"Backend: {backend_label} | Cap: {capture_fps:.1f} FPS",
+            f"Backend: {backend_label} | Capture: {capture_fps:.1f} FPS",
             (bar_x0, bar_y1 + settings.STOPWATCH_STATUS1_OFFSET_Y_PX),
             cv2.FONT_HERSHEY_SIMPLEX,
             settings.STOPWATCH_STATUS_FONT_SCALE,
@@ -517,7 +517,7 @@ class TrackSetupWizard:
         )
         cv2.putText(
             panel,
-            f"Frame Age: {frame_age_ms:.1f} ms | Dropped: {dropped_count}",
+            f"Internal Age: {frame_age_ms:.1f} ms | Dropped: {dropped_count}",
             (bar_x0, bar_y1 + settings.STOPWATCH_STATUS2_OFFSET_Y_PX),
             cv2.FONT_HERSHEY_SIMPLEX,
             settings.STOPWATCH_STATUS_FONT_SCALE,
@@ -541,61 +541,157 @@ class TrackSetupWizard:
         self,
         rtsp_url: str = settings.DEFAULT_RTSP_URL,
         dry_run: bool = False,
+        grabber: Optional[Any] = None,
+        display_hook: Optional[Callable[[np.ndarray, int], int]] = None,
+        prompt_for_latency: bool = True,
     ) -> float:
         """Display side-by-side millisecond stopwatch + live RC camera feed and save measured glass-to-glass latency.
 
-        input: rtsp_url (str) live RTSP stream URL, dry_run (bool) skip JSON persistence when True
+        input: rtsp_url (str), dry_run (bool), grabber (Optional[Any]), display_hook (Optional[Callable]), prompt_for_latency (bool)
         output: saved real_car_latency_ms float value
         """
         profile = ProfileManager.load(self._profile_path)
-        grabber = IsolatedStreamGrabber(
-            source=rtsp_url,
-            use_process=True,
-            rtsp_backend=profile.rtsp_backend,
+        owns_grabber = grabber is None
+        active_grabber = (
+            IsolatedStreamGrabber(
+                source=rtsp_url,
+                use_process=True,
+                rtsp_backend=profile.rtsp_backend,
+            )
+            if owns_grabber
+            else grabber
         )
         print("\n=== GLASS-TO-GLASS LATENCY STOPWATCH ===")
-        print(f"Stream: {rtsp_url} (backend={profile.rtsp_backend})")
+        print(
+            f"Stream: {rtsp_url} | Requested backend={profile.rtsp_backend} | "
+            f"Active backend={active_grabber.active_backend_label}"
+        )
         print("Point the RC car camera at this window, snap a phone photo, then press Q or ESC.")
-        grabber.start(blocking=False)
+
+        started = active_grabber.start(blocking=False)
+        if not started:
+            print(f"[Stopwatch] Startup warning: {active_grabber.last_error or 'grabber failed to start'}")
 
         w = settings.STOPWATCH_PANEL_WIDTH_PX
         h = settings.STOPWATCH_PANEL_HEIGHT_PX
+        title = settings.STOPWATCH_WINDOW_TITLE
+        connect_start = time.monotonic()
+        got_first_frame = False
+        timeout_logged = False
+        last_logged_backend = active_grabber.active_backend_label
+        last_logged_err: Optional[str] = None
+        last_live_right: Optional[np.ndarray] = None
+        iteration = 0
+
+        if display_hook is None:
+            cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(
+                title,
+                settings.STOPWATCH_WINDOW_WIDTH_PX,
+                settings.STOPWATCH_WINDOW_HEIGHT_PX,
+            )
+
         try:
             while True:
-                pkt = grabber.read_latest(copy=False)
+                iteration += 1
+                pkt = active_grabber.read_latest(copy=False)
+                backend_label = active_grabber.active_backend_label
+                if backend_label != last_logged_backend:
+                    print(f"[Stopwatch] Active backend switched to: {backend_label}")
+                    last_logged_backend = backend_label
+
+                cur_err = active_grabber.last_error
+                if cur_err and cur_err != last_logged_err:
+                    print(f"[Stopwatch] Stream status: {cur_err}")
+                    last_logged_err = cur_err
+
                 left_panel = self.render_stopwatch_panel(
                     now_wall_sec=time.time(),
-                    backend_label=grabber.active_backend_label,
-                    capture_fps=grabber.capture_fps,
-                    frame_age_ms=grabber.frame_age_ms,
-                    dropped_count=grabber.dropped_frames_count,
+                    backend_label=backend_label,
+                    capture_fps=active_grabber.capture_fps,
+                    frame_age_ms=active_grabber.frame_age_ms,
+                    dropped_count=active_grabber.dropped_frames_count,
                 )
+
                 if pkt is not None and pkt.frame is not None and pkt.frame.size > 0:
-                    right_panel = cv2.resize(pkt.frame, (w, h), interpolation=cv2.INTER_LINEAR)
+                    if not got_first_frame:
+                        got_first_frame = True
+                        wait_s = time.monotonic() - connect_start
+                        print(
+                            f"[Stopwatch] Live stream locked in {wait_s:.2f}s via {backend_label} "
+                            f"({pkt.frame.shape[1]}x{pkt.frame.shape[0]})"
+                        )
+                    last_live_right = cv2.resize(pkt.frame, (w, h), interpolation=cv2.INTER_LINEAR)
+                    right_panel = last_live_right
+                elif last_live_right is not None:
+                    right_panel = last_live_right
                 else:
+                    wait_elapsed = time.monotonic() - connect_start
                     right_panel = np.full(
                         (h, w, settings.BGR_CHANNEL_COUNT),
                         settings.COLOR_HUD_BG_BGR,
                         dtype=np.uint8,
                     )
+                    if wait_elapsed < settings.STOPWATCH_CONNECT_TIMEOUT_SEC:
+                        status_heading = (
+                            f"Connecting to stream... ({wait_elapsed:.1f}s / "
+                            f"{settings.STOPWATCH_CONNECT_TIMEOUT_SEC:.0f}s)"
+                        )
+                    else:
+                        status_heading = "No live frame after 10s — still retrying..."
+                        if not timeout_logged:
+                            timeout_logged = True
+                            print(
+                                f"[Stopwatch] Warning: no frame received after "
+                                f"{settings.STOPWATCH_CONNECT_TIMEOUT_SEC:.1f}s "
+                                f"(backend={backend_label}, err={cur_err or 'waiting for RTSP packets'})"
+                            )
                     cv2.putText(
                         right_panel,
-                        "Waiting for Live RC RTSP Feed...",
+                        status_heading,
                         (settings.STOPWATCH_BAR_MARGIN_X_PX, h // 2),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        settings.STOPWATCH_WAIT_FONT_SCALE,
+                        settings.STOPWATCH_STATUS_FONT_SCALE,
                         settings.COLOR_CYAN_CARPET_BGR,
                         2,
                         cv2.LINE_AA,
                     )
+                    detail_text = cur_err if cur_err else f"Backend: {backend_label} | URL: {rtsp_url}"
+                    cv2.putText(
+                        right_panel,
+                        detail_text[: settings.STOPWATCH_BAR_MARGIN_X_PX * 2],
+                        (
+                            settings.STOPWATCH_BAR_MARGIN_X_PX,
+                            (h // 2) + settings.STOPWATCH_STATUS1_OFFSET_Y_PX,
+                        ),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        settings.STOPWATCH_FOOTER_FONT_SCALE,
+                        settings.COLOR_HUD_TEXT_BGR,
+                        1,
+                        cv2.LINE_AA,
+                    )
+
                 combined = np.hstack((left_panel, right_panel))
-                cv2.imshow(settings.STOPWATCH_WINDOW_TITLE, combined)
-                key = cv2.waitKey(settings.STOPWATCH_REFRESH_WAIT_MS) & settings.STOPWATCH_KEY_MASK
+                if display_hook is not None:
+                    key = int(display_hook(combined, iteration)) & settings.STOPWATCH_KEY_MASK
+                else:
+                    cv2.imshow(title, combined)
+                    key = cv2.waitKey(settings.STOPWATCH_REFRESH_WAIT_MS) & settings.STOPWATCH_KEY_MASK
+                    # Respect manual window close (X button) only after window is visible
+                    if iteration > 1 and cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1.0:
+                        break
                 if key in (ord("q"), ord("Q"), settings.STOPWATCH_ESC_KEY_CODE):
                     break
+        except Exception as exc:
+            print(f"[Stopwatch] Display/stream error: {exc}")
         finally:
-            grabber.stop()
-            cv2.destroyAllWindows()
+            if owns_grabber:
+                active_grabber.stop()
+            if display_hook is None:
+                cv2.destroyAllWindows()
+
+        if not prompt_for_latency:
+            return profile.real_car_latency_ms
 
         raw_ms = input(
             f"Enter measured glass-to-glass latency in ms "
