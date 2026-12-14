@@ -603,7 +603,7 @@ class AutopilotController:
             else vision.bend_metric
         )
 
-        # 1b. Slight inside-apex hugging bounded safely away from the inside solid border
+        # 1b. Corner racing-line offset: gentle apex centering on normal curves, wide outside-in arc on sub-radius hairpins
         apex_offset = self._update_apex_hug_offset(
             vision=vision,
             comp_near_slope=comp_near_slope,
@@ -614,6 +614,7 @@ class AutopilotController:
                 if tm_decision.upcoming_turn is not None
                 else 0
             ),
+            curvature=curv,
         )
         apex_lat_err = max(-1.0, min(1.0, comp_lat_err + apex_offset))
         apex_near_err = max(-1.0, min(1.0, comp_near_err + apex_offset))
@@ -1304,11 +1305,12 @@ class AutopilotController:
         comp_far_slope: float,
         comp_lat_err: float,
         queued_dir: int,
+        curvature: float = 0.0,
     ) -> float:
-        """Compute smooth inside-apex lateral target offset bounded strictly away from inner road border.
+        """Compute racing-line lateral offset: gentle apex centering on normal turns, wide outside-in line on extreme hairpins.
 
-        input: vision (VisionResult), comp_near_slope (float), comp_far_slope (float), comp_lat_err (float), queued_dir (int)
-        output: smoothed signed lateral target offset float (<0 hugs left apex, >0 hugs right apex, 0.0 center)
+        input: vision (VisionResult), comp_near_slope (float), comp_far_slope (float), comp_lat_err (float), queued_dir (int), curvature (float)
+        output: smoothed signed lateral target offset float (positive shifts target right, negative shifts target left, 0.0 center)
         """
         turn_signal = (
             settings.APEX_HUG_NEAR_SLOPE_WEIGHT * comp_near_slope
@@ -1317,50 +1319,93 @@ class AutopilotController:
         abs_sig = abs(turn_signal)
         target_offset = 0.0
 
-        apex_max_ratio = (
-            settings.APEX_HUG_OFFSET_RATIO
-            if self._is_live_rc_source
-            else settings.SIM_APEX_HUG_OFFSET_RATIO
+        # Sub-minimum-radius hairpin physics override (~11.5cm centerline < 13-14cm car minimum turn radius):
+        # Never pull inward toward the inner wall; bias a slightly wider outside-in arc bounded safely from outer wall.
+        is_sub_radius_hairpin = (
+            abs(curvature) >= settings.HAIRPIN_WIDE_ENTRY_CURVATURE
+            or abs_sig >= settings.HAIRPIN_WIDE_ENTRY_SLOPE_RAD
+            or abs(comp_far_slope) >= settings.HAIRPIN_WIDE_ENTRY_FAR_SLOPE_RAD
         )
-        if queued_dir != 0 and abs_sig < settings.APEX_HUG_MIN_SLOPE_RAD:
-            # Proactive mild inside-apex pre-positioning when TurnMemory queues an upcoming corner
-            target_offset = (
-                float(queued_dir)
-                * apex_max_ratio
-                * settings.APEX_HUG_QUEUED_SCALE
+        if is_sub_radius_hairpin and (abs_sig > settings.EPSILON_SAFE_DIV or queued_dir != 0):
+            turn_dir = (
+                (1.0 if turn_signal > 0.0 else -1.0)
+                if abs_sig > settings.EPSILON_SAFE_DIV
+                else float(queued_dir)
             )
-        elif abs_sig >= settings.APEX_HUG_MIN_SLOPE_RAD:
-            span = max(
-                settings.EPSILON_SAFE_DIV,
-                settings.APEX_HUG_FULL_SLOPE_RAD - settings.APEX_HUG_MIN_SLOPE_RAD,
+            wide_ratio = (
+                settings.HAIRPIN_WIDE_LINE_OFFSET_RATIO
+                if self._is_live_rc_source
+                else settings.SIM_HAIRPIN_WIDE_LINE_OFFSET_RATIO
             )
-            strength = min(1.0, (abs_sig - settings.APEX_HUG_MIN_SLOPE_RAD) / span)
-            sign = 1.0 if turn_signal > 0.0 else -1.0
-            target_offset = sign * apex_max_ratio * strength
-
-        # If car is already positioned toward the inside of the turn, never pull further inward
-        if abs(target_offset) > settings.EPSILON_SAFE_DIV:
-            turn_sign = 1.0 if target_offset > 0.0 else -1.0
-            if (turn_sign * comp_lat_err) < -settings.APEX_HUG_INSIDE_LAT_ERR_LIMIT:
-                target_offset = 0.0
-
-        # Strict inner-wall safety margin guard: never push target into or near the inside solid border!
-        if abs(target_offset) > settings.EPSILON_SAFE_DIV and vision.boundary_visible:
-            inner_clearance: Optional[float] = None
-            if target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
-                inner_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
-            elif target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
-                inner_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
-            if inner_clearance is not None and inner_clearance < settings.APEX_HUG_MIN_INNER_WALL_MARGIN:
-                margin_span = max(
+            # Negative of turn_dir shifts the target toward the outside of the corner for a wider arc
+            target_offset = -turn_dir * wide_ratio
+            if vision.boundary_visible:
+                outer_clearance: Optional[float] = None
+                if target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
+                    outer_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
+                elif target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
+                    outer_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
+                if (
+                    outer_clearance is not None
+                    and outer_clearance < settings.HAIRPIN_OUTER_WALL_MIN_MARGIN
+                ):
+                    outer_span = max(
+                        settings.EPSILON_SAFE_DIV,
+                        settings.HAIRPIN_OUTER_WALL_MIN_MARGIN - settings.HAIRPIN_OUTER_WALL_HARD_MARGIN,
+                    )
+                    outer_scale = max(
+                        0.0,
+                        min(
+                            1.0,
+                            (outer_clearance - settings.HAIRPIN_OUTER_WALL_HARD_MARGIN) / outer_span,
+                        ),
+                    )
+                    target_offset *= outer_scale
+        else:
+            apex_max_ratio = (
+                settings.APEX_HUG_OFFSET_RATIO
+                if self._is_live_rc_source
+                else settings.SIM_APEX_HUG_OFFSET_RATIO
+            )
+            if queued_dir != 0 and abs_sig < settings.APEX_HUG_MIN_SLOPE_RAD:
+                # Proactive mild inside-apex pre-positioning when TurnMemory queues an upcoming corner
+                target_offset = (
+                    float(queued_dir)
+                    * apex_max_ratio
+                    * settings.APEX_HUG_QUEUED_SCALE
+                )
+            elif abs_sig >= settings.APEX_HUG_MIN_SLOPE_RAD:
+                span = max(
                     settings.EPSILON_SAFE_DIV,
-                    settings.APEX_HUG_MIN_INNER_WALL_MARGIN - settings.APEX_HUG_HARD_INNER_WALL_MARGIN,
+                    settings.APEX_HUG_FULL_SLOPE_RAD - settings.APEX_HUG_MIN_SLOPE_RAD,
                 )
-                safe_scale = max(
-                    0.0,
-                    min(1.0, (inner_clearance - settings.APEX_HUG_HARD_INNER_WALL_MARGIN) / margin_span),
-                )
-                target_offset *= safe_scale
+                strength = min(1.0, (abs_sig - settings.APEX_HUG_MIN_SLOPE_RAD) / span)
+                sign = 1.0 if turn_signal > 0.0 else -1.0
+                target_offset = sign * apex_max_ratio * strength
+
+            # If car is already positioned toward the inside of the turn, never pull further inward
+            if abs(target_offset) > settings.EPSILON_SAFE_DIV:
+                turn_sign = 1.0 if target_offset > 0.0 else -1.0
+                if (turn_sign * comp_lat_err) < -settings.APEX_HUG_INSIDE_LAT_ERR_LIMIT:
+                    target_offset = 0.0
+
+            # Strict inner-wall safety margin guard: never push target into or near the inside solid border!
+            if abs(target_offset) > settings.EPSILON_SAFE_DIV and vision.boundary_visible:
+                inner_clearance: Optional[float] = None
+                if target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
+                    inner_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
+                elif target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
+                    inner_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
+                if inner_clearance is not None and inner_clearance < settings.APEX_HUG_MIN_INNER_WALL_MARGIN:
+                    margin_span = max(
+                        settings.EPSILON_SAFE_DIV,
+                        settings.APEX_HUG_MIN_INNER_WALL_MARGIN - settings.APEX_HUG_HARD_INNER_WALL_MARGIN,
+                    )
+                    safe_scale = max(
+                        0.0,
+                        min(1.0, (inner_clearance - settings.APEX_HUG_HARD_INNER_WALL_MARGIN) / margin_span),
+                    )
+                    target_offset *= safe_scale
 
         # Smoothly engage into corner and smoothly decay back to 0.0 dead-center on exit
         alpha = (

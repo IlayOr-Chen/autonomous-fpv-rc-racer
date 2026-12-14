@@ -410,3 +410,97 @@ class TestMissionControlGUI:
             driver.disconnect()
             win.close()
             qapp.processEvents()
+
+    def test_layout_independent_scancode_manual_drive_and_focus_loss_safe_stop(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify Hebrew/layout-independent physical scan codes drive W+D simultaneously and focus loss stops safely.
+
+        input: qapp (QApplication), tmp_path (Path)
+        output: None
+        """
+        from PyQt6.QtGui import QFocusEvent
+        from src.hardware import RCCarDriver
+
+        class _CaptureSocket:
+            """In-memory UDP socket stub recording transmitted packets.
+
+            input: none
+            output: initialized socket stub
+            """
+
+            def __init__(self) -> None:
+                """Initialize packet list.
+
+                input: none
+                output: None
+                """
+                self.packets: list[bytes] = []
+
+            def sendto(self, data: bytes, _addr: object) -> int:
+                """Store transmitted packet bytes.
+
+                input: data (bytes), _addr (object)
+                output: payload byte length
+                """
+                self.packets.append(bytes(data))
+                return len(data)
+
+        win = MissionControlWindow(
+            data_dir=tmp_path / "empty_data",
+            recordings_dir=tmp_path / "rec",
+            auto_start_timer=False,
+        )
+        sock = _CaptureSocket()
+        driver = RCCarDriver(sock=sock, heartbeat_interval_sec=0.5)
+        driver.connect()
+        try:
+            win._active_source = settings.SOURCE_LIVE_RC_CAR
+            win._rc_driver = driver
+            win._autopilot.set_mode(settings.MODE_MANUAL)
+            sock.packets.clear()
+
+            # Simulate Hebrew layout keypresses: Qt key is non-Latin (Key_Apostrophe / Hebrew Gimel),
+            # while physical Windows hardware scan codes are W (17) and D (32) held simultaneously!
+            w_heb = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_Apostrophe,
+                Qt.KeyboardModifier.NoModifier,
+                settings.WIN_SCANCODE_W,
+                settings.WIN_VK_W,
+                0,
+                "'",
+            )
+            d_heb = QKeyEvent(
+                QEvent.Type.KeyPress,
+                Qt.Key.Key_unknown,
+                Qt.KeyboardModifier.NoModifier,
+                settings.WIN_SCANCODE_D,
+                settings.WIN_VK_D,
+                0,
+                "ג",
+            )
+            win.eventFilter(win, w_heb)
+            win.eventFilter(win, d_heb)
+            assert win._manual_keys.forward is True
+            assert win._manual_keys.right is True
+            assert len(sock.packets) >= 2
+            assert sock.packets[-1][settings.UDP_THROTTLE_BYTE_INDEX] > settings.THROTTLE_BYTE_STOP
+            assert sock.packets[-1][settings.UDP_STEERING_BYTE_INDEX] > settings.STEERING_BYTE_CENTER
+
+            # Window loses focus (Alt-Tab / focusOutEvent) -> MUST immediately zero throttle & center steering!
+            sock.packets.clear()
+            win.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+            assert win._manual_keys.forward is False
+            assert win._manual_keys.right is False
+            assert len(sock.packets) >= 1
+            assert sock.packets[-1][settings.UDP_THROTTLE_BYTE_INDEX] == settings.THROTTLE_BYTE_STOP
+            assert win._last_command.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+            assert win._last_command.speed_pct == pytest.approx(settings.SPEED_PERCENT_MIN)
+        finally:
+            win._rc_driver = None
+            driver.disconnect()
+            win.close()
+            qapp.processEvents()

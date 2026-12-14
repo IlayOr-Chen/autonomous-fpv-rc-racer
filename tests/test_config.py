@@ -242,7 +242,9 @@ class TestTunableProfileAndManager:
         # Real-car default speed envelope, latency, and balanced right lock in TunableProfile
         prof = TunableProfile()
         assert prof.real_wheelbase_m == pytest.approx(0.040)
-        assert prof.real_car_latency_ms == pytest.approx(110.0)
+        assert prof.real_car_latency_ms == pytest.approx(settings.DEFAULT_REAL_CAR_LATENCY_MS)
+        assert prof.real_car_latency_ms == pytest.approx(170.0)
+        assert prof.sim_latency_ms == pytest.approx(0.0)
         assert prof.steering_normal_right == 64
         assert prof.steering_max_right == 115
         assert prof.real_max_straight_speed_pct == pytest.approx(48.0)

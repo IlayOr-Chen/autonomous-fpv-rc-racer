@@ -181,6 +181,11 @@ class ColorAgnosticPreprocessor:
             roi_hsv=roi_hsv,
             road_luma=road_luma,
         )
+        led_glare_mask = self._compute_bottom_purple_led_mask(
+            roi_hsv=roi_hsv,
+            roi_h=work_h,
+            roi_w=work_w,
+        )
         polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
         road_mask = self._isolate_road_surface(
             roi_gray=roi_gray,
@@ -191,6 +196,7 @@ class ColorAgnosticPreprocessor:
             road_hue=road_hue,
             road_sat=road_sat,
             road_sat_mad=road_sat_mad,
+            led_glare_mask=led_glare_mask,
         )
         sat_mask = self._compute_saturation_deviation_mask(
             roi_hsv=roi_hsv,
@@ -209,6 +215,7 @@ class ColorAgnosticPreprocessor:
             polarity=polarity,
             road_mask=road_mask,
             sat_mask=sat_mask,
+            led_glare_mask=led_glare_mask,
         )
 
         return PreprocessOutput(
@@ -302,15 +309,22 @@ class ColorAgnosticPreprocessor:
         s_patch = patch[:, :, 1]
         h_patch = patch[:, :, 0]
 
-        # Exclude dark/bright lane strokes inside the sample patch so mat color stays pure
+        # Exclude dark/bright lane strokes AND any violet/purple LED glare inside the sample patch
         luma_ok = cv2.absdiff(v_patch, int(round(road_luma))) <= int(
             round(settings.ROAD_SURFACE_BASE_TOLERANCE)
         )
-        valid_s = s_patch[luma_ok]
-        valid_h = h_patch[luma_ok]
+        not_purple_led = ~(
+            (h_patch >= settings.BOTTOM_LED_PURPLE_HUE_MIN)
+            & (h_patch <= settings.BOTTOM_LED_PURPLE_HUE_MAX)
+            & (s_patch >= settings.BOTTOM_LED_PURPLE_SAT_MIN)
+            & (v_patch >= settings.BOTTOM_LED_PURPLE_VAL_MIN)
+        )
+        valid_mask = luma_ok & not_purple_led
+        valid_s = s_patch[valid_mask]
+        valid_h = h_patch[valid_mask]
         if valid_s.size < settings.MAT_VALIDATOR_MIN_SAMPLES:
-            valid_s = s_patch.ravel()
-            valid_h = h_patch.ravel()
+            valid_s = s_patch[luma_ok] if int(np.count_nonzero(luma_ok)) >= settings.MAT_VALIDATOR_MIN_SAMPLES else s_patch.ravel()
+            valid_h = h_patch[luma_ok] if int(np.count_nonzero(luma_ok)) >= settings.MAT_VALIDATOR_MIN_SAMPLES else h_patch.ravel()
 
         med_sat = self._fast_uint8_percentile(valid_s, settings.WHEEL_PERCENT_CENTER)
         abs_dev = cv2.absdiff(valid_s, int(round(med_sat)))
@@ -393,6 +407,42 @@ class ColorAgnosticPreprocessor:
         self._last_polarity = polarity
         return polarity
 
+    @staticmethod
+    def _compute_bottom_purple_led_mask(
+        roi_hsv: Optional[np.ndarray],
+        roi_h: int,
+        roi_w: int,
+    ) -> np.ndarray:
+        """Detect narrow high-saturation purple/violet RC LED glare inside the bottom strip of the ROI.
+
+        input: roi_hsv (Optional[np.ndarray]), roi_h (int), roi_w (int)
+        output: binary uint8 mask (0 or 255) highlighting bottom-strip purple LED glare pixels
+        """
+        if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+        sh, sw = roi_hsv.shape[:2]
+        led_y0 = max(
+            0,
+            min(sh - 1, int(round(float(sh) * (1.0 - settings.BOTTOM_LED_GLARE_ZONE_RATIO)))),
+        )
+        strip = roi_hsv[led_y0:sh, :, :]
+        h_ch = strip[:, :, 0]
+        s_ch = strip[:, :, 1]
+        v_ch = strip[:, :, 2]
+        purple = (
+            (h_ch >= settings.BOTTOM_LED_PURPLE_HUE_MIN)
+            & (h_ch <= settings.BOTTOM_LED_PURPLE_HUE_MAX)
+            & (s_ch >= settings.BOTTOM_LED_PURPLE_SAT_MIN)
+            & (v_ch >= settings.BOTTOM_LED_PURPLE_VAL_MIN)
+        )
+        if not np.any(purple):
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+        small_mask = np.zeros((sh, sw), dtype=np.uint8)
+        small_mask[led_y0:sh, :] = purple.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
+        if sh != roi_h or sw != roi_w:
+            return cv2.resize(small_mask, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+        return small_mask
+
     def _isolate_road_surface(
         self,
         roi_gray: np.ndarray,
@@ -403,10 +453,11 @@ class ColorAgnosticPreprocessor:
         road_hue: Optional[float] = None,
         road_sat: Optional[float] = None,
         road_sat_mad: float = 0.0,
+        led_glare_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Isolate the connected track mat region via background-color-agnostic (H, S, V) reference similarity.
 
-        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_hue (Optional[float]), road_sat (Optional[float]), road_sat_mad (float)
+        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_hue (Optional[float]), road_sat (Optional[float]), road_sat_mad (float), led_glare_mask (Optional[np.ndarray])
         output: binary uint8 road mask (0 or 255) matching ROI shape, failing closed when off-mat
         """
         roi_h, roi_w = roi_gray.shape[:2]
@@ -482,6 +533,15 @@ class ColorAgnosticPreprocessor:
 
         surface_candidates = in_surface.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
+        # Prevent bottom purple LED glare from punching holes in the bottom of the connected road mask
+        if led_glare_mask is not None and np.any(led_glare_mask) and np.any(surface_candidates):
+            led_small = cv2.resize(
+                led_glare_mask,
+                (small_w, small_h),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            surface_candidates = cv2.bitwise_or(surface_candidates, led_small)
+
         # Bridge thin lane markings inside the mat without merging across wide floor gaps
         bridged = cv2.morphologyEx(
             surface_candidates,
@@ -497,9 +557,10 @@ class ColorAgnosticPreprocessor:
             return np.zeros((roi_h, roi_w), dtype=np.uint8)
 
         anchor_y0 = int(small_h * settings.ROAD_ANCHOR_Y_START_RATIO)
+        anchor_y1 = max(anchor_y0 + 1, int(small_h * settings.ROAD_ANCHOR_Y_END_RATIO))
         anchor_x0 = int(small_w * settings.ROAD_ANCHOR_X_START_RATIO)
         anchor_x1 = max(anchor_x0 + 1, int(small_w * settings.ROAD_ANCHOR_X_END_RATIO))
-        anchor_labels = np.unique(labels[anchor_y0:small_h, anchor_x0:anchor_x1])
+        anchor_labels = np.unique(labels[anchor_y0:anchor_y1, anchor_x0:anchor_x1])
         anchor_labels = anchor_labels[anchor_labels > 0]
 
         if anchor_labels.size == 0:
@@ -615,10 +676,11 @@ class ColorAgnosticPreprocessor:
         polarity: str,
         road_mask: np.ndarray,
         sat_mask: Optional[np.ndarray] = None,
+        led_glare_mask: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Extract polarity-symmetric lane markings via shadow-immune local background subtraction and warm-filtered saturation.
 
-        input: roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), polarity (str), road_mask (np.ndarray), sat_mask (Optional[np.ndarray])
+        input: roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), polarity (str), road_mask (np.ndarray), sat_mask (Optional[np.ndarray]), led_glare_mask (Optional[np.ndarray])
         output: tuple of (cleaned_dash_mask, border_preserving_wall_mask) uint8 binary masks
         """
         del road_luma  # Local neighborhood mean supersedes global row-band reference against shadows
@@ -667,8 +729,10 @@ class ColorAgnosticPreprocessor:
         else:
             strong_markings = contrast_mask
 
-        # Restrict strictly to the isolated road mat surface
+        # Restrict strictly to the isolated road mat surface and suppress bottom purple LED glare
         masked = cv2.bitwise_and(strong_markings, road_mask)
+        if led_glare_mask is not None and led_glare_mask.shape[:2] == masked.shape[:2] and np.any(led_glare_mask):
+            masked = cv2.bitwise_and(masked, cv2.bitwise_not(led_glare_mask))
 
         # Clean isolated dust speckles and close minor dash fractures for discrete dash extraction
         cleaned = cv2.morphologyEx(masked, cv2.MORPH_OPEN, self._open_kernel)

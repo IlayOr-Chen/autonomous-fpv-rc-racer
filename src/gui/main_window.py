@@ -14,7 +14,7 @@ from typing import Optional
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
-from PyQt6.QtGui import QCloseEvent, QImage, QKeyEvent, QPixmap, QResizeEvent
+from PyQt6.QtGui import QCloseEvent, QFocusEvent, QImage, QKeyEvent, QPixmap, QResizeEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -1528,15 +1528,86 @@ class MissionControlWindow(QMainWindow):
             self._autopilot.apply_to_car(self._rc_driver, cmd)
         self._gauge_widget.update_controls(cmd.wheel_pct, cmd.speed_pct)
 
+    @staticmethod
+    def _resolve_physical_key(event: QKeyEvent) -> int:
+        """Map Qt key, Windows physical hardware scan code, or virtual key to a layout-independent Qt.Key.
+
+        input: event (QKeyEvent) incoming keyboard press or release event
+        output: normalized integer Qt.Key value (works on Hebrew, English, or any keyboard layout)
+        """
+        key = int(event.key())
+        known_qt_keys = (
+            int(Qt.Key.Key_Space),
+            int(Qt.Key.Key_Escape),
+            int(Qt.Key.Key_M),
+            int(Qt.Key.Key_W),
+            int(Qt.Key.Key_Up),
+            int(Qt.Key.Key_S),
+            int(Qt.Key.Key_Down),
+            int(Qt.Key.Key_A),
+            int(Qt.Key.Key_Left),
+            int(Qt.Key.Key_D),
+            int(Qt.Key.Key_Right),
+        )
+        if key in known_qt_keys:
+            return key
+
+        scancode = int(event.nativeScanCode())
+        scancode_map = {
+            settings.WIN_SCANCODE_W: int(Qt.Key.Key_W),
+            settings.WIN_SCANCODE_A: int(Qt.Key.Key_A),
+            settings.WIN_SCANCODE_S: int(Qt.Key.Key_S),
+            settings.WIN_SCANCODE_D: int(Qt.Key.Key_D),
+            settings.WIN_SCANCODE_M: int(Qt.Key.Key_M),
+        }
+        if scancode in scancode_map:
+            return scancode_map[scancode]
+
+        vk = int(event.nativeVirtualKey())
+        vk_map = {
+            settings.WIN_VK_W: int(Qt.Key.Key_W),
+            settings.WIN_VK_A: int(Qt.Key.Key_A),
+            settings.WIN_VK_S: int(Qt.Key.Key_S),
+            settings.WIN_VK_D: int(Qt.Key.Key_D),
+            settings.WIN_VK_M: int(Qt.Key.Key_M),
+        }
+        return vk_map.get(vk, key)
+
+    def _reset_manual_keys_safe_stop(self) -> None:
+        """Zero manual throttle and center steering immediately when window loses keyboard focus.
+
+        input: none
+        output: None
+        """
+        had_active = (
+            self._manual_keys.forward
+            or self._manual_keys.backward
+            or self._manual_keys.left
+            or self._manual_keys.right
+        )
+        self._manual_keys = ManualInputState(
+            speed_override_pct=float(self._master_speed_panel.speed_value)
+        )
+        if had_active or self._autopilot.mode == settings.MODE_MANUAL:
+            self._dispatch_manual_live_udp_immediately()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        """Safely zero manual throttle and center steering whenever the dashboard loses focus.
+
+        input: event (QFocusEvent) Qt focus-out event
+        output: None
+        """
+        self._reset_manual_keys_safe_stop()
+        super().focusOutEvent(event)
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        """Capture global WASD/Arrow, Mode (M), and Emergency Stop (SPACE/ESC) keys.
+        """Capture layout-independent WASD/Arrow, Mode (M), Emergency Stop (SPACE/ESC), and focus-loss events.
 
         input: watched (QObject) target Qt object, event (QEvent) incoming Qt event
         output: True if the event was consumed, False to propagate normally
         """
         if event.type() == QEvent.Type.WindowDeactivate:
-            self._manual_keys = ManualInputState()
-            self._dispatch_manual_live_udp_immediately()
+            self._reset_manual_keys_safe_stop()
             return super().eventFilter(watched, event)
 
         if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
@@ -1551,44 +1622,44 @@ class MissionControlWindow(QMainWindow):
         if not isinstance(event, QKeyEvent):
             return super().eventFilter(watched, event)
 
-        key = event.key()
+        key = self._resolve_physical_key(event)
         is_press = event.type() == QEvent.Type.KeyPress
 
-        if key in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
+        if key in (int(Qt.Key.Key_Space), int(Qt.Key.Key_Escape)):
             if is_press:
                 self.trigger_emergency_stop()
             return True
 
-        if is_press and not event.isAutoRepeat() and key == Qt.Key.Key_M:
+        if is_press and not event.isAutoRepeat() and key == int(Qt.Key.Key_M):
             self.toggle_driving_mode()
             self._dispatch_manual_live_udp_immediately()
             return True
 
         if key in (
-            Qt.Key.Key_W,
-            Qt.Key.Key_Up,
-            Qt.Key.Key_S,
-            Qt.Key.Key_Down,
-            Qt.Key.Key_A,
-            Qt.Key.Key_Left,
-            Qt.Key.Key_D,
-            Qt.Key.Key_Right,
+            int(Qt.Key.Key_W),
+            int(Qt.Key.Key_Up),
+            int(Qt.Key.Key_S),
+            int(Qt.Key.Key_Down),
+            int(Qt.Key.Key_A),
+            int(Qt.Key.Key_Left),
+            int(Qt.Key.Key_D),
+            int(Qt.Key.Key_Right),
         ):
             # Ignore OS key-repeat Release/Press pairs so holding a drive key never stutters STOP/GO
             if event.isAutoRepeat():
                 return True
 
         changed = False
-        if key in (Qt.Key.Key_W, Qt.Key.Key_Up):
+        if key in (int(Qt.Key.Key_W), int(Qt.Key.Key_Up)):
             changed = self._manual_keys.forward != is_press
             self._manual_keys.forward = is_press
-        elif key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+        elif key in (int(Qt.Key.Key_S), int(Qt.Key.Key_Down)):
             changed = self._manual_keys.backward != is_press
             self._manual_keys.backward = is_press
-        elif key in (Qt.Key.Key_A, Qt.Key.Key_Left):
+        elif key in (int(Qt.Key.Key_A), int(Qt.Key.Key_Left)):
             changed = self._manual_keys.left != is_press
             self._manual_keys.left = is_press
-        elif key in (Qt.Key.Key_D, Qt.Key.Key_Right):
+        elif key in (int(Qt.Key.Key_D), int(Qt.Key.Key_Right)):
             changed = self._manual_keys.right != is_press
             self._manual_keys.right = is_press
         else:

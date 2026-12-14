@@ -617,13 +617,63 @@ class TestLatestFrameGrabber:
         ):
             assert token in udp_opts
 
-        # 3. Direct FFmpeg subprocess pipe command enforces single-threaded decode & zero-delay flags
+        # 3. Direct FFmpeg subprocess pipe command enforces single-threaded decode & low-bandwidth yuv420p
         cmd = build_ffmpeg_pipe_command("rtsp://172.16.11.1/live/ch00_1", "udp", 640, 480)
         assert "-threads" in cmd and cmd[cmd.index("-threads") + 1] == "1"
         assert "nobuffer" in cmd
         assert "low_delay" in cmd
-        assert "bgr24" in cmd
+        assert "yuv420p" in cmd
         assert "pipe:1" in cmd
+
+        # 3b. Verify FFmpegPipeZeroLagStream zero-allocation readinto + YUV420p -> BGR conversion + Y-plane view
+        import io
+        from src.hardware.rtsp_backends import FFmpegPipeZeroLagStream
+
+        w_t, h_t = 32, 24
+        src_bgr = np.full((h_t, w_t, 3), (60, 120, 210), dtype=np.uint8)
+        yuv_i420 = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2YUV_I420)
+        pipe_reader = FFmpegPipeZeroLagStream.__new__(FFmpegPipeZeroLagStream)
+        pipe_reader._width = w_t
+        pipe_reader._height = h_t
+        pipe_reader._yuv_rows = (h_t * 3) // 2
+        pipe_reader._frame_bytes = w_t * pipe_reader._yuv_rows
+        pipe_reader._yuv_buf = bytearray(pipe_reader._frame_bytes)
+        pipe_reader._yuv_mv = memoryview(pipe_reader._yuv_buf)
+        pipe_reader._yuv_view = np.frombuffer(pipe_reader._yuv_buf, dtype=np.uint8).reshape(
+            (pipe_reader._yuv_rows, w_t)
+        )
+        pipe_reader._opened = True
+
+        class _FakeProc:
+            """Minimal subprocess stub backed by in-memory YUV420p BytesIO pipe.
+
+            input: raw_bytes (bytes) raw YUV420p frame payload
+            output: fake Popen stub supporting stdout.readinto and poll()
+            """
+
+            def __init__(self, raw_bytes: bytes) -> None:
+                """Initialize in-memory stdout pipe.
+
+                input: raw_bytes (bytes)
+                output: None
+                """
+                self.stdout = io.BytesIO(raw_bytes)
+
+            @staticmethod
+            def poll() -> None:
+                """Report running subprocess status.
+
+                input: none
+                output: None
+                """
+                return None
+
+        pipe_reader._proc = _FakeProc(yuv_i420.tobytes())  # type: ignore[assignment]
+        ok_yuv, decoded_bgr = pipe_reader.read_frame()
+        assert ok_yuv is True and decoded_bgr is not None
+        assert decoded_bgr.shape == (h_t, w_t, 3)
+        assert pipe_reader.last_y_plane.shape == (h_t, w_t)
+        assert np.mean(np.abs(decoded_bgr.astype(np.float32) - src_bgr.astype(np.float32))) < 4.0
 
         # 4. Zero-backlog grabber exposes dropped_frames_count, capture_fps, and active_backend_label
         mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.001)
@@ -720,3 +770,37 @@ class TestVideoFilePlayer:
 
         player.close()
         assert not player.is_opened
+
+    def test_stale_frame_150ms_gate_rejects_stalled_and_passes_fresh_frames(self) -> None:
+        """Verify calibrated 150 ms freshness gate drops stalled frames while passing fresh frames (< 150 ms).
+
+        input: none
+        output: None
+        """
+        from src.hardware import IsolatedStreamGrabber
+
+        assert abs(settings.MAX_FRESH_FRAME_AGE_MS - 150.0) < 1e-6
+        mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
+        grabber = IsolatedStreamGrabber(
+            source="rtsp://172.16.11.1/live/ch00_1",
+            use_process=False,
+            capture_factory=lambda _s: mock_cap,
+            max_frame_age_ms=settings.MAX_FRESH_FRAME_AGE_MS,
+        )
+        assert grabber.start(blocking=True) is True
+        try:
+            time.sleep(0.03)
+            # Fresh frame (< 150 ms) passes read_fresh() cleanly
+            fresh_pkt = grabber.read_fresh(copy=True)
+            assert fresh_pkt is not None
+            assert fresh_pkt.is_stale is False
+            assert fresh_pkt.frame_age_ms < settings.MAX_FRESH_FRAME_AGE_MS
+
+            # Freeze capture timestamps to simulate a stalled > 150 ms frame -> rejected cleanly
+            mock_cap._opened = False
+            time.sleep(0.18)
+            stalled_pkt = grabber.read_fresh(copy=True)
+            assert stalled_pkt is None
+            assert grabber.stale_frames_dropped >= 1
+        finally:
+            grabber.stop()

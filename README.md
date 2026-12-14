@@ -182,7 +182,7 @@ python scripts/track_setup.py --stopwatch
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **194** unit, pluggable zero-buffer RTSP backend (`pyav`/`ffmpeg_pipe`/`opencv` + SharedMemory double-buffer), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio` vs `real_roi_top_ratio`), decoupled driving engine, 640px colored-mat (Pink Track #4 + Camel Sign rejection) / curved-hairpin border / shadow-immune vision, apex-hugging cornering + inner-wall release guard, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, offscreen GUI, and integration tests across 10 test modules:
+Runs all **199** unit, pluggable zero-buffer RTSP (`pyav`/`yuv420p` `ffmpeg_pipe`/`opencv` + SharedMemory double-buffer + `150 ms` freshness gate), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`), decoupled driving engine, 640px colored-mat (`PinkR.jpeg` + Camel Sign occlusion + bottom purple-LED glare protection) / curved-hairpin border / shadow-immune vision, sub-minimum-radius wide-line hairpin override + inner-wall release guard, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, layout-independent scan-code & focus-loss offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -242,18 +242,18 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**194/194 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **63** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**199/199 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **63** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.70 s** | **0.173 m** | **0** | **95.7** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.70 s** | **0.183 m** | **0** | **86.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.40 s** | **0.178 m** | **0** | **93.1** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.30 s** | **0.169 m** | **0** | **92.8** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.13 s** | **0.185 m** | **0** | **94.3** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.13 s** | **0.174 m** | **0** | **92.6** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.03 s** | **0.170 m** | **0** | **33.1** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.77 s** | **0.166 m** | **0** | **82.0** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.03 s** | **0.175 m** | **0** | **82.5** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.93 s** | **0.168 m** | **0** | **81.6** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.27 s** | **0.181 m** | **0** | **87.5** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.23 s** | **0.162 m** | **0** | **82.0** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.23 s** | **0.166 m** | **0** | **82.3** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.17 s** | **0.167 m** | **0** | **21.9** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
 - **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).

@@ -2448,3 +2448,88 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         assert abs(auto.active_apex_hug_offset) < 0.01
         # Gentle corner-exit ramp must NEVER jump by more than ~2.5% per 40ms frame right out of the corner
         assert max_single_step_jump <= (settings.CORNER_EXIT_ACCEL_PCT_PER_SEC * 0.04) + 1.5
+
+    def test_sub_minimum_radius_hairpin_allows_wide_outside_line_without_inner_cut(self) -> None:
+        """Verify tight sub-minimum-radius hairpins bias a wider outside-in arc instead of cutting the inner wall.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        dummy_mask = np.zeros((40, 40), dtype=np.uint8)
+        profile = TunableProfile()
+        auto = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+        )
+        auto.configure_source_latency(is_live_rc=True)
+        # Tight right hairpin exceeding car minimum turning radius (curvature=1.10 >= 0.85, far_slope=1.05 >= 0.92)
+        # with generous left (outer) clearance (left_border_x_norm=-0.85)
+        tight_right_hairpin = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=240,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(320, 440), (395, 380), (495, 330)],
+                dashed_points=[(320, 440), (395, 380), (495, 330)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (395, 380), 1.25, 51.3)],
+                near_slope=0.88,
+                far_slope=1.05,
+                curvature=1.10,
+                lateral_error=0.0,
+                target_point=(395, 380),
+                curvature_delta=0.17,
+                cross_track_error_m=0.0,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                boundary_x_norm=0.55,
+                boundary_margin=0.55,
+                left_border_x_norm=-0.85,
+                right_border_x_norm=0.55,
+            ),
+        )
+        for _ in range(6):
+            auto.compute_command(tight_right_hairpin, dt=0.04)
+        # On a sub-minimum-radius RIGHT hairpin, racing-line offset must bias LEFT (negative = outside-in), NEVER positive!
+        wide_offset_open = auto.active_apex_hug_offset
+        assert wide_offset_open < -0.04
+
+        # When outer (left) wall approaches within HARD outer margin (-0.18), wide-line bias pulls back safely!
+        tight_right_near_outer = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=240,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=210.0,
+            tracking=tight_right_hairpin.tracking,
+            slope=tight_right_hairpin.slope,
+            debug_mask=dummy_mask,
+            processing_ms=5.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                boundary_x_norm=-0.18,
+                boundary_margin=0.18,
+                left_border_x_norm=-0.18,
+                right_border_x_norm=0.85,
+            ),
+        )
+        for _ in range(8):
+            auto.compute_command(tight_right_near_outer, dt=0.04)
+        assert abs(auto.active_apex_hug_offset) < abs(wide_offset_open) * 0.4

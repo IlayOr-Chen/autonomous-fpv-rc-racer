@@ -895,8 +895,10 @@ class TestTeslaOverlayRenderer:
         vis_sim = pipeline.process(frame)
         live_ratio = pipeline.configure_source_roi(is_live_rc=True)
         vis_live = pipeline.process(frame)
-        assert live_ratio > sim_ratio
-        assert vis_live.roi_y_start > vis_sim.roi_y_start
+        assert sim_ratio == pytest.approx(settings.DEFAULT_SIM_ROI_TOP_RATIO)
+        assert live_ratio == pytest.approx(settings.DEFAULT_REAL_ROI_TOP_RATIO)
+        assert live_ratio != sim_ratio
+        assert vis_sim.roi_y_start == int(round(720 * settings.DEFAULT_SIM_ROI_TOP_RATIO))
         assert vis_live.roi_y_start == int(round(720 * settings.DEFAULT_REAL_CAR_ROI_TOP_RATIO))
 
     def test_fail_closed_road_isolation_and_warm_floor_hue_rejection(self) -> None:
@@ -1246,3 +1248,66 @@ class TestTeslaOverlayRenderer:
         assert vis_sim.roi_y_start == int(round(480 * 0.52))
         assert vis_real.roi_y_start == int(round(480 * 0.62))
         assert vis_sim.roi_y_start < vis_real.roi_y_start
+
+    def test_pinkr_empirical_surface_glare_and_off_road_warning_sign_occlusion(self) -> None:
+        """Verify PinkR.jpeg empirical HSV pink foam mat isolates cleanly while occluding gray tiles and camel sign.
+
+        input: none
+        output: None
+        """
+        # Empirical PinkR.jpeg colors: pink foam BGR=(144, 118, 212) [H~172, S~113, V~212],
+        # gray classroom floor tiles BGR=(148, 155, 160) outside the mat
+        frame = np.full((480, 640, 3), (148, 155, 160), dtype=np.uint8)
+        mat_poly = np.array([[55, 479], [110, 235], [560, 235], [600, 479]], dtype=np.int32)
+        cv2.fillPoly(frame, [mat_poly], (144, 118, 212))
+        # Curved solid black borders (left curved arc + right border) with glossy white glare break
+        left_arc = np.array([[140, 479], [168, 415], [202, 355], [248, 305], [320, 272]], dtype=np.int32)
+        cv2.polylines(frame, [left_arc], False, (15, 8, 27), 12)
+        cv2.line(frame, (515, 479), (445, 270), (15, 8, 27), 12)
+        cv2.rectangle(frame, (186, 368), (200, 380), (221, 221, 235), -1)
+        # Red/white/black triangular camel warning sign on the pink mat OUTSIDE the left solid border
+        sign_tri = np.array([[72, 435], [132, 435], [102, 365]], dtype=np.int32)
+        cv2.fillPoly(frame, [sign_tri], (242, 242, 245))
+        cv2.polylines(frame, [sign_tri], True, (25, 25, 225), 5)
+        cv2.rectangle(frame, (94, 392), (110, 422), (15, 8, 27), -1)
+        # Genuine black center dashes inside the pink track
+        for dy in (425, 365, 310):
+            cv2.rectangle(frame, (318, dy), (334, dy + 24), (15, 8, 27), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        assert vis.boundary_visible is True
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.dashed_points) >= 2
+        # Zero false dash locks on the off-road camel warning sign (x~102) or gray floor tiles (x<55, x>600)
+        for px, _ in vis.tracking.dashed_points:
+            assert 270 <= px <= 390
+        assert abs(vis.slope.lateral_error) < 0.18
+
+    def test_bottom_purple_led_glare_suppressed_without_corrupting_surface_or_dashes(self) -> None:
+        """Verify bottom-strip purple RC LED illumination neither breaks mat isolation nor creates false dashes.
+
+        input: none
+        output: None
+        """
+        for mat_bgr in ((224, 224, 224), (144, 118, 212)):
+            frame = np.full((480, 640, 3), mat_bgr, dtype=np.uint8)
+            frame[:230, :] = (115, 115, 115)
+            cv2.line(frame, (110, 479), (195, 255), (20, 20, 20), 10)
+            cv2.line(frame, (530, 479), (445, 255), (20, 20, 20), 10)
+            for dy in (410, 350, 295):
+                cv2.rectangle(frame, (313, dy), (327, dy + 22), (20, 20, 20), -1)
+            # Intense narrow purple/violet LED reflection (BGR=(210, 45, 165) -> OpenCV H~138, S~200, V~210)
+            # across bottom ~10% of the frame (rows 450..479)
+            frame[452:479, 170:470] = (210, 45, 165)
+
+            pipeline = ColorAgnosticVisionPipeline()
+            vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+            assert vis.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+            assert vis.near_dashed_valid is True
+            assert len(vis.tracking.dashed_points) >= 2
+            # No false dash centroid may be triggered inside the purple LED glare strip (y >= 452)
+            for px, py in vis.tracking.dashed_points:
+                assert py < 452
+                assert abs(px - 320) < 40

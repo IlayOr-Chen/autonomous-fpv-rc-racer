@@ -95,7 +95,7 @@ def build_ffmpeg_pipe_command(
     width: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_WIDTH,
     height: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_HEIGHT,
 ) -> List[str]:
-    """Build a single-threaded zero-buffer FFmpeg subprocess command outputting raw BGR24 frames.
+    """Build a single-threaded zero-buffer FFmpeg subprocess command outputting raw YUV420p frames.
 
     input: url (str) RTSP URL, transport (str) udp or tcp, width (int) target frame width, height (int) target frame height
     output: list of CLI tokens suitable for subprocess.Popen
@@ -105,6 +105,8 @@ def build_ffmpeg_pipe_command(
         if transport.lower().strip() == settings.RTSP_TRANSPORT_TCP
         else settings.RTSP_TRANSPORT_UDP
     )
+    even_w = max(2, int(width) & ~1)
+    even_h = max(2, int(height) & ~1)
     ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
     return [
         ffmpeg_bin,
@@ -136,11 +138,11 @@ def build_ffmpeg_pipe_command(
         "-i",
         url,
         "-vf",
-        f"scale={int(width)}:{int(height)}",
+        f"scale={even_w}:{even_h}",
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "bgr24",
+        settings.RTSP_FFMPEG_PIPE_PIX_FMT,
         "-an",
         "-sn",
         "pipe:1",
@@ -328,10 +330,10 @@ class PyAVZeroLagStream(ZeroLagStreamReader):
 
 
 class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
-    """Direct single-threaded FFmpeg subprocess rawvideo pipe reader with zero-zombie cleanup.
+    """Direct single-threaded FFmpeg subprocess YUV420p pipe reader using pre-allocated readinto buffers.
 
     input: url (str) RTSP URL, transport (str) udp/tcp, width (int), height (int)
-    output: opened FFmpegPipeZeroLagStream reading raw BGR24 frames from pipe:1
+    output: opened FFmpegPipeZeroLagStream reading raw YUV420p frames from pipe:1 with half IPC bandwidth
     """
 
     def __init__(
@@ -341,14 +343,22 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         width: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_WIDTH,
         height: int = settings.RTSP_FFMPEG_PIPE_DEFAULT_HEIGHT,
     ) -> None:
-        """Launch a single-threaded low-delay ffmpeg subprocess streaming raw BGR24 pixels.
+        """Launch a single-threaded low-delay ffmpeg subprocess streaming raw YUV420p pixels.
 
         input: url (str), transport (str), width (int), height (int)
         output: None
         """
-        self._width: int = int(width)
-        self._height: int = int(height)
-        self._frame_bytes: int = self._width * self._height * settings.BGR_CHANNEL_COUNT
+        self._width: int = max(2, int(width) & ~1)
+        self._height: int = max(2, int(height) & ~1)
+        self._yuv_rows: int = (
+            self._height * settings.RTSP_YUV420_NUMERATOR
+        ) // settings.RTSP_YUV420_DENOMINATOR
+        self._frame_bytes: int = self._width * self._yuv_rows
+        self._yuv_buf: bytearray = bytearray(self._frame_bytes)
+        self._yuv_mv: memoryview = memoryview(self._yuv_buf)
+        self._yuv_view: np.ndarray = np.frombuffer(self._yuv_buf, dtype=np.uint8).reshape(
+            (self._yuv_rows, self._width)
+        )
         self._source_fps: float = settings.DEFAULT_VIDEO_FPS
         norm_tr = (
             settings.RTSP_TRANSPORT_TCP
@@ -411,8 +421,39 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         """
         return self._backend_label
 
+    @property
+    def last_y_plane(self) -> np.ndarray:
+        """Return direct zero-copy grayscale luminance (Y-plane) view of the latest decoded YUV420p frame.
+
+        input: none
+        output: 2D uint8 numpy array view of shape (height, width)
+        """
+        return self._yuv_view[: self._height, :]
+
+    @staticmethod
+    def _read_exact_into(stream: Any, target_mv: memoryview) -> bool:
+        """Fill target_mv completely from a binary pipe using zero-allocation readinto calls.
+
+        input: stream (Any binary reader supporting readinto or read), target_mv (memoryview)
+        output: True if all bytes were read cleanly, False on EOF or pipe error
+        """
+        total = len(target_mv)
+        offset = 0
+        if hasattr(stream, "readinto"):
+            while offset < total:
+                n_read = stream.readinto(target_mv[offset:])
+                if not n_read:
+                    return False
+                offset += int(n_read)
+            return True
+        raw = stream.read(total)
+        if not raw or len(raw) != total:
+            return False
+        target_mv[:] = raw
+        return True
+
     def read_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        """Read one exact raw BGR24 frame from the ffmpeg subprocess stdout pipe.
+        """Read one exact YUV420p frame via pre-allocated readinto buffer and convert cleanly to BGR.
 
         input: none
         output: tuple of (success_bool, bgr_ndarray_or_None)
@@ -420,14 +461,11 @@ class FFmpegPipeZeroLagStream(ZeroLagStreamReader):
         if not self.is_opened or self._proc is None or self._proc.stdout is None:
             return (False, None)
         try:
-            raw = self._proc.stdout.read(self._frame_bytes)
-            if len(raw) != self._frame_bytes:
+            if not self._read_exact_into(self._proc.stdout, self._yuv_mv):
                 self._opened = False
                 return (False, None)
-            frame = np.frombuffer(raw, dtype=np.uint8).reshape(
-                (self._height, self._width, settings.BGR_CHANNEL_COUNT)
-            )
-            return (True, frame.copy())
+            bgr = cv2.cvtColor(self._yuv_view, cv2.COLOR_YUV2BGR_I420)
+            return (True, bgr)
         except Exception:
             self._opened = False
             return (False, None)

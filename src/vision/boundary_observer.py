@@ -36,6 +36,13 @@ class RoadBoundaryObserver:
             settings.BOUNDARY_GLARE_SEAL_KERNEL_SIZE,
         ),
     )
+    _WALL_FRONTIER_KERNEL: np.ndarray = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (
+            settings.WALL_VISIBILITY_FRONTIER_DILATE_PX,
+            settings.WALL_VISIBILITY_FRONTIER_DILATE_PX,
+        ),
+    )
 
     def __init__(self) -> None:
         """Initialize temporal smoothing and single-frame phantom-border gate state.
@@ -487,6 +494,22 @@ class RoadBoundaryObserver:
             solid_wall_mask=sealed_wall_mask,
             cal_center_work=cal_center_work,
         )
+        # Filter out secondary behind-wall polylines (e.g. off-road warning signs beyond the solid road border)
+        frontier_bool = cv2.dilate(drivable_mask, cls._WALL_FRONTIER_KERNEL) > 0
+        visible_polylines: List[List[Tuple[int, int]]] = []
+        for poly in all_polylines:
+            touches_frontier = False
+            for fx, fy in poly:
+                wx = int(round(float(fx) / max(settings.EPSILON_SAFE_DIV, eff_scale_x)))
+                wy = int(round(float(fy - pre.roi_y_start) / max(settings.EPSILON_SAFE_DIV, eff_scale_y)))
+                if 0 <= wy < roi_h and 0 <= wx < roi_w and frontier_bool[wy, wx]:
+                    touches_frontier = True
+                    break
+            if touches_frontier:
+                visible_polylines.append(poly)
+        if visible_polylines:
+            all_polylines = visible_polylines
+
         if drivable_mask.shape[:2] != (full_h, full_w):
             drivable_mask = cv2.resize(
                 drivable_mask,
@@ -868,7 +891,7 @@ class RoadBoundaryObserver:
                         return False
                 prev_step_sign = cur_sign
 
-        # Inner road-surface adjacency check (or below-wall road adjacency for horizontal hairpin walls)
+        # Inner road-surface adjacency check (or below/enclosed road adjacency for curved front-corner walls)
         is_horiz_like = is_thin_horiz_wall or (float(bw) >= float(max(1, bh)) * settings.BOUNDARY_HORIZ_ASPECT_EXEMPT)
         if is_horiz_like:
             below_y1 = min(
@@ -881,7 +904,13 @@ class RoadBoundaryObserver:
                 if below_y1 > y1
                 else max(left_road, right_road)
             )
-            if max(below_road, left_road, right_road) < settings.BOUNDARY_MIN_INNER_ROAD_RATIO:
+            box_road = float(np.count_nonzero(road_bool[by:y1, bx:x1])) / float(
+                max(1, (y1 - by) * max(1, x1 - bx))
+            )
+            if (
+                max(below_road, left_road, right_road) < settings.BOUNDARY_MIN_INNER_ROAD_RATIO
+                and box_road < settings.BOUNDARY_HORIZ_BOX_ROAD_MIN_RATIO
+            ):
                 return False
             return True
 
