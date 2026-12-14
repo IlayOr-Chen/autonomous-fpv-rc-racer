@@ -159,8 +159,9 @@ class NavigationIntentVoter:
         votes: list[float] = []
         urgent_wall_dir = 0
 
-        # 1. Genuine dashed-line slope & lookahead bend evidence (weight down isolated 1-dash frames)
-        if real_dashes and num_dashes >= 1:
+        # 1. Genuine dashed-line slope & lookahead bend evidence:
+        # Require >= 2 chained dashes so inter-dash slope is genuinely measurable (a single isolated blob NEVER votes!)
+        if real_dashes and num_dashes >= settings.MIN_POINTS_FOR_SLOPE:
             blended_slope = (
                 settings.NAV_INTENT_SLOPE_WEIGHT * near_slope
                 + settings.NAV_INTENT_BEND_WEIGHT * far_slope
@@ -175,8 +176,6 @@ class NavigationIntentVoter:
                 settings.NAV_INTENT_SLOPE_WEIGHT * slope_vote
                 + settings.NAV_INTENT_BEND_WEIGHT * bend_vote
             )
-            if num_dashes < settings.MIN_POINTS_FOR_SLOPE:
-                dash_vote *= settings.NAV_INTENT_SINGLE_DASH_SCALE
             votes.append(dash_vote)
 
         # 2. Predictive Turn Memory evidence (active or queued)
@@ -266,7 +265,8 @@ class NavigationIntentVoter:
         input: vision (VisionResult), near_slope (float), num_dashes (int), real_dashes (bool), frame_score (float)
         output: None
         """
-        if not real_dashes:
+        # Hold committed turn strictly until >= 2 real chained dashes exist (single stray blob NEVER releases turn!)
+        if not real_dashes or num_dashes < settings.MIN_POINTS_FOR_SLOPE:
             self._exit_straight_streak = 0
             self._opposite_streak = 0
             self._blind_hold_frames += 1
@@ -330,21 +330,26 @@ class NavigationIntentVoter:
         """
         if not decision.committed or decision.direction == 0:
             return wheel_pct
-        if (vision.e_near * float(decision.direction)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR:
-            return wheel_pct
-        # Strict 48%/52% anti-reversal clamp during sparse/blind turns (0-1 dashes);
-        # allow smooth closed-loop unwinding while still blocking violent opposite snaps when >=2 dashes are visible.
+        # Only >= 2 real chained dashes can verify inside-apex overshoot; a single stray blob (DASH x1) NEVER flips LOCK!
         has_clear_dashes = (
             vision.near_dashed_valid
             and not vision.tracking.reconstructed_from_borders
             and len(vision.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
         )
+        if has_clear_dashes and (vision.e_near * float(decision.direction)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR:
+            return wheel_pct
+        left_x = vision.boundary.left_border_x_norm
+        right_x = vision.boundary.right_border_x_norm
+        both_borders_ordered = (
+            left_x is not None and right_x is not None and left_x < right_x
+        )
         if decision.direction > 0:
-            # Committed TURN_RIGHT: forbid sharp LEFT flips unless right inner wall is critically close
+            # Committed TURN_RIGHT: forbid sharp LEFT flips unless BOTH borders confirm right inner wall is critical
             right_wall_critical = (
                 vision.boundary_visible
-                and vision.boundary.right_border_x_norm is not None
-                and vision.boundary.right_border_x_norm < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
+                and both_borders_ordered
+                and right_x is not None
+                and right_x < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
             )
             min_right = (
                 settings.NAV_COMMIT_VISIBLE_MIN_RIGHT_WHEEL_PCT
@@ -354,11 +359,12 @@ class NavigationIntentVoter:
             if not right_wall_critical and wheel_pct < min_right:
                 return min_right
         else:
-            # Committed TURN_LEFT: forbid sharp RIGHT flips unless left inner wall is critically close
+            # Committed TURN_LEFT: forbid sharp RIGHT flips unless BOTH borders confirm left inner wall is critical
             left_wall_critical = (
                 vision.boundary_visible
-                and vision.boundary.left_border_x_norm is not None
-                and (-vision.boundary.left_border_x_norm) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
+                and both_borders_ordered
+                and left_x is not None
+                and (-left_x) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
             )
             max_left = (
                 settings.NAV_COMMIT_VISIBLE_MAX_LEFT_WHEEL_PCT

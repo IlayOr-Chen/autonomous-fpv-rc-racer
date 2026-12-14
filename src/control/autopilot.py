@@ -983,7 +983,13 @@ class AutopilotController:
         input: vision (VisionResult), tm_executing (bool), tm_direction (int), tm_wheel_override (Optional[float]), tm_speed_factor (float), base_speed_pct (float), nav_decision (Optional[NavigationIntentDecision])
         output: tuple of (active, wheel_pct, speed_pct, turn_direction)
         """
-        # Priority 1 strictly owns control whenever valid dashes exist inside the Near-PID zone
+        # Priority 1 strictly owns control whenever a verified near-zone dash exists (unless Turn Memory is executing);
+        # NavigationIntentVoter enforces >= 2 dashes for directional votes and anti-reversal clamping on isolated blobs.
+        real_dash_count = (
+            len(vision.tracking.dashed_points)
+            if (vision.near_dashed_valid and not vision.tracking.reconstructed_from_borders)
+            else 0
+        )
         if vision.near_dashed_valid and not tm_executing:
             return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
 
@@ -1046,6 +1052,7 @@ class AutopilotController:
         )
         inside_overshot = (
             turn_dir != 0
+            and real_dash_count >= settings.MIN_POINTS_FOR_SLOPE
             and (vision.e_near * float(turn_dir)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR
         )
         if inside_overshot:
@@ -1058,6 +1065,55 @@ class AutopilotController:
                 ),
             )
             return (True, recovery_wheel, safe_spd, -turn_dir)
+
+        # Inner-wall safety guard: require BOTH left and right borders visible (left_x < right_x)
+        # to prove geometrically which border is the genuine inner wall (never mis-trigger on a lone
+        # border when only one wall is visible, such as a sweeping outer wall or recovery from the outer edge).
+        both_borders_ordered = (
+            left_x is not None and right_x is not None and left_x < right_x
+        )
+        right_inner_critical = (
+            both_borders_ordered
+            and right_x is not None
+            and right_x < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
+        )
+        left_inner_critical = (
+            both_borders_ordered
+            and left_x is not None
+            and (-left_x) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
+        )
+        inner_wall_critical = (
+            turn_dir != 0
+            and vision.boundary_visible
+            and ((turn_dir > 0 and right_inner_critical) or (turn_dir < 0 and left_inner_critical))
+        )
+        if inner_wall_critical:
+            inner_clearance = (
+                float(right_x)
+                if (turn_dir > 0 and right_x is not None)
+                else float(-(left_x if left_x is not None else 0.0))
+            )
+            raw_tightness = max(
+                0.0,
+                min(
+                    1.0,
+                    (settings.NAV_COMMIT_WALL_ESCAPE_MARGIN - inner_clearance)
+                    / max(settings.EPSILON_SAFE_DIV, settings.NAV_COMMIT_WALL_ESCAPE_MARGIN),
+                ),
+            )
+            inner_tightness = (
+                settings.BOUNDARY_INNER_WALL_MIN_TIGHTNESS
+                + (1.0 - settings.BOUNDARY_INNER_WALL_MIN_TIGHTNESS) * raw_tightness
+            )
+            escape_wheel = max(
+                settings.WHEEL_PERCENT_MIN,
+                min(
+                    settings.WHEEL_PERCENT_MAX,
+                    settings.WHEEL_PERCENT_CENTER
+                    - float(turn_dir) * settings.BOUNDARY_INNER_WALL_ESCAPE_OFFSET_PCT * inner_tightness,
+                ),
+            )
+            return (True, escape_wheel, safe_spd, -turn_dir)
         if turn_dir == 0 and vision.boundary_visible:
             is_front_wall = front_dist < settings.FRONT_WALL_FULL_LOCK_DIST_NORM
             if vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN:

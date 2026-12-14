@@ -250,7 +250,17 @@ class DrivingStateMachine:
                 and self._reverse_cooldown_frames == 0
                 and self._lost_lane_streak >= settings.LOST_LANE_TRIGGER_FRAMES
             )
-            if (off_track_trigger or lost_dashes_trigger) and self._recovery_retries < settings.RECOVERY_MAX_RETRIES:
+            # If the car actually stalls/stops at 0% speed with ZERO road vision (no dashes, no turn memory, no wall),
+            # execute a brisk short reverse automatically until track markings reappear instead of sitting dead!
+            blind_stop_trigger = (
+                self._reverse_cooldown_frames == 0
+                and not is_off_track
+                and clamped_raw_speed <= settings.BLIND_STOP_REVERSE_SPEED_THRESHOLD_PCT
+                and self._lost_lane_streak >= settings.BLIND_STOP_REVERSE_TRIGGER_FRAMES
+            )
+            if (
+                off_track_trigger or lost_dashes_trigger or blind_stop_trigger
+            ) and self._recovery_retries < settings.RECOVERY_MAX_RETRIES:
                 self._state = (
                     settings.DRIVE_STATE_RECOVERY_REVERSE
                     if off_track_trigger

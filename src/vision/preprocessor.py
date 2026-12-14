@@ -207,7 +207,7 @@ class ColorAgnosticPreprocessor:
         edge_mask = (
             self._compute_edge_mask(roi_gray)
             if compute_edges
-            else np.zeros_like(roi_gray)
+            else np.empty((0, 0), dtype=np.uint8)
         )
         marking_mask, border_marking_mask = self._extract_markings(
             roi_gray=roi_gray,
@@ -260,7 +260,9 @@ class ColorAgnosticPreprocessor:
         y1 = max(y0 + 1, int(roi_h * settings.ROAD_PATCH_Y_END_RATIO))
         x0 = int(roi_w * settings.ROAD_PATCH_X_START_RATIO)
         x1 = max(x0 + 1, int(roi_w * settings.ROAD_PATCH_X_END_RATIO))
-        patch = roi_gray[y0:y1, x0:x1]
+        patch = roi_gray[y0:y1:settings.VISION_DEBUG_STRIDE, x0:x1:settings.VISION_DEBUG_STRIDE]
+        if patch.size == 0:
+            patch = roi_gray[y0:y1, x0:x1]
         median_luma = self._fast_uint8_percentile(patch.ravel(), settings.WHEEL_PERCENT_CENTER)
         abs_dev = cv2.absdiff(patch, int(round(median_luma)))
         mad = self._fast_uint8_percentile(abs_dev.ravel(), settings.WHEEL_PERCENT_CENTER)
@@ -414,14 +416,14 @@ class ColorAgnosticPreprocessor:
         roi_hsv: Optional[np.ndarray],
         roi_h: int,
         roi_w: int,
-    ) -> np.ndarray:
+    ) -> Optional[np.ndarray]:
         """Detect narrow high-saturation purple/violet RC LED glare inside the bottom strip of the ROI.
 
         input: roi_hsv (Optional[np.ndarray]), roi_h (int), roi_w (int)
-        output: binary uint8 mask (0 or 255) highlighting bottom-strip purple LED glare pixels
+        output: binary uint8 mask (0 or 255) highlighting bottom-strip purple LED glare pixels, or None when absent
         """
         if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
-            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+            return None
         sh, sw = roi_hsv.shape[:2]
         led_y0 = max(
             0,
@@ -438,7 +440,7 @@ class ColorAgnosticPreprocessor:
             & (v_ch >= settings.BOTTOM_LED_PURPLE_VAL_MIN)
         )
         if not np.any(purple):
-            return np.zeros((roi_h, roi_w), dtype=np.uint8)
+            return None
         small_mask = np.zeros((sh, sw), dtype=np.uint8)
         small_mask[led_y0:sh, :] = purple.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
         if sh != roi_h or sw != roi_w:
@@ -502,7 +504,7 @@ class ColorAgnosticPreprocessor:
             small_sat = cv2.resize(
                 roi_hsv[:, :, 1],
                 (small_w, small_h),
-                interpolation=cv2.INTER_AREA,
+                interpolation=cv2.INTER_NEAREST,
             )
             sat_tol = min(
                 settings.ROAD_SURFACE_SAT_MAX_TOLERANCE,
@@ -572,11 +574,7 @@ class ColorAgnosticPreprocessor:
         dominant_label = int(
             max(anchor_labels, key=lambda lbl: int(stats[int(lbl), cv2.CC_STAT_AREA]))
         )
-        road_small = np.where(
-            labels == dominant_label,
-            settings.BINARY_MASK_MAX_VAL,
-            0,
-        ).astype(np.uint8)
+        road_small = (labels == dominant_label).astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 
         # Gently erode internal mat-to-floor perimeter to suppress outer foam shadow edges
         # while preserving pixels touching the bottom/side frame edges
@@ -599,13 +597,20 @@ class ColorAgnosticPreprocessor:
         return cv2.resize(road_small, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
 
     def _compute_edge_mask(self, roi_clahe: np.ndarray) -> np.ndarray:
-        """Compute fast Canny edge mask for debug visualization without float32 Sobel overhead.
+        """Compute fast Canny edge mask at debug resolution without full-ROI Sobel overhead.
 
         input: roi_clahe (np.ndarray) blurred grayscale ROI image
-        output: binary uint8 edge mask (0 or 255)
+        output: binary uint8 edge mask (0 or 255) at canonical debug scale
         """
+        roi_w = roi_clahe.shape[1]
+        stride = (
+            settings.VISION_DEBUG_STRIDE
+            if roi_w > int(settings.VISION_REF_WIDTH_PX)
+            else 1
+        )
+        edge_src = roi_clahe[::stride, ::stride] if stride > 1 else roi_clahe
         return cv2.Canny(
-            roi_clahe,
+            edge_src,
             settings.CANNY_LOW_THRESHOLD,
             settings.CANNY_HIGH_THRESHOLD,
         )
@@ -645,6 +650,8 @@ class ColorAgnosticPreprocessor:
                 if (sh != roi_h or sw != roi_w)
                 else roi_gray
             )
+        if int(sat.max()) < int(settings.SATURATION_DEVIATION_THRESHOLD):
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
         n_bands = max(1, min(sh, settings.SATURATION_BAND_COUNT))
         edges = np.linspace(0, sh, n_bands + 1, dtype=np.int32)
         sat_dev = np.empty((sh, sw), dtype=np.uint8)
@@ -654,7 +661,14 @@ class ColorAgnosticPreprocessor:
             if y1 <= y0:
                 continue
             band = sat[y0:y1, :]
-            med_sat = int(np.median(band[::2, ::2]))
+            med_sat = int(
+                round(
+                    ColorAgnosticPreprocessor._fast_uint8_percentile(
+                        band[::2, ::2].ravel(),
+                        settings.WHEEL_PERCENT_CENTER,
+                    )
+                )
+            )
             sat_dev[y0:y1, :] = cv2.absdiff(band, med_sat)
 
         luma_diff = cv2.absdiff(gray_s, int(round(road_luma)))
@@ -666,6 +680,8 @@ class ColorAgnosticPreprocessor:
             & (luma_diff >= int(settings.SATURATION_CONTRAST_GATE_MIN))
             & (~is_warm_floor)
         )
+        if not np.any(valid):
+            return np.zeros((roi_h, roi_w), dtype=np.uint8)
         small_mask = valid.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
         if sh != roi_h or sw != roi_w:
             return cv2.resize(small_mask, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
@@ -750,6 +766,8 @@ class ColorAgnosticPreprocessor:
             horiz_opened = cv2.morphologyEx(
                 upper_small, cv2.MORPH_OPEN, self._border_horiz_open_kernel
             )
+            if not np.any(horiz_opened):
+                return (cleaned, cleaned)
             horiz_small = cv2.morphologyEx(
                 horiz_opened, cv2.MORPH_CLOSE, self._border_horiz_close_kernel
             )
@@ -760,6 +778,8 @@ class ColorAgnosticPreprocessor:
             horiz_opened = cv2.morphologyEx(
                 upper_masked, cv2.MORPH_OPEN, self._border_horiz_open_kernel
             )
+            if not np.any(horiz_opened):
+                return (cleaned, cleaned)
             horiz_preserved = cv2.morphologyEx(
                 horiz_opened, cv2.MORPH_CLOSE, self._border_horiz_close_kernel
             )

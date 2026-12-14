@@ -1349,3 +1349,27 @@ class TestTeslaOverlayRenderer:
             assert out.shape == frame.shape
             # Top-center banner region must be modified by the directional arrow HUD
             assert not np.array_equal(out[10:70, 220:420], frame[10:70, 220:420])
+
+    def test_outer_border_top_floor_and_wall_endpoint_fragments_rejected(self) -> None:
+        """Verify glare-split outer-border fragments touching floor or wall tangent endpoints never become dashes.
+
+        input: none
+        output: None
+        """
+        # Pink foam mat with gray hallway floor directly above the outer left border (mimics 183409 0:00:46)
+        frame = np.full((480, 640, 3), (148, 155, 160), dtype=np.uint8)
+        mat_poly = np.array([[0, 479], [0, 365], [639, 325], [639, 479]], dtype=np.int32)
+        cv2.fillPoly(frame, [mat_poly], (144, 118, 212))
+        # Sweeping diagonal left outer solid border broken by glare near x=310..345
+        cv2.line(frame, (15, 475), (305, 362), (15, 8, 27), 10)
+        # Glare-isolated fragment sitting collinearly off the border tip right at the mat-to-floor seam
+        cv2.line(frame, (345, 349), (382, 342), (15, 8, 27), 8)
+        # Isolated stray edge smudge near bottom-left corner (mimics 183409 0:00:47 '4מ' artifact)
+        cv2.rectangle(frame, (18, 435), (42, 455), (15, 8, 27), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.boundary_visible is True
+        # Neither the mat-edge glare fragment (x~363) nor the extreme left edge artifact (x~30) may be tracked!
+        assert len(vis.tracking.dashed_points) == 0
+        assert vis.near_dashed_valid is False

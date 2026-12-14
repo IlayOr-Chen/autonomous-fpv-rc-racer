@@ -194,7 +194,6 @@ class RoadBoundaryObserver:
         if full_h <= 1 or full_w <= 1:
             return RoadBoundaryObservation()
 
-        full_open_mask = np.full((full_h, full_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
         # Run coarse solid-wall segmentation & occlusion at canonical 320px scale for 4x speedup
         # while returning drivable_corridor_mask at exact full ROI resolution for 640px dash extraction
         stride = (
@@ -223,17 +222,15 @@ class RoadBoundaryObserver:
             connectivity=settings.CONNECTED_COMPONENTS_CONNECTIVITY,
         )
         if num_labels <= 1:
+            full_open_mask = np.full((full_h, full_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
             return RoadBoundaryObservation(drivable_corridor_mask=full_open_mask)
 
         road_bool = road_mask > 0
         roi_area = float(max(1, roi_w * active_h))
         center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
-        cal_center_work = float(roi_w) * float(
-            np.clip(
-                center_frac,
-                settings.CAMERA_CENTER_FRACTION_MIN,
-                settings.CAMERA_CENTER_FRACTION_MAX,
-            )
+        cal_center_work = float(roi_w) * max(
+            settings.CAMERA_CENTER_FRACTION_MIN,
+            min(settings.CAMERA_CENTER_FRACTION_MAX, center_frac),
         )
         half_roi_w = max(1.0, float(roi_w) * 0.5)
         probe_px = max(
@@ -346,6 +343,22 @@ class RoadBoundaryObserver:
                 or area_ratio > settings.DASH_MAX_AREA_RATIO
                 or approx_perim_ratio > settings.DASH_MAX_PERIMETER_RATIO
             )
+            is_off_center_glare_frag = (
+                (not is_solid)
+                and (
+                    h_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_H_RATIO
+                    or w_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_W_RATIO
+                )
+                and abs(cx - cal_center_work)
+                >= float(roi_w) * settings.BOUNDARY_GLARE_FRAG_MIN_CENTER_OFFSET_RATIO
+            )
+            if (
+                not is_solid
+                and flank_asym < settings.DASH_FLANK_MAX_ASYMMETRY
+                and not is_off_center_glare_frag
+            ):
+                continue
+
             comp_sub = labels[by_rel : by_rel + (y1 - y0), bx:x1] == cid
             work_pts = cls._sample_component_spine(comp_sub=comp_sub, bx=bx, by=by, roi_w=roi_w)
             if len(work_pts) < settings.MIN_POINTS_FOR_SLOPE:
@@ -372,29 +385,20 @@ class RoadBoundaryObserver:
                 )
 
             if not is_solid:
-                is_off_center_glare_frag = (
+                asymmetric_fragments.append(
                     (
-                        h_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_H_RATIO
-                        or w_ratio >= settings.BOUNDARY_GLARE_FRAG_MIN_W_RATIO
+                        bx,
+                        y0,
+                        x1,
+                        y1,
+                        comp_sub,
+                        side,
+                        (near_x, near_y),
+                        (far_x, far_y),
+                        slope_rad,
+                        work_pts,
                     )
-                    and abs(cx - cal_center_work)
-                    >= float(roi_w) * settings.BOUNDARY_GLARE_FRAG_MIN_CENTER_OFFSET_RATIO
                 )
-                if flank_asym >= settings.DASH_FLANK_MAX_ASYMMETRY or is_off_center_glare_frag:
-                    asymmetric_fragments.append(
-                        (
-                            bx,
-                            y0,
-                            x1,
-                            y1,
-                            comp_sub,
-                            side,
-                            (near_x, near_y),
-                            (far_x, far_y),
-                            slope_rad,
-                            work_pts,
-                        )
-                    )
                 continue
 
             # Strict geometric validation: reject tiny, jagged, unanchored, or wrong-way phantom strokes
@@ -419,16 +423,18 @@ class RoadBoundaryObserver:
             solid_wall_mask[y0:y1, bx:x1][comp_sub] = settings.BINARY_MASK_MAX_VAL
             wall_segments.append(((near_x, near_y), (far_x, far_y), slope_rad, side))
 
+            max_x_f = float(frame_width - 1)
+            roi_y_f = float(pre.roi_y_start)
             full_pts: List[Tuple[int, int]] = [
                 (
-                    int(round(float(np.clip(px * eff_scale_x, 0.0, float(frame_width - 1))))),
-                    int(round(float(pre.roi_y_start) + py * eff_scale_y)),
+                    int(round(max(0.0, min(max_x_f, px * eff_scale_x)))),
+                    int(round(roi_y_f + py * eff_scale_y)),
                 )
                 for (px, py) in work_pts
             ]
             all_polylines.append(full_pts)
 
-            x_norm = float(np.clip((near_x - cal_center_work) / half_roi_w, -1.0, 1.0))
+            x_norm = max(-1.0, min(1.0, (near_x - cal_center_work) / half_roi_w))
 
             if side == settings.BOUNDARY_SIDE_LEFT:
                 margin = max(0.0, min(1.0, -x_norm))
@@ -462,15 +468,17 @@ class RoadBoundaryObserver:
             )
             for f_idx in bridged_indices:
                 _, _, _, _, _, f_side, f_near, _, f_slope, f_work_pts = asymmetric_fragments[f_idx]
+                max_x_f = float(frame_width - 1)
+                roi_y_f = float(pre.roi_y_start)
                 f_full_pts: List[Tuple[int, int]] = [
                     (
-                        int(round(float(np.clip(px * eff_scale_x, 0.0, float(frame_width - 1))))),
-                        int(round(float(pre.roi_y_start) + py * eff_scale_y)),
+                        int(round(max(0.0, min(max_x_f, px * eff_scale_x)))),
+                        int(round(roi_y_f + py * eff_scale_y)),
                     )
                     for (px, py) in f_work_pts
                 ]
                 all_polylines.append(f_full_pts)
-                f_x_norm = float(np.clip((f_near[0] - cal_center_work) / half_roi_w, -1.0, 1.0))
+                f_x_norm = max(-1.0, min(1.0, (f_near[0] - cal_center_work) / half_roi_w))
                 if f_side == settings.BOUNDARY_SIDE_LEFT:
                     f_margin = max(0.0, min(1.0, -f_x_norm))
                     if left_border_x_norm is None or f_x_norm > left_border_x_norm:
@@ -493,6 +501,7 @@ class RoadBoundaryObserver:
                     )
 
         if best_candidate is None:
+            full_open_mask = np.full((full_h, full_w), settings.BINARY_MASK_MAX_VAL, dtype=np.uint8)
             return RoadBoundaryObservation(drivable_corridor_mask=full_open_mask)
 
         # Glare-seal morphological closing along validated solid borders seals specular marker gaps
@@ -866,28 +875,37 @@ class RoadBoundaryObserver:
             return False
 
         # 2nd-order curved polynomial smoothness check: tracks 90/180-deg hairpin arcs cleanly,
-        # while strictly rejecting erratic high-residual zigzag noise blobs
+        # while strictly rejecting erratic high-residual zigzag noise blobs.
+        # Fast O(N) straight-chord upper bound skips np.polyfit whenever the stroke is already straight.
         if len(work_pts) >= settings.BOUNDARY_QUAD_MIN_POINTS and chord_len > settings.EPSILON_SAFE_DIV:
-            xs_arr = np.array([pt[0] for pt in work_pts], dtype=np.float32)
-            ys_arr = np.array([pt[1] for pt in work_pts], dtype=np.float32)
-            y_span = float(np.max(ys_arr) - np.min(ys_arr))
-            x_span = float(np.max(xs_arr) - np.min(xs_arr))
-            if y_span >= x_span and y_span > settings.EPSILON_SAFE_DIV:
-                coeffs = np.polyfit(ys_arr, xs_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
-                fitted = np.polyval(coeffs, ys_arr)
-                max_quad_resid = float(np.max(np.abs(xs_arr - fitted)))
-            elif x_span > settings.EPSILON_SAFE_DIV:
-                coeffs = np.polyfit(xs_arr, ys_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
-                fitted = np.polyval(coeffs, xs_arr)
-                max_quad_resid = float(np.max(np.abs(ys_arr - fitted)))
-            else:
-                max_quad_resid = 0.0
             allowed_resid = max(
                 settings.BOUNDARY_QUAD_MAX_RESIDUAL_MIN_PX,
                 chord_len * settings.BOUNDARY_QUAD_MAX_RESIDUAL_RATIO,
             )
-            if max_quad_resid > allowed_resid:
-                return False
+            vx = far_x - near_x
+            vy = far_y - near_y
+            inv_chord = 1.0 / chord_len
+            max_chord_resid = max(
+                abs((px - near_x) * vy - (py - near_y) * vx) * inv_chord
+                for (px, py) in work_pts
+            )
+            if max_chord_resid > allowed_resid:
+                xs_arr = np.array([pt[0] for pt in work_pts], dtype=np.float32)
+                ys_arr = np.array([pt[1] for pt in work_pts], dtype=np.float32)
+                y_span = float(np.max(ys_arr) - np.min(ys_arr))
+                x_span = float(np.max(xs_arr) - np.min(xs_arr))
+                if y_span >= x_span and y_span > settings.EPSILON_SAFE_DIV:
+                    coeffs = np.polyfit(ys_arr, xs_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
+                    fitted = np.polyval(coeffs, ys_arr)
+                    max_quad_resid = float(np.max(np.abs(xs_arr - fitted)))
+                elif x_span > settings.EPSILON_SAFE_DIV:
+                    coeffs = np.polyfit(xs_arr, ys_arr, settings.BOUNDARY_QUAD_POLY_DEGREE)
+                    fitted = np.polyval(coeffs, xs_arr)
+                    max_quad_resid = float(np.max(np.abs(ys_arr - fitted)))
+                else:
+                    max_quad_resid = 0.0
+                if max_quad_resid > allowed_resid:
+                    return False
 
             # Count sharp back-and-forth lateral reversals along the spine (zigzag phantom detector)
             reversals = 0

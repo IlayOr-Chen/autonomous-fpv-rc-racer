@@ -350,14 +350,20 @@ class ColorAgnosticVisionPipeline:
             else 1
         )
         road_s = pre.road_mask[::stride, ::stride]
-        edge_s = pre.edge_mask[::stride, ::stride]
         mark_s = pre.marking_mask[::stride, ::stride]
         code = np.bitwise_and(road_s, np.uint8(settings.DEBUG_MASK_BIT_ROAD))
-        np.bitwise_or(
-            code,
-            np.bitwise_and(edge_s, np.uint8(settings.DEBUG_MASK_BIT_EDGE)),
-            out=code,
-        )
+        if pre.edge_mask.size > 0:
+            edge_s = (
+                pre.edge_mask
+                if pre.edge_mask.shape[:2] == road_s.shape[:2]
+                else pre.edge_mask[::stride, ::stride]
+            )
+            if edge_s.shape[:2] == road_s.shape[:2]:
+                np.bitwise_or(
+                    code,
+                    np.bitwise_and(edge_s, np.uint8(settings.DEBUG_MASK_BIT_EDGE)),
+                    out=code,
+                )
         if (
             drivable_corridor_mask is not None
             and drivable_corridor_mask.shape[:2] == (roi_h, roi_w)

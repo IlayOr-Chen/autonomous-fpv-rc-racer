@@ -2612,3 +2612,147 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
             dec_exit = voter.update(_make_vis(0.03, 0.02, 0.02, 0.01, n_dash=3), 0.03, 0.02, 0, False, 0)
         assert dec_exit.intent == settings.NAV_INTENT_STRAIGHT
         assert dec_exit.committed is False
+
+    def test_single_stray_dash_never_changes_direction_or_flips_committed_turn(self) -> None:
+        """Verify an isolated DASH x1 blob cannot vote direction or flip wheel LEFT during committed LOCK RIGHT.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.control import NavigationIntentVoter
+        from src.vision import RoadBoundaryObservation
+
+        voter = NavigationIntentVoter()
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        # 1. Commit TURN_RIGHT from verified >= 2 chained dashes
+        right_vis = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=250,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=200.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(350, 440), (430, 390), (520, 345)],
+                dashed_points=[(350, 440), (430, 390), (520, 345)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((350, 440), (430, 390), 1.6, 58.0)],
+                near_slope=0.55,
+                far_slope=0.75,
+                curvature=0.20,
+                lateral_error=0.20,
+                target_point=(430, 390),
+                near_lateral_error=0.20,
+                far_lateral_error=0.55,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.45,
+                front_wall_distance_norm=0.40,
+            ),
+        )
+        for _ in range(5):
+            dec = voter.update(right_vis, 0.55, 0.75, 0, False, 1)
+        assert dec.intent == settings.NAV_INTENT_TURN_RIGHT
+        assert dec.committed is True
+
+        # 2. Stray isolated DASH x1 on extreme left edge (eN = -1.00, mimics 183409 0:00:47)
+        stray_single = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=250,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=200.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.75,
+                center_points=[(20, 440)],
+                dashed_points=[(20, 440)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=-0.30,
+                far_slope=-0.30,
+                curvature=0.0,
+                lateral_error=-1.0,
+                target_point=(20, 440),
+                near_lateral_error=-1.0,
+                far_lateral_error=-1.0,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.10,
+                front_wall_distance_norm=0.10,
+            ),
+        )
+        for _ in range(4):
+            dec_after = voter.update(stray_single, -0.30, -0.30, 0, False, 0)
+            assert dec_after.intent == settings.NAV_INTENT_TURN_RIGHT
+            assert dec_after.committed is True
+            clamped_wheel = voter.apply_anti_reversal_clamp(0.0, dec_after, stray_single)
+            assert clamped_wheel >= settings.NAV_COMMIT_MIN_RIGHT_WHEEL_PCT
+
+    def test_blind_stop_triggers_brisk_auto_reverse_and_exits_on_track_reacquire(self) -> None:
+        """Verify stalling at 0% speed with zero road vision automatically reverses briskly and resumes on reacquire.
+
+        input: none
+        output: None
+        """
+        # Even with Live RC default auto_recovery_enabled=False, stalling blind at 0% triggers brisk short reverse
+        fsm = DrivingStateMachine(auto_recovery_enabled=False)
+        fsm.step(
+            raw_wheel_pct=70.0,
+            raw_speed_pct=25.0,
+            lateral_error=0.30,
+            lane_detected=True,
+            using_turn_memory=False,
+            num_dashes=3,
+        )
+        rev_out = None
+        total_blind = settings.BLIND_STOP_REVERSE_TRIGGER_FRAMES + settings.SHORT_REVERSE_PAUSE_FRAMES + 2
+        for _ in range(total_blind):
+            rev_out = fsm.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=0.0,
+                lateral_error=0.0,
+                lane_detected=False,
+                using_turn_memory=False,
+                is_off_track=False,
+                num_dashes=0,
+                boundary_visible=False,
+            )
+        assert rev_out is not None
+        assert rev_out.drive_state == settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE
+        assert rev_out.allow_reverse is True
+        assert rev_out.speed_pct < 0.0
+
+        # The instant a solid road border or >= 2 dashes reappear, exit immediately into forward drive
+        resume_out = fsm.step(
+            raw_wheel_pct=65.0,
+            raw_speed_pct=22.0,
+            lateral_error=0.10,
+            lane_detected=False,
+            using_turn_memory=False,
+            is_off_track=False,
+            num_dashes=0,
+            boundary_visible=True,
+        )
+        assert resume_out.drive_state == settings.DRIVE_STATE_NORMAL
+        assert resume_out.allow_reverse is False
+        assert resume_out.speed_pct > 0.0

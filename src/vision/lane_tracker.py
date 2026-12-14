@@ -158,6 +158,7 @@ class BottomUpLaneTracker:
                 roi_w=roi_w,
             )
 
+        road_bool = road_mask > 0
         dash_blobs = self._extract_dash_blobs(
             marking_mask=dash_source_mask,
             road_mask=road_mask,
@@ -167,6 +168,7 @@ class BottomUpLaneTracker:
             roi_gray=pre.roi_gray,
             road_luma=pre.road_luminance,
             polarity=pre.detected_polarity,
+            road_bool_precomputed=road_bool,
         )
 
         center_frac = 0.5 + (camera_center_offset_pct / settings.PERCENT_SCALE)
@@ -204,8 +206,6 @@ class BottomUpLaneTracker:
             fallback = self._build_turn_memory_fallback(frame_width)
             fallback.rejected_border_contours = rejected_borders
             return fallback
-
-        road_bool = road_mask > 0
 
         prev_anchor_work: Optional[Tuple[float, float]] = None
         if self._last_anchor_full is not None:
@@ -290,12 +290,25 @@ class BottomUpLaneTracker:
             chassis_profile=chassis_profile,
         )
         # Strict Near-PID Zone Gate: anchor dash MUST lie in lower NEAR_PID_ZONE_RATIO of ROI
+        # Reject isolated 1-blob artifacts on extreme frame edges or near a closing front wall (e.g. 4מ / glare wall fragment)
         near_pid_y_min_work = float(roi_h) * (1.0 - settings.NEAR_PID_ZONE_RATIO)
         has_near_pid_anchor = bool(chain) and (chain[0].cy >= near_pid_y_min_work)
         min_single_confirm_area = (
             float(settings.DASH_MIN_AREA_PX * settings.DASH_SOLIDITY_MIN_AREA_FACTOR) * area_scale
         )
-        if not chain or not has_near_pid_anchor or (
+        single_is_edge_or_wall_artifact = False
+        if len(chain) == 1:
+            edge_dx = abs(chain[0].cx - cal_center_work)
+            front_wall_close = (
+                boundary is not None
+                and boundary.boundary_visible
+                and boundary.front_wall_distance_norm < settings.DASH_SINGLE_MIN_FRONT_WALL_DIST
+            )
+            single_is_edge_or_wall_artifact = (
+                edge_dx > float(roi_w) * settings.DASH_SINGLE_MAX_EDGE_OFFSET_RATIO
+                or front_wall_close
+            )
+        if not chain or not has_near_pid_anchor or single_is_edge_or_wall_artifact or (
             len(chain) < settings.MIN_POINTS_FOR_SLOPE
             and self._last_chain_len < settings.MIN_POINTS_FOR_SLOPE
             and chain[0].area < min_single_confirm_area
@@ -479,28 +492,12 @@ class BottomUpLaneTracker:
         roi_gray: Optional[np.ndarray] = None,
         road_luma: Optional[float] = None,
         polarity: Optional[str] = None,
+        road_bool_precomputed: Optional[np.ndarray] = None,
     ) -> List[DashBlob]:
         """Extract genuine center-dash connected components while rejecting borders and text.
 
-        Description:
-            Applies strict perspective-aware bounding-box, area, peak local
-            contrast, and Pick's-theorem convex-hull solidity limits to reject
-            solid outer borders, horizontal mat boundaries, handwritten ``#2``
-            text, and faint bare-floor smudges, while requiring drivable
-            ``road_mask`` surface on BOTH left and right flanks.
-
-        Args:
-            marking_mask (np.ndarray): Binary marking mask (working ROI).
-            road_mask (np.ndarray): Binary isolated road surface mask (working ROI).
-            active_top_y (int): Top row of active near-to-mid ROI band.
-            active_h (int): Height of active band in pixels.
-            roi_w (int): Working width of the ROI in pixels.
-            roi_gray (Optional[np.ndarray]): Optional blurred grayscale ROI for contrast check.
-            road_luma (Optional[float]): Optional median road luminance for contrast check.
-            polarity (Optional[str]): Optional detected polarity string.
-
-        Returns:
-            List[DashBlob]: Validated discrete dash blobs sorted bottom-to-top.
+        input: marking_mask (np.ndarray), road_mask (np.ndarray), active_top_y (int), active_h (int), roi_w (int), roi_gray (Optional[np.ndarray]), road_luma (Optional[float]), polarity (Optional[str]), road_bool_precomputed (Optional[np.ndarray])
+        output: validated discrete DashBlob candidates sorted bottom-to-top
         """
         roi_h = marking_mask.shape[0]
         active_markings = marking_mask[active_top_y:roi_h, 0:roi_w]
@@ -511,7 +508,7 @@ class BottomUpLaneTracker:
         if num_labels <= 1:
             return []
 
-        road_bool = road_mask > 0
+        road_bool = road_bool_precomputed if road_bool_precomputed is not None else (road_mask > 0)
         roi_area = float(max(1, roi_w * active_h))
         w_scale = max(1.0, float(roi_w) / settings.VISION_REF_WIDTH_PX)
         area_scale = w_scale * w_scale
@@ -587,7 +584,12 @@ class BottomUpLaneTracker:
                 continue
 
             # Convex-hull solidity filter: reject handwritten '#2' multi-stroke characters & clutter
-            if area >= min_solidity_area and np.any(comp_mask):
+            # (Since convex_hull_area <= bw*bh, fill_ratio >= DASH_MIN_SOLIDITY guarantees solidity passes!)
+            if (
+                area >= min_solidity_area
+                and fill_ratio < settings.DASH_MIN_SOLIDITY
+                and np.any(comp_mask)
+            ):
                 sub_u8 = comp_mask.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
                 cnts, _ = cv2.findContours(sub_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 if cnts:
@@ -608,8 +610,17 @@ class BottomUpLaneTracker:
 
             has_left_probe = (lx1 - lx0) >= settings.DASH_MIN_WIDTH_PX
             has_right_probe = (rx1 - rx0) >= settings.DASH_MIN_WIDTH_PX
-            left_road = float(np.mean(road_bool[y0:y1, lx0:lx1])) if has_left_probe else 0.0
-            right_road = float(np.mean(road_bool[y0:y1, rx0:rx1])) if has_right_probe else 0.0
+            band_h_f = float(max(1, y1 - y0))
+            left_road = (
+                float(np.count_nonzero(road_bool[y0:y1, lx0:lx1])) / (band_h_f * float(lx1 - lx0))
+                if has_left_probe
+                else 0.0
+            )
+            right_road = (
+                float(np.count_nonzero(road_bool[y0:y1, rx0:rx1])) / (band_h_f * float(rx1 - rx0))
+                if has_right_probe
+                else 0.0
+            )
 
             if has_left_probe and has_right_probe:
                 min_flank = min(left_road, right_road)
@@ -629,6 +640,19 @@ class BottomUpLaneTracker:
                 ):
                     continue
                 min_flank = inner_road
+
+            # Probe drivable road surface directly ABOVE candidate dash to reject horizontal outer-border
+            # fragments sitting right at the mat-to-floor boundary (where floor lies immediately above)
+            top_probe_h = max(
+                settings.DASH_MIN_HEIGHT_PX,
+                int(round(float(active_h) * settings.DASH_TOP_FLANK_PROBE_RATIO)),
+            )
+            ty0 = max(0, y0 - top_probe_h)
+            if (y0 - ty0) >= settings.DASH_MIN_HEIGHT_PX:
+                top_slice = road_bool[ty0:y0, x0:x1]
+                top_road = float(np.count_nonzero(top_slice)) / float(max(1, top_slice.size))
+                if top_road < settings.DASH_TOP_FLANK_MIN_ROAD_RATIO:
+                    continue
 
             cx = float(centroids[cid, 0])
             cy = float(centroids[cid, 1]) + float(active_top_y)
@@ -699,7 +723,13 @@ class BottomUpLaneTracker:
             return True
 
         if polarity == settings.POLARITY_DARK_ON_LIGHT:
-            local_p90_v = float(np.percentile(v_all, settings.MAT_VALIDATOR_LIGHT_P90_PERCENTILE))
+            v_counts = np.bincount(v_all)
+            v_cdf = np.cumsum(v_counts)
+            p90_idx = max(
+                1,
+                int(round((settings.MAT_VALIDATOR_LIGHT_P90_PERCENTILE / settings.PERCENT_SCALE) * float(v_cdf[-1]))),
+            )
+            local_p90_v = float(np.searchsorted(v_cdf, p90_idx))
             min_v = settings.MAT_VALIDATOR_LIGHT_V_RATIO * max(1.0, local_p90_v)
             is_warm_floor = (
                 (h_all >= settings.MAT_VALIDATOR_WARM_HUE_MIN)
@@ -711,7 +741,7 @@ class BottomUpLaneTracker:
             valid_mat = (v_all <= settings.MAT_VALIDATOR_DARK_V_MAX) & (
                 s_all <= settings.MAT_VALIDATOR_DARK_SAT_MAX
             )
-        return float(np.mean(valid_mat)) >= settings.MAT_VALIDATOR_MIN_NEUTRAL_FRACTION
+        return (float(np.count_nonzero(valid_mat)) / float(valid_mat.size)) >= settings.MAT_VALIDATOR_MIN_NEUTRAL_FRACTION
 
     def _reconstruct_from_dual_borders(
         self,
@@ -877,7 +907,9 @@ class BottomUpLaneTracker:
                 solid_ids.append(cid)
 
         if solid_ids:
-            solid_bool[active_top_y:roi_h, 0:roi_w] = np.isin(labels, solid_ids)
+            solid_lut = np.zeros(num_labels, dtype=bool)
+            solid_lut[solid_ids] = True
+            solid_bool[active_top_y:roi_h, 0:roi_w] = solid_lut[labels]
         return solid_bool
 
     @staticmethod
@@ -1335,12 +1367,35 @@ class BottomUpLaneTracker:
             else []
         )
         clearance_full = settings.DASH_BORDER_INNER_CLEARANCE_PX * max(1.0, scale_x)
+        wall_excl_full = settings.DASH_SOLID_WALL_EXCLUSION_PX * max(1.0, scale_x)
+        wall_ext_full = settings.DASH_WALL_ENDPOINT_EXTEND_PX * max(1.0, scale_x)
         max_prior_dx = float(roi_w) * settings.DASH_MAX_CORRIDOR_LATERAL_OFFSET_RATIO
+        guardrails = boundary.guardrail_polylines if (boundary is not None and boundary.boundary_visible) else []
+        guardrail_boxes: List[Tuple[float, float, float, float, List[Tuple[int, int]]]] = []
+        if guardrails:
+            box_pad = wall_excl_full + wall_ext_full
+            for poly in guardrails:
+                if len(poly) < settings.MIN_POINTS_FOR_SLOPE:
+                    continue
+                xs = [float(pt[0]) for pt in poly]
+                ys = [float(pt[1]) for pt in poly]
+                guardrail_boxes.append(
+                    (min(xs) - box_pad, max(xs) + box_pad, min(ys) - box_pad, max(ys) + box_pad, poly)
+                )
 
         kept: List[DashBlob] = []
         for blob in blobs:
             full_x = blob.cx * scale_x
             full_y = float(roi_y_start) + blob.cy * scale_y
+            # Reject glare-split border fragments sitting on or immediately off the tangent end of a solid wall
+            if guardrail_boxes and cls._is_near_guardrail_wall(
+                px=full_x,
+                py=full_y,
+                guardrail_boxes=guardrail_boxes,
+                excl_dist=wall_excl_full,
+                extend_dist=wall_ext_full,
+            ):
+                continue
             lx = cls._interpolate_border_x_at_y(left_pts, full_y) if left_pts else None
             rx = cls._interpolate_border_x_at_y(right_pts, full_y) if right_pts else None
             if lx is not None and rx is not None and lx >= rx:
@@ -1354,6 +1409,43 @@ class BottomUpLaneTracker:
                 continue
             kept.append(blob)
         return kept
+
+    @staticmethod
+    def _is_near_guardrail_wall(
+        px: float,
+        py: float,
+        guardrail_boxes: List[Tuple[float, float, float, float, List[Tuple[int, int]]]],
+        excl_dist: float,
+        extend_dist: float,
+    ) -> bool:
+        """Return True when a candidate blob sits on or collinearly off the glare-broken end of a solid border.
+
+        input: px (float), py (float), guardrail_boxes (List[Tuple[float, float, float, float, List[Tuple[int, int]]]]), excl_dist (float), extend_dist (float)
+        output: True if point lies within excl_dist of any guardrail segment or its tangent-extended endpoints
+        """
+        excl_sq = excl_dist * excl_dist
+        for min_x, max_x, min_y, max_y, poly in guardrail_boxes:
+            if px < min_x or px > max_x or py < min_y or py > max_y:
+                continue
+            n_pts = len(poly)
+            for idx in range(n_pts - 1):
+                ax, ay = float(poly[idx][0]), float(poly[idx][1])
+                bx, by = float(poly[idx + 1][0]), float(poly[idx + 1][1])
+                vx, vy = bx - ax, by - ay
+                seg_len_sq = vx * vx + vy * vy
+                if seg_len_sq <= settings.EPSILON_SAFE_DIV:
+                    continue
+                seg_len = math.sqrt(seg_len_sq)
+                t = ((px - ax) * vx + (py - ay) * vy) / seg_len_sq
+                # Extend tangent only past the outer endpoints of the polyline to catch glare breaks
+                t_min = -(extend_dist / seg_len) if idx == 0 else 0.0
+                t_max = 1.0 + (extend_dist / seg_len) if idx == (n_pts - 2) else 1.0
+                t_clamped = max(t_min, min(t_max, t))
+                dx = px - (ax + t_clamped * vx)
+                dy = py - (ay + t_clamped * vy)
+                if (dx * dx + dy * dy) <= excl_sq:
+                    return True
+        return False
 
 
 PureDashedLineTracker = BottomUpLaneTracker

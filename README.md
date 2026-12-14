@@ -182,7 +182,7 @@ python scripts/track_setup.py --stopwatch
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **201** unit, pluggable zero-buffer RTSP (`pyav`/`yuv420p` `ffmpeg_pipe`/`opencv` + SharedMemory double-buffer + `150 ms` freshness gate), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`), decoupled driving engine, 640px colored-mat (`PinkR.jpeg` + Camel Sign occlusion + bottom purple-LED glare protection + HSV-V color sampling) / anti-hallucination dual-border gating / curved-hairpin border / 3D dash sphere & top-center navigation arrow HUD, multi-frame `NavigationIntentVoter` consensus + anti-reversal turn lock, sub-minimum-radius wide-line hairpin override, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, layout-independent scan-code & focus-loss offscreen GUI, and integration tests across 10 test modules:
+Runs all **204** unit, pluggable zero-buffer RTSP (`pyav`/`yuv420p` `ffmpeg_pipe`/`opencv` + SharedMemory double-buffer + `150 ms` freshness gate), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`), decoupled driving engine, 640px colored-mat (`PinkR.jpeg` + Camel Sign occlusion + bottom purple-LED glare protection + HSV-V color sampling + top-flank/guardrail-endpoint border-fragment rejection) / anti-hallucination dual-border gating / curved-hairpin border / 3D dash sphere & top-center navigation arrow HUD, multi-frame `NavigationIntentVoter` consensus (`>= 2` dashes required to vote/change direction + dual-border-verified inner-wall escape), blind-stop brisk auto-reverse (`SHORT_REVERSE_REACQUIRE`), sub-minimum-radius wide-line hairpin override, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, layout-independent scan-code & focus-loss offscreen GUI, and integration tests across 10 test modules:
 ```bash
 pytest -v
 ```
@@ -242,18 +242,18 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**201/201 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **64** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**204/204 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **64** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.13 s** | **0.171 m** | **0** | **88.0** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.57 s** | **0.164 m** | **0** | **82.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.87 s** | **0.171 m** | **0** | **86.3** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.17 s** | **0.162 m** | **0** | **81.6** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.17 s** | **0.164 m** | **0** | **80.2** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.07 s** | **0.160 m** | **0** | **76.5** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **22.93 s** | **0.173 m** | **0** | **30.5** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.60 s** | **0.172 m** | **0** | **59.3** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.80 s** | **0.165 m** | **0** | **62.6** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.77 s** | **0.172 m** | **0** | **62.7** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.13 s** | **0.158 m** | **0** | **64.1** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.20 s** | **0.161 m** | **0** | **56.8** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.67 s** | **0.174 m** | **0** | **63.5** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.30 s** | **0.155 m** | **0** | **14.6** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
 - **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).

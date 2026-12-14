@@ -57,13 +57,13 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.13 s** | **0.171 m** | **0** | **88.0** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.57 s** | **0.164 m** | **0** | **82.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.87 s** | **0.171 m** | **0** | **86.3** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.17 s** | **0.162 m** | **0** | **81.6** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.17 s** | **0.164 m** | **0** | **80.2** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.07 s** | **0.160 m** | **0** | **76.5** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **22.93 s** | **0.173 m** | **0** | **30.5** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.60 s** | **0.172 m** | **0** | **59.3** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.80 s** | **0.165 m** | **0** | **62.6** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.77 s** | **0.172 m** | **0** | **62.7** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.13 s** | **0.158 m** | **0** | **64.1** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.20 s** | **0.161 m** | **0** | **56.8** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.67 s** | **0.174 m** | **0** | **63.5** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.30 s** | **0.155 m** | **0** | **14.6** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS**
 - **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races)
@@ -91,6 +91,10 @@ Because the autonomous stack relies on deterministic, explainable classical comp
   - Across all 8 perspective FPV crops (straightaway, specular glare streak, tight 180° hairpins, bottom-left `4מ` mark, and direct/side views of the red/white/black off-road Camel Warning Sign): **8/8 locked `DARK_LINES_ON_LIGHT_ROAD` (`Conf 0.74–0.87`, `5.6–9.1 ms`)**, **0 false dash or guardrail locks on the Camel Sign or `4מ`**, gray floor fail-closed excluded, and front-corner curved borders cleanly sealed the opaque wall mask (`fw = 0.59–0.69`).
 - **Dec 14 Live Pink-Track Forensics (`recordings/original_20261214_174929.mp4` [845 f] & `175124.mp4` [395 f]), `NavigationIntentVoter` & 3D Game HUD**:
   - Fixed the HSV `V`-vs-Grayscale `luma` mismatch in `_sample_road_color_stats` (which falsely classified pink mats as neutral white and blacked out `road_mask` on `f=30`), relaxed diagonal-dash bounding-box fill ratio (`0.22 → 0.13`, keeping convex-hull solidity `0.56` strict) and upper-curve chaining delta (`35° → 65°`), added strict straddling anti-hallucination gating on `_reconstruct_from_dual_borders` (`fake_recon` slashed `94 → 29` on `174929` and `4 → 2` on `175124`), resolved sweeping diagonal front-wall side from geometric slope (`/` always LEFT wall opening RIGHT), and added `NavigationIntentVoter` multi-frame consensus (`STRAIGHT` / `TURN_RIGHT` / `TURN_LEFT`) with anti-reversal lock + 3D shaded checkpoint spheres on every real dash + top-center directional navigation arrow banner (`4.16–5.98 ms/frame` on `1280×720` live footage).
+- **Dec 14 `183409` Recording Forensics (`2,136` frames, `71.2 s`, `1280×720`), Strict `>= 2`-Dash Voting, Border-Fragment Rejection & Blind-Stop Brisk Auto-Reverse**:
+  - Added top-flank road check (`DASH_TOP_FLANK_MIN_ROAD_RATIO = 0.25`), guardrail segment & tangent-endpoint exclusion (`_is_near_guardrail_wall`: `14 px` / `36 px` extension with O(1) bounding-box pre-check), and isolated 1-blob edge/wall artifact filtering (`DASH_SINGLE_MAX_EDGE_OFFSET_RATIO = 0.34`, `DASH_SINGLE_MIN_FRONT_WALL_DIST = 0.45`) — erasing fake outer-border `orb 2` (`0:00:46`) and bottom-left `4מ` `DASH x1` (`0:00:47`, `f=150, 160, 1434`).
+  - Strictly required `>= 2` real chained dashes (`MIN_POINTS_FOR_SLOPE`) for ALL `NavigationIntentVoter` directional votes, committed-turn exits, and overshoot bypasses, plus dual-border-verified (`left_x < right_x`) proportional inner-wall escape (`0` unwanted `LOCK` flips across all `2,136` frames).
+  - Added automatic `blind_stop_trigger` in `DrivingStateMachine` (`BLIND_STOP_REVERSE_SPEED_THRESHOLD_PCT = 0.5`, `BLIND_STOP_REVERSE_TRIGGER_FRAMES = 6`) executing brisk `SHORT_REVERSE_REACQUIRE` (`-72%`, `29` reverse frames on `f=1515..1540` instead of stalling dead at `0%`) and optimized vision throughput down to **`8.67 ms` (`115.4 FPS`)** on `1280×720` live footage (histogram percentiles, O(1) LUTs, straight-chord `polyfit` fast path, debug-scale Canny).
   - Shifted road-surface reference patch (`72%–88%` of ROI) & anchor (`72%–90%`) above the bottom ~10% purple RC LED glare strip and suppressed narrow high-saturation violet glare (`H ∈ [120, 162], S >= 110, V >= 80`, cleanly disjoint from pink mat `H = 171–172`).
   - Added sub-minimum-radius hairpin physics override (`HAIRPIN_WIDE_ENTRY_CURVATURE = 0.85`, `HAIRPIN_WIDE_ENTRY_SLOPE_RAD = 0.82`, `HAIRPIN_WIDE_ENTRY_FAR_SLOPE_RAD = 0.92`) biasing a wider outside-in arc (`16%` Live RC / `5%` Sim, bounded away from the outer solid wall) on extreme `~11.5 cm` hairpins.
   - Calibrated `real_car_latency_ms = 170.0 ms` (`168 ms` p50 / `196 ms` p95 measured 720p H.264 @ 25 fps), `MAX_FRESH_FRAME_AGE_MS = 150.0 ms`, `real_roi_top_ratio = 0.50` (`sim_roi_top_ratio = 0.52` separate), upgraded `ffmpeg_pipe` to half-bandwidth `yuv420p` with pre-allocated `readinto()` buffers, and upgraded PyQt6 manual controls with Windows hardware scan codes (`W/A/S/D/M` Hebrew-layout safe) + `focusOutEvent` safe stop.
