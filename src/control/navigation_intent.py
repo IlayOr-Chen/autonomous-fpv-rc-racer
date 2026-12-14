@@ -108,6 +108,9 @@ class NavigationIntentVoter:
 
         if self._active_dir == 0:
             self._update_from_straight(
+                vision=vision,
+                num_dashes=num_dashes,
+                real_dashes=real_dashes,
                 frame_score=frame_score,
                 mean_score=mean_score,
                 urgent_wall_dir=urgent_wall_dir,
@@ -118,6 +121,7 @@ class NavigationIntentVoter:
             self._update_from_committed_turn(
                 vision=vision,
                 near_slope=near_slope,
+                far_slope=far_slope,
                 num_dashes=num_dashes,
                 real_dashes=real_dashes,
                 frame_score=frame_score,
@@ -208,6 +212,9 @@ class NavigationIntentVoter:
 
     def _update_from_straight(
         self,
+        vision: VisionResult,
+        num_dashes: int,
+        real_dashes: bool,
         frame_score: float,
         mean_score: float,
         urgent_wall_dir: int,
@@ -216,7 +223,7 @@ class NavigationIntentVoter:
     ) -> None:
         """Transition from STRAIGHT to committed TURN_LEFT/TURN_RIGHT only on verified multi-frame consensus.
 
-        input: frame_score (float), mean_score (float), urgent_wall_dir (int), tm_executing (bool), tm_direction (int)
+        input: vision (VisionResult), num_dashes (int), real_dashes (bool), frame_score (float), mean_score (float), urgent_wall_dir (int), tm_executing (bool), tm_direction (int)
         output: None
         """
         cand_dir = 0
@@ -228,6 +235,16 @@ class NavigationIntentVoter:
             mean_score * frame_score >= 0.0
         ):
             cand_dir = 1 if frame_score > 0.0 else -1
+
+        # Never commit into a turn direction when >= 2 verified dashes show an active opposite S-curve reversal
+        if (
+            cand_dir != 0
+            and real_dashes
+            and num_dashes >= settings.MIN_POINTS_FOR_SLOPE
+            and (vision.e_near * float(cand_dir)) <= -settings.NAV_COMMIT_HEAVY_OVERSHOOT_ERR
+            and (vision.near_slope * float(cand_dir)) <= -settings.APEX_HUG_MIN_SLOPE_RAD
+        ):
+            cand_dir = 0
 
         if cand_dir == 0:
             self._enter_dir = 0
@@ -256,13 +273,14 @@ class NavigationIntentVoter:
         self,
         vision: VisionResult,
         near_slope: float,
+        far_slope: float,
         num_dashes: int,
         real_dashes: bool,
         frame_score: float,
     ) -> None:
-        """Hold committed turn direction until multi-frame straight completion or verified S-curve reversal.
+        """Hold committed turn direction until multi-frame straight near+far completion or verified S-curve reversal.
 
-        input: vision (VisionResult), near_slope (float), num_dashes (int), real_dashes (bool), frame_score (float)
+        input: vision (VisionResult), near_slope (float), far_slope (float), num_dashes (int), real_dashes (bool), frame_score (float)
         output: None
         """
         # Hold committed turn strictly until >= 2 real chained dashes exist (single stray blob NEVER releases turn!)
@@ -286,10 +304,15 @@ class NavigationIntentVoter:
             self._opposite_streak = 0
             return
 
+        # Require BOTH near AND far dashes to be straight & low-curvature so 180-deg back-to-back hairpins
+        # NEVER prematurely straighten or accelerate during a brief curvature dip between the two 90-deg halves!
         is_aligned_straight = (
             num_dashes >= settings.MIN_POINTS_FOR_SLOPE
             and abs(near_slope) <= settings.NAV_INTENT_EXIT_MAX_SLOPE_RAD
+            and abs(far_slope) <= settings.TURN_EXIT_MAX_FAR_SLOPE_RAD
+            and abs(vision.slope.curvature) <= settings.TURN_EXIT_MAX_CURVATURE
             and abs(vision.e_near) <= settings.NAV_INTENT_EXIT_MAX_LAT_ERR
+            and abs(vision.e_far) <= settings.TURN_EXIT_MAX_FAR_ERR
             and vision.confidence >= settings.NAV_INTENT_MIN_CONFIDENCE
         )
         if is_aligned_straight:

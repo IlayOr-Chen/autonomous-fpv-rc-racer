@@ -239,6 +239,12 @@ class ColorAgnosticVisionPipeline:
             if build_debug_mask
             else np.zeros((1, 1, settings.BGR_CHANNEL_COUNT), dtype=np.uint8)
         )
+        road_sample = pre.road_mask[:: settings.VISION_DEBUG_STRIDE, :: settings.VISION_DEBUG_STRIDE]
+        road_surface_ratio = (
+            float(np.count_nonzero(road_sample)) / float(max(1, road_sample.size))
+            if road_sample.size > 0
+            else 0.0
+        )
         elapsed_ms = (time.perf_counter() - t0) * settings.MS_PER_SECOND
 
         return VisionResult(
@@ -255,6 +261,7 @@ class ColorAgnosticVisionPipeline:
             boundary=boundary,
             estimated_lane_width_ratio=self._dynamic_lane_width_ratio,
             estimated_lane_width_m=self._dynamic_lane_width_m,
+            road_surface_ratio=road_surface_ratio,
         )
 
     def _update_dynamic_lane_width(

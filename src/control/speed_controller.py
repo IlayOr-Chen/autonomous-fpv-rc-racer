@@ -204,32 +204,12 @@ class AdaptiveSpeedController:
         near_slope: float = 0.0,
         far_slope: float = 0.0,
         curvature_delta: float = 0.0,
+        s_curve_ahead: bool = False,
     ) -> Tuple[float, str]:
         """Compute Slow-In, Fast-Out speed percentage AND active racing corner phase.
 
-        Description:
-            Evaluates the 3-phase racing speed scheduler:
-              - ``BRAKE_ENTRY``: Upper-ROI ``|far_slope|`` or ``|curvature_delta|``
-                spikes before corner entry -> brake proactively toward
-                ``min_curve_speed_pct``.
-              - ``APEX_ACCEL``: Past apex (``|far_slope| < |near_slope| * ratio``)
-                with safe cross-track error -> ramp speed smoothly back up
-                toward ``target_cruise_speed_pct`` / ``max_straight_speed_pct``.
-              - ``STRAIGHT``: Small near and far slopes with locked lane ->
-                cruise cleanly at full Master straightaway speed.
-
-        Args:
-            lateral_error (float): Normalized lateral error in [-1.0, 1.0].
-            curvature (float): Normalized signed road curvature in [-1.0, 1.0].
-            lane_detected (bool): True if lane markings were actively locked.
-            using_turn_memory (bool): True if steering from blind turn memory.
-            slope_rate (float): Magnitude of curvature/slope rate of change per second.
-            near_slope (float): Near-field dashed-line heading angle ``psi_near`` (rad).
-            far_slope (float): Far-field dashed-line heading angle ``psi_far`` (rad).
-            curvature_delta (float): Heading change ``psi_far - psi_near`` (rad).
-
-        Returns:
-            Tuple[float, str]: ``(speed_pct, corner_phase)``.
+        input: lateral_error (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), s_curve_ahead (bool)
+        output: tuple of (speed_pct, corner_phase)
         """
         if not lane_detected and not using_turn_memory:
             self._last_corner_phase = settings.CORNER_PHASE_BRAKE_ENTRY
@@ -266,16 +246,18 @@ class AdaptiveSpeedController:
         )
         has_slope_signals = (abs_near > 0.0) or (abs_far > 0.0) or (abs_delta > 0.0)
 
-        # 3-Phase Slow-In / Fast-Out classification
+        # 3-Phase Slow-In / Fast-Out classification (suppress APEX_ACCEL when opposite S-curve looms ahead!)
         is_apex_accel = (
             has_slope_signals
             and lane_detected
+            and not s_curve_ahead
             and abs_near >= settings.APEX_MIN_NEAR_SLOPE_RAD
             and abs_far < abs_near * settings.APEX_STRAIGHTENING_RATIO
             and err_mag <= settings.APEX_MAX_LATERAL_ERROR
         )
         slope_brake_trigger = (
-            abs_far >= settings.BRAKE_ENTRY_FAR_SLOPE_RAD
+            s_curve_ahead
+            or abs_far >= settings.BRAKE_ENTRY_FAR_SLOPE_RAD
             or abs_delta >= settings.BRAKE_ENTRY_CURV_DELTA_RAD
         )
         is_brake_entry = (not is_apex_accel) and (
@@ -354,10 +336,12 @@ class AdaptiveSpeedController:
         num_dashes: int = settings.STRAIGHT_HIGH_SPEED_MIN_DASHES,
         turn_queued: bool = False,
         turn_executing: bool = False,
+        s_curve_ahead: bool = False,
+        nav_committed: bool = False,
     ) -> Tuple[float, str, str]:
-        """Compute preview-governed target speed with early high-speed braking and safe corner cap.
+        """Compute preview-governed target speed with early high-speed braking, back-to-back corner hold, and S-curve suppression.
 
-        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool), num_dashes (int), turn_queued (bool), turn_executing (bool)
+        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool), num_dashes (int), turn_queued (bool), turn_executing (bool), s_curve_ahead (bool), nav_committed (bool)
         output: tuple of (commanded_speed_pct, corner_phase, speed_state)
         """
         safe_dt = max(
@@ -416,6 +400,7 @@ class AdaptiveSpeedController:
             near_slope=near_slope,
             far_slope=far_slope,
             curvature_delta=curvature_delta,
+            s_curve_ahead=s_curve_ahead,
         )
 
         # 2. Driving State Hysteresis: fast to slow down, cautious to accelerate back to STRAIGHT
@@ -426,11 +411,14 @@ class AdaptiveSpeedController:
         )
         is_turning = (
             turn_executing
+            or nav_committed
+            or s_curve_ahead
             or abs_near >= settings.SPEED_TURNING_SLOPE_THRESHOLD
             or steer_mag >= settings.SPEED_TURNING_STEER_RATIO_THRESHOLD
         )
         is_approaching = (
             turn_queued
+            or s_curve_ahead
             or bend_mag >= eff_bend_approach
             or e_far_mag >= eff_far_approach
             or abs_far >= eff_far_slope_brake
@@ -459,8 +447,11 @@ class AdaptiveSpeedController:
             lane_detected
             and not in_recovery
             and not turn_active_now
+            and not nav_committed
+            and not s_curve_ahead
             and num_dashes >= settings.STRAIGHT_HIGH_SPEED_MIN_DASHES
             and abs_near < settings.STRAIGHT_MAX_SLOPE_RAD
+            and abs_far <= settings.TURN_EXIT_MAX_FAR_SLOPE_RAD
             and bend_mag <= max_straight_bend
             and e_near_mag <= max_straight_near
             and e_far_mag <= max_straight_far

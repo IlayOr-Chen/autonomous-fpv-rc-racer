@@ -252,6 +252,7 @@ class VisionResult:
     boundary: RoadBoundaryObservation = field(default_factory=RoadBoundaryObservation)
     estimated_lane_width_ratio: float = settings.PERSPECTIVE_BOTTOM_HALF_WIDTH_RATIO * 2.0
     estimated_lane_width_m: float = settings.SIM_TRACK_LANE_WIDTH_M
+    road_surface_ratio: float = 1.0
 
     @property
     def dashed_valid(self) -> bool:

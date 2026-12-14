@@ -2756,3 +2756,355 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         assert resume_out.drive_state == settings.DRIVE_STATE_NORMAL
         assert resume_out.allow_reverse is False
         assert resume_out.speed_pct > 0.0
+
+    def test_pre_turn_wide_in_positioning_and_full_lock_inside_sharp_hairpin(self) -> None:
+        """Verify upcoming sharp turns bias wide-in outside before entry and command 100% lock inside hairpins.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        # 1. Approaching a sharp RIGHT corner on straight near dashes -> bias OUTSIDE (LEFT, offset < 0)
+        approach_vis = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=260,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=200.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(320, 440), (335, 390), (410, 330)],
+                dashed_points=[(320, 440), (335, 390), (410, 330)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((320, 440), (335, 390), 0.30, 16.0)],
+                near_slope=0.05,
+                far_slope=0.72,
+                curvature=0.72,
+                lateral_error=0.0,
+                target_point=(335, 390),
+                near_lateral_error=0.0,
+                far_lateral_error=0.52,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.78,
+                right_border_x_norm=0.75,
+                front_wall_distance_norm=0.85,
+            ),
+        )
+        for _ in range(8):
+            auto.compute_command(approach_vis, dt=settings.SIM_DT_SEC)
+        assert auto.active_apex_hug_offset < -0.04
+
+        # 2. Outer left wall closing in -> wide-in offset safely scales back toward 0.0
+        tight_outer_vis = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=260,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=200.0,
+            tracking=approach_vis.tracking,
+            slope=approach_vis.slope,
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.18,
+                right_border_x_norm=0.85,
+                front_wall_distance_norm=0.85,
+            ),
+        )
+        wide_before = auto.active_apex_hug_offset
+        for _ in range(8):
+            auto.compute_command(tight_outer_vis, dt=settings.SIM_DT_SEC)
+        assert abs(auto.active_apex_hug_offset) < abs(wide_before) * 0.5
+
+        # 3. Inside sharp RIGHT hairpin -> command 100% FULL RIGHT LOCK at controlled cornering speed
+        hairpin_vis = VisionResult(
+            frame_width=640,
+            frame_height=480,
+            roi_y_start=260,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=200.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.92,
+                center_points=[(350, 440), (430, 390), (520, 345)],
+                dashed_points=[(350, 440), (430, 390), (520, 345)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((350, 440), (430, 390), 1.60, 58.0)],
+                near_slope=0.82,
+                far_slope=0.96,
+                curvature=0.88,
+                lateral_error=0.20,
+                target_point=(430, 390),
+                near_lateral_error=0.20,
+                far_lateral_error=0.68,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.55,
+                right_border_x_norm=0.72,
+                front_wall_distance_norm=0.55,
+            ),
+        )
+        cmd = auto.compute_command(hairpin_vis, dt=settings.SIM_DT_SEC)
+        assert cmd.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+        assert cmd.speed_pct <= TunableProfile().real_max_safe_corner_speed_pct + 0.1
+
+    def test_back_to_back_180_hairpin_stays_committed_and_s_curve_suppresses_exit_accel(self) -> None:
+        """Verify 180-deg double-turns do not exit early when far curvature stays high and S-curves suppress exit accel.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        def _make_vis(
+            near_s: float,
+            far_s: float,
+            curv: float,
+            e_n: float,
+            e_f: float,
+        ) -> VisionResult:
+            """Build synthetic VisionResult for back-to-back corner transition testing.
+
+            input: near_s (float), far_s (float), curv (float), e_n (float), e_f (float)
+            output: VisionResult instance
+            """
+            pts = [(320, 440), (345, 390), (390, 340)]
+            return VisionResult(
+                frame_width=640,
+                frame_height=480,
+                roi_y_start=260,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=200.0,
+                tracking=LaneTrackingResult(
+                    detected=True,
+                    using_turn_memory=False,
+                    confidence=0.92,
+                    center_points=pts,
+                    dashed_points=pts,
+                    near_dashed_valid=True,
+                ),
+                slope=SlopeAnalysis(
+                    segments=[LaneSegment((320, 440), (345, 390), 0.50, 26.0)],
+                    near_slope=near_s,
+                    far_slope=far_s,
+                    curvature=curv,
+                    lateral_error=e_n,
+                    target_point=(345, 390),
+                    near_lateral_error=e_n,
+                    far_lateral_error=e_f,
+                ),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+                boundary=RoadBoundaryObservation(
+                    boundary_visible=True,
+                    boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                    left_border_x_norm=-0.65,
+                    right_border_x_norm=0.65,
+                    front_wall_distance_norm=0.80,
+                ),
+            )
+
+        # 1. Commit into first 90-deg RIGHT turn
+        for _ in range(5):
+            cmd_turn = auto.compute_command(_make_vis(0.58, 0.72, 0.65, 0.15, 0.45), dt=settings.SIM_DT_SEC)
+        assert auto.committed_turn_dir == 1
+        assert cmd_turn.nav_committed is True
+
+        # 2. Brief near_slope dip after first 90 deg while second 90 deg still curves RIGHT ahead -> stays committed!
+        for _ in range(5):
+            cmd_mid = auto.compute_command(_make_vis(0.06, 0.58, 0.52, 0.04, 0.44), dt=settings.SIM_DT_SEC)
+        assert auto.committed_turn_dir == 1
+        assert cmd_mid.nav_committed is True
+        assert cmd_mid.speed_pct <= TunableProfile().real_max_safe_corner_speed_pct + 0.1
+
+        # 3. Opposite-direction S-curve (finishing RIGHT -> immediate LEFT ahead) suppresses APEX_ACCEL & stays calm
+        auto.reset()
+        for _ in range(4):
+            auto.compute_command(_make_vis(0.45, 0.50, 0.40, 0.10, 0.25), dt=settings.SIM_DT_SEC)
+        for _ in range(4):
+            cmd_scurve = auto.compute_command(_make_vis(0.32, -0.58, -0.50, 0.05, -0.45), dt=settings.SIM_DT_SEC)
+        assert cmd_scurve.corner_phase != settings.CORNER_PHASE_APEX_ACCEL
+        assert cmd_scurve.speed_pct <= TunableProfile().real_max_safe_corner_speed_pct + 0.1
+        # Turn 1 inside (+right) becomes Turn 2 outside wide-in entry
+        assert auto.active_apex_hug_offset > 0.02
+
+        # 4. Exits commitment cleanly once consecutive frames show straight near AND far dashes
+        for _ in range(max(settings.TURN_COMMIT_CLEAR_STREAK, settings.NAV_INTENT_EXIT_STRAIGHT_FRAMES) + 1):
+            cmd_exit = auto.compute_command(_make_vis(0.02, 0.02, 0.02, 0.01, 0.01), dt=settings.SIM_DT_SEC)
+        assert auto.committed_turn_dir == 0
+        assert cmd_exit.nav_committed is False
+
+    def test_live_kturn_counter_steer_reverse_reentry_escalation_and_off_mat_safe_stop(self) -> None:
+        """Verify K-turn 100% counter-steer reverse, min duration, 100% forward re-entry, 1.4x escalation, and SAFE_STOP.
+
+        input: none
+        output: None
+        """
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        dt = 0.05
+
+        # 1. Establish active RIGHT turn direction before losing sight of the track
+        fsm.step(
+            raw_wheel_pct=100.0,
+            raw_speed_pct=24.0,
+            lateral_error=0.25,
+            lane_detected=True,
+            using_turn_memory=False,
+            num_dashes=3,
+            dt=dt,
+            active_turn_dir=1,
+            road_surface_visible=True,
+            is_live_rc=True,
+        )
+
+        # 2. Trigger K-turn recovery on lost track (RIGHT turn overshoot -> 100% LEFT reverse counter-steer!)
+        rev_out = None
+        for _ in range(settings.LOST_LANE_TRIGGER_FRAMES + settings.SHORT_REVERSE_PAUSE_FRAMES + 2):
+            rev_out = fsm.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=0.0,
+                lateral_error=0.0,
+                lane_detected=False,
+                using_turn_memory=False,
+                num_dashes=0,
+                boundary_visible=False,
+                dt=dt,
+                active_turn_dir=0,
+                road_surface_visible=True,
+                is_live_rc=True,
+            )
+        assert rev_out is not None
+        assert rev_out.drive_state == settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE
+        assert rev_out.allow_reverse is True
+        assert rev_out.speed_pct < 0.0
+        assert rev_out.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MIN)
+        assert fsm.recovery_escalation_multiplier == pytest.approx(1.0)
+
+        # 3. Valid dashes BEFORE RECOVERY_MIN_REVERSE_SEC must NOT exit early
+        early_out = fsm.step(
+            raw_wheel_pct=60.0,
+            raw_speed_pct=24.0,
+            lateral_error=0.10,
+            lane_detected=True,
+            using_turn_memory=False,
+            num_dashes=3,
+            boundary_visible=True,
+            dt=dt,
+            road_surface_visible=True,
+            is_live_rc=True,
+        )
+        assert early_out.drive_state == settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE
+        assert early_out.allow_reverse is True
+
+        # 4. Advance past RECOVERY_MIN_REVERSE_SEC with confirmed dashes -> enters REACQUIRE with 100% RIGHT re-entry
+        out = early_out
+        for _ in range(20):
+            out = fsm.step(
+                raw_wheel_pct=60.0,
+                raw_speed_pct=24.0,
+                lateral_error=0.45,
+                lane_detected=True,
+                using_turn_memory=False,
+                num_dashes=3,
+                boundary_visible=True,
+                dt=dt,
+                road_surface_visible=True,
+                is_live_rc=True,
+            )
+            if out.drive_state == settings.DRIVE_STATE_REACQUIRE:
+                break
+        assert out.drive_state == settings.DRIVE_STATE_REACQUIRE
+
+        # Step past pause ticks -> verify committed 100% RIGHT forward re-entry at controlled slow speed
+        for _ in range(settings.REACQUIRE_PAUSE_FRAMES + 2):
+            reentry_out = fsm.step(
+                raw_wheel_pct=60.0,
+                raw_speed_pct=24.0,
+                lateral_error=0.50,
+                lane_detected=False,
+                using_turn_memory=False,
+                num_dashes=0,
+                boundary_visible=False,
+                dt=dt,
+                road_surface_visible=True,
+                is_live_rc=True,
+            )
+        assert reentry_out.drive_state == settings.DRIVE_STATE_REACQUIRE
+        assert reentry_out.allow_reverse is False
+        assert reentry_out.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+        assert reentry_out.speed_pct == pytest.approx(settings.RECOVERY_KTURN_REENTRY_SPEED_PCT)
+
+        # 5. Repeated off-mat recoveries (road_surface_visible=False) escalate by 1.4x and latch SAFE_STOP after 3
+        fsm_off = DrivingStateMachine(auto_recovery_enabled=True)
+        fsm_off.step(
+            raw_wheel_pct=100.0,
+            raw_speed_pct=24.0,
+            lateral_error=0.30,
+            lane_detected=True,
+            using_turn_memory=False,
+            num_dashes=3,
+            dt=dt,
+            active_turn_dir=1,
+            road_surface_visible=True,
+            is_live_rc=True,
+        )
+        observed_multipliers = []
+        last_out = None
+        for _ in range(400):
+            last_out = fsm_off.step(
+                raw_wheel_pct=50.0,
+                raw_speed_pct=0.0,
+                lateral_error=0.0,
+                lane_detected=False,
+                using_turn_memory=False,
+                num_dashes=0,
+                boundary_visible=False,
+                dt=dt,
+                active_turn_dir=0,
+                road_surface_visible=False,
+                is_live_rc=True,
+            )
+            if fsm_off.recovery_escalation_multiplier not in observed_multipliers:
+                observed_multipliers.append(fsm_off.recovery_escalation_multiplier)
+            if last_out.drive_state == settings.DRIVE_STATE_SAFE_STOP:
+                break
+        assert any(m >= settings.RECOVERY_ESCALATION_FACTOR - 1e-6 for m in observed_multipliers)
+        assert last_out is not None
+        assert last_out.drive_state == settings.DRIVE_STATE_SAFE_STOP
+        assert fsm_off.is_safe_stopped is True
+        assert last_out.speed_pct == pytest.approx(settings.SPEED_PERCENT_MIN)
+        assert last_out.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+        assert last_out.allow_reverse is False
