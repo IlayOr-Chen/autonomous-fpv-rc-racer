@@ -14,6 +14,7 @@ from src.config.settings import ChassisKinematicsProfile
 from src.control.hybrid_controller import HybridStanleyPurePursuitController
 from src.control.latency_compensator import LatencyCompensator
 from src.control.models import ControlCommand, ManualInputState
+from src.control.navigation_intent import NavigationIntentDecision, NavigationIntentVoter
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine
@@ -67,6 +68,7 @@ class AutopilotController:
             auto_recovery_enabled=auto_recovery_enabled
         )
         self._turn_memory: TurnMemoryPlanner = TurnMemoryPlanner()
+        self._nav_voter: NavigationIntentVoter = NavigationIntentVoter()
         self._latency_comp: LatencyCompensator = LatencyCompensator(
             latency_ms=self._profile.system_latency_ms
         )
@@ -214,6 +216,15 @@ class AutopilotController:
         """
         return self._latency_comp
 
+    @property
+    def navigation_intent(self) -> str:
+        """Return active multi-frame consensus navigation intent (STRAIGHT, TURN_RIGHT, or TURN_LEFT).
+
+        input: none
+        output: navigation intent label string
+        """
+        return self._nav_voter.active_intent
+
     def configure_source_latency(
         self,
         is_live_rc: bool,
@@ -301,6 +312,7 @@ class AutopilotController:
         self._speed.reset()
         self._fsm.reset()
         self._turn_memory.reset()
+        self._nav_voter.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -366,6 +378,7 @@ class AutopilotController:
         self._speed.reset()
         self._fsm.reset()
         self._turn_memory.reset()
+        self._nav_voter.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -418,6 +431,7 @@ class AutopilotController:
         self._speed.reset()
         self._fsm.reset()
         self._turn_memory.reset()
+        self._nav_voter.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -603,17 +617,37 @@ class AutopilotController:
             else vision.bend_metric
         )
 
+        # 1a. Multi-frame consensus Navigation Intent Voter (STRAIGHT / TURN_RIGHT / TURN_LEFT)
+        queued_dir = (
+            tm_decision.upcoming_turn.direction
+            if tm_decision.upcoming_turn is not None
+            else 0
+        )
+        in_recovery_pre = is_off_track or self._fsm.state in (
+            settings.DRIVE_STATE_RECOVERY_REVERSE,
+            settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
+            settings.DRIVE_STATE_REACQUIRE,
+        )
+        if in_recovery_pre:
+            self._nav_voter.reset()
+            nav_decision = NavigationIntentDecision()
+        else:
+            nav_decision = self._nav_voter.update(
+                vision=vision,
+                near_slope=comp_near_slope,
+                far_slope=comp_far_slope,
+                tm_direction=tm_decision.active_direction,
+                tm_executing=tm_decision.executing,
+                queued_direction=queued_dir,
+            )
+
         # 1b. Corner racing-line offset: gentle apex centering on normal curves, wide outside-in arc on sub-radius hairpins
         apex_offset = self._update_apex_hug_offset(
             vision=vision,
             comp_near_slope=comp_near_slope,
             comp_far_slope=comp_far_slope,
             comp_lat_err=comp_lat_err,
-            queued_dir=(
-                tm_decision.upcoming_turn.direction
-                if tm_decision.upcoming_turn is not None
-                else 0
-            ),
+            queued_dir=queued_dir,
             curvature=curv,
         )
         apex_lat_err = max(-1.0, min(1.0, comp_lat_err + apex_offset))
@@ -743,6 +777,7 @@ class AutopilotController:
                     tm_wheel_override=tm_decision.wheel_override_pct,
                     tm_speed_factor=tm_decision.speed_cap_factor,
                     base_speed_pct=raw_speed_pct,
+                    nav_decision=nav_decision,
                 )
             )
             base_wheel = tier2_wheel if boundary_turn_active else hybrid_out.wheel_pct
@@ -813,6 +848,30 @@ class AutopilotController:
             self._in_straight_lock = False
             self._straight_outlier_streak = 0
             self._straight_smooth_wheel = raw_wheel_pct
+
+        # Multi-frame consensus Straight spike protection + Committed-Turn anti-reversal guard
+        if nav_decision.committed and nav_decision.direction != 0 and not in_recovery_now and not is_off_track:
+            raw_wheel_pct = self._nav_voter.apply_anti_reversal_clamp(
+                wheel_pct=raw_wheel_pct,
+                decision=nav_decision,
+                vision=vision,
+            )
+        elif (
+            nav_decision.intent == settings.NAV_INTENT_STRAIGHT
+            and not is_sharp_corner
+            and not front_wall_close
+            and not in_recovery_now
+            and not is_off_track
+            and abs(comp_near_slope) < settings.TURN_COMMIT_SLOPE_RAD
+            and (
+                num_dashes < settings.MIN_POINTS_FOR_SLOPE
+                or abs(vision.cross_track_error) <= settings.STRAIGHT_LOCK_MAX_LAT_ERR
+            )
+            and abs(raw_wheel_pct - self._last_wheel_pct) > settings.NAV_STRAIGHT_MAX_SINGLE_JUMP_PCT
+        ):
+            # Damp isolated 1-2 frame lateral spikes while multi-frame consensus confirms STRAIGHT
+            alpha_sp = settings.NAV_STRAIGHT_SPIKE_DAMP_ALPHA
+            raw_wheel_pct = (1.0 - alpha_sp) * self._last_wheel_pct + alpha_sp * raw_wheel_pct
 
         # 5. Adaptive steering authority, anti-oscillation & Tier 3 REVERSE_COUNTER_STEER
         active_turn_dir = (
@@ -904,6 +963,9 @@ class AutopilotController:
             upcoming_turn_label=upcoming_label,
             turn_memory_active=tm_decision.executing or boundary_turn_active,
             control_tier=control_tier,
+            nav_intent=nav_decision.intent,
+            nav_committed=nav_decision.committed,
+            nav_confidence=nav_decision.confidence,
         )
 
     def _compute_boundary_guided_turn(
@@ -914,10 +976,11 @@ class AutopilotController:
         tm_wheel_override: Optional[float],
         tm_speed_factor: float,
         base_speed_pct: float,
+        nav_decision: Optional[NavigationIntentDecision] = None,
     ) -> tuple[bool, float, float, int]:
         """Execute Priority-2 solid-border wall follow when no valid dashes exist in the Near-PID zone.
 
-        input: vision (VisionResult), tm_executing (bool), tm_direction (int), tm_wheel_override (Optional[float]), tm_speed_factor (float), base_speed_pct (float)
+        input: vision (VisionResult), tm_executing (bool), tm_direction (int), tm_wheel_override (Optional[float]), tm_speed_factor (float), base_speed_pct (float), nav_decision (Optional[NavigationIntentDecision])
         output: tuple of (active, wheel_pct, speed_pct, turn_direction)
         """
         # Priority 1 strictly owns control whenever valid dashes exist inside the Near-PID zone
@@ -953,6 +1016,8 @@ class AutopilotController:
             vision.boundary_visible
             and left_x is not None
             and right_x is not None
+            and left_x <= -settings.DASH_BORDER_RECON_STRADDLE_MIN_NORM
+            and right_x >= settings.DASH_BORDER_RECON_STRADDLE_MIN_NORM
             and front_dist >= settings.FRONT_WALL_TURN_DIST_NORM
         ):
             corridor_mid = 0.5 * (left_x + right_x)
@@ -967,9 +1032,18 @@ class AutopilotController:
             mid_dir = 1 if corridor_mid > 0.0 else (-1 if corridor_mid < 0.0 else 0)
             return (True, center_wheel, safe_spd, mid_dir)
 
-        # Case 2B: Single solid border or front-crossing hairpin wall -> honor remembered turn direction
+        # Case 2B: Single solid border or front-crossing hairpin wall -> honor remembered/committed turn direction
         # unless the car has already overshot onto the inside border (proportional smooth return, no bang-bang)
-        turn_dir = tm_direction if tm_direction != 0 else self._committed_turn_dir
+        nav_dir = (
+            nav_decision.direction
+            if (nav_decision is not None and nav_decision.committed and nav_decision.direction != 0)
+            else 0
+        )
+        turn_dir = (
+            tm_direction
+            if tm_direction != 0
+            else (self._committed_turn_dir if self._committed_turn_dir != 0 else nav_dir)
+        )
         inside_overshot = (
             turn_dir != 0
             and (vision.e_near * float(turn_dir)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR

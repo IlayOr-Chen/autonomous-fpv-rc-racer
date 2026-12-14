@@ -736,6 +736,16 @@ class BottomUpLaneTracker:
             or len(right_pts) < settings.MIN_POINTS_FOR_SLOPE
         ):
             return None
+        # Strict anti-hallucination gate: dual-border reconstruction may ONLY fire when both borders
+        # genuinely straddle the car's nose with clear road ahead (NEVER in an empty side gap or hairpin wall!)
+        if (
+            boundary.left_border_x_norm is None
+            or boundary.right_border_x_norm is None
+            or boundary.left_border_x_norm > -settings.DASH_BORDER_RECON_STRADDLE_MIN_NORM
+            or boundary.right_border_x_norm < settings.DASH_BORDER_RECON_STRADDLE_MIN_NORM
+            or boundary.front_wall_distance_norm < settings.DASH_BORDER_RECON_MIN_FRONT_WALL_DIST
+        ):
+            return None
 
         # Sort both borders bottom-to-top (descending y) and sample shared vertical overlap
         l_sorted = sorted(left_pts, key=lambda pt: pt[1])
@@ -764,9 +774,13 @@ class BottomUpLaneTracker:
             lx = float(np.interp(yv, l_ys, l_xs))
             rx = float(np.interp(yv, r_ys, r_xs))
             width_ratio = (rx - lx) / float(max(1, frame_width))
-            if not (settings.MIN_LANE_WIDTH_RATIO <= width_ratio <= settings.MAX_LANE_WIDTH_RATIO):
+            if not (settings.DASH_BORDER_RECON_MIN_WIDTH_RATIO <= width_ratio <= settings.MAX_LANE_WIDTH_RATIO):
                 continue
             mx = 0.5 * (lx + rx)
+            if abs(mx - cal_center_full) > (
+                float(frame_width) * settings.DASH_BORDER_RECON_MAX_MID_OFFSET_RATIO
+            ):
+                continue
             mid_points.append((int(round(mx)), int(round(yv))))
             work_points.append(
                 (
@@ -1151,7 +1165,14 @@ class BottomUpLaneTracker:
                         continue
                 else:
                     angle_diff = abs(seg_angle - prev_angle_rad)
-                    if angle_diff > turn_max_rad:
+                    # Allow sharper corner-entry chaining in mid/upper ROI when road surface bridges cleanly
+                    in_upper_curve = cand.cy <= (float(roi_h) * settings.DASH_CHAIN_UPPER_CURVE_Y_RATIO)
+                    allowed_turn_rad = (
+                        math.radians(settings.DASH_CHAIN_CURVE_MAX_TURN_DELTA_DEG)
+                        if in_upper_curve
+                        else turn_max_rad
+                    )
+                    if angle_diff > allowed_turn_rad:
                         continue
 
                 if road_bool is not None or solid_border_bool is not None:

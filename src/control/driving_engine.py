@@ -285,6 +285,9 @@ class AutonomousEngineLoop:
                 turn_memory_active=cmd.turn_memory_active,
                 control_tier=cmd.control_tier,
                 frame_age_ms=pkt.frame_age_ms,
+                nav_intent=cmd.nav_intent,
+                nav_committed=cmd.nav_committed,
+                nav_confidence=cmd.nav_confidence,
             )
         else:
             overlay = pkt.frame

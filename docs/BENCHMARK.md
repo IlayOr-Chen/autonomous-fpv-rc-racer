@@ -57,13 +57,13 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.77 s** | **0.166 m** | **0** | **82.0** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **18.03 s** | **0.175 m** | **0** | **82.5** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.93 s** | **0.168 m** | **0** | **81.6** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.27 s** | **0.181 m** | **0** | **87.5** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.23 s** | **0.162 m** | **0** | **82.0** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.23 s** | **0.166 m** | **0** | **82.3** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.17 s** | **0.167 m** | **0** | **21.9** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **18.13 s** | **0.171 m** | **0** | **88.0** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.57 s** | **0.164 m** | **0** | **82.4** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.87 s** | **0.171 m** | **0** | **86.3** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.17 s** | **0.162 m** | **0** | **81.6** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.17 s** | **0.164 m** | **0** | **80.2** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.07 s** | **0.160 m** | **0** | **76.5** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **22.93 s** | **0.173 m** | **0** | **30.5** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS**
 - **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races)
@@ -89,7 +89,8 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 - **Competition Track Empirical Analysis (`recordings/PinkR.jpeg`, `1200×1600`) & 8 Perspective FPV Crop Benchmarks (`tmp_debug/pinkr_eval/`)**:
   - Measured empirical HSV statistics: pink foam mat `H_circ = 171.9` (`p10–p90: 171–172`), `S = 106/113/120`, `V = 194/212/221` (`BGR=(144,118,212)`); surrounding gray floor tiles `H = 16`, `S = 18`, `V = 160` (`BGR=(148,155,160)`); black marker ink `V = 8/27/68` with glossy specular glare streaks; lane width `~12–14 cm` and tightest S-curve/hairpin centerline radius `~11.5 cm` (< `13–14 cm` physical car minimum turning radius).
   - Across all 8 perspective FPV crops (straightaway, specular glare streak, tight 180° hairpins, bottom-left `4מ` mark, and direct/side views of the red/white/black off-road Camel Warning Sign): **8/8 locked `DARK_LINES_ON_LIGHT_ROAD` (`Conf 0.74–0.87`, `5.6–9.1 ms`)**, **0 false dash or guardrail locks on the Camel Sign or `4מ`**, gray floor fail-closed excluded, and front-corner curved borders cleanly sealed the opaque wall mask (`fw = 0.59–0.69`).
-- **Bottom Purple LED Glare Protection, Sub-Radius Hairpin Wide-Line Override, `170 ms` Latency / `150 ms` Freshness Gate & `yuv420p` Pipe**:
+- **Dec 14 Live Pink-Track Forensics (`recordings/original_20261214_174929.mp4` [845 f] & `175124.mp4` [395 f]), `NavigationIntentVoter` & 3D Game HUD**:
+  - Fixed the HSV `V`-vs-Grayscale `luma` mismatch in `_sample_road_color_stats` (which falsely classified pink mats as neutral white and blacked out `road_mask` on `f=30`), relaxed diagonal-dash bounding-box fill ratio (`0.22 → 0.13`, keeping convex-hull solidity `0.56` strict) and upper-curve chaining delta (`35° → 65°`), added strict straddling anti-hallucination gating on `_reconstruct_from_dual_borders` (`fake_recon` slashed `94 → 29` on `174929` and `4 → 2` on `175124`), resolved sweeping diagonal front-wall side from geometric slope (`/` always LEFT wall opening RIGHT), and added `NavigationIntentVoter` multi-frame consensus (`STRAIGHT` / `TURN_RIGHT` / `TURN_LEFT`) with anti-reversal lock + 3D shaded checkpoint spheres on every real dash + top-center directional navigation arrow banner (`4.16–5.98 ms/frame` on `1280×720` live footage).
   - Shifted road-surface reference patch (`72%–88%` of ROI) & anchor (`72%–90%`) above the bottom ~10% purple RC LED glare strip and suppressed narrow high-saturation violet glare (`H ∈ [120, 162], S >= 110, V >= 80`, cleanly disjoint from pink mat `H = 171–172`).
   - Added sub-minimum-radius hairpin physics override (`HAIRPIN_WIDE_ENTRY_CURVATURE = 0.85`, `HAIRPIN_WIDE_ENTRY_SLOPE_RAD = 0.82`, `HAIRPIN_WIDE_ENTRY_FAR_SLOPE_RAD = 0.92`) biasing a wider outside-in arc (`16%` Live RC / `5%` Sim, bounded away from the outer solid wall) on extreme `~11.5 cm` hairpins.
   - Calibrated `real_car_latency_ms = 170.0 ms` (`168 ms` p50 / `196 ms` p95 measured 720p H.264 @ 25 fps), `MAX_FRESH_FRAME_AGE_MS = 150.0 ms`, `real_roi_top_ratio = 0.50` (`sim_roi_top_ratio = 0.52` separate), upgraded `ffmpeg_pipe` to half-bandwidth `yuv420p` with pre-allocated `readinto()` buffers, and upgraded PyQt6 manual controls with Windows hardware scan codes (`W/A/S/D/M` Hebrew-layout safe) + `focusOutEvent` safe stop.

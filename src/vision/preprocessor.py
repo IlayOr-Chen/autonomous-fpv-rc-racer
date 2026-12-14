@@ -310,7 +310,9 @@ class ColorAgnosticPreprocessor:
         h_patch = patch[:, :, 0]
 
         # Exclude dark/bright lane strokes AND any violet/purple LED glare inside the sample patch
-        luma_ok = cv2.absdiff(v_patch, int(round(road_luma))) <= int(
+        # Compare HSV Value against its own patch median V (NOT grayscale luma, which differs by 50+ on pink/colored mats!)
+        med_v = self._fast_uint8_percentile(v_patch.ravel(), settings.WHEEL_PERCENT_CENTER)
+        luma_ok = cv2.absdiff(v_patch, int(round(med_v))) <= int(
             round(settings.ROAD_SURFACE_BASE_TOLERANCE)
         )
         not_purple_led = ~(

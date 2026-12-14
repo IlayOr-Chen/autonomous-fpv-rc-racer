@@ -58,11 +58,14 @@ class TeslaOverlayRenderer:
         turn_memory_active: bool = False,
         control_tier: str = settings.CONTROL_TIER_DASHED_TRACK,
         frame_age_ms: Optional[float] = None,
+        nav_intent: str = settings.NAV_INTENT_STRAIGHT,
+        nav_committed: bool = False,
+        nav_confidence: float = 1.0,
     ) -> np.ndarray:
-        """Draw glowing checkpoint circles, guardrail wall indicators, yellow centerline, and telemetry HUD.
+        """Draw 3D dash checkpoint spheres, guardrail walls, yellow centerline, top navigation arrow, and HUD.
 
-        input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool), control_tier (str), frame_age_ms (Optional[float])
-        output: annotated BGR image array with dual-layer checkpoint/guardrail AR and HUD
+        input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool), control_tier (str), frame_age_ms (Optional[float]), nav_intent (str), nav_committed (bool), nav_confidence (float)
+        output: annotated BGR image array with 3D checkpoint spheres, top navigation arrow, guardrail AR, and HUD
         """
         self._tick += 1
         canvas = frame_bgr.copy()
@@ -88,21 +91,37 @@ class TeslaOverlayRenderer:
                 cv2.LINE_AA,
             )
 
-        if len(tracking.center_points) >= settings.MIN_POINTS_FOR_SLOPE:
+        # Draw bright YELLOW trajectory strictly when real dashes or verified centered road tracking exist
+        # (never paint a misleading stale yellow trajectory across empty floor during blind dropouts!)
+        has_real_dashes = len(tracking.dashed_points) >= 1
+        has_valid_centerline = (
+            tracking.detected
+            and not tracking.reconstructed_from_borders
+            and len(tracking.center_points) >= settings.MIN_POINTS_FOR_SLOPE
+        )
+        if has_valid_centerline:
             self._draw_yellow_center_line(canvas, tracking.center_points)
             self._draw_slope_vectors(canvas, vision)
+            self._draw_zone_targets(canvas, vision)
+            self._draw_target_reticle(canvas, vision.slope.target_point)
+        if has_real_dashes:
             self._draw_checkpoint_circles(
                 canvas=canvas,
                 dashed_points=tracking.dashed_points,
                 roi_y_start=vision.roi_y_start,
                 frame_height=height,
             )
-            self._draw_zone_targets(canvas, vision)
-            self._draw_target_reticle(canvas, vision.slope.target_point)
 
         if show_debug_mask and vision.debug_mask is not None and vision.debug_mask.size > 0:
             self._draw_debug_pip(canvas, vision.debug_mask, width, height)
 
+        self._draw_top_navigation_arrow(
+            canvas=canvas,
+            nav_intent=nav_intent,
+            nav_committed=nav_committed,
+            nav_confidence=nav_confidence,
+            upcoming_turn_label=upcoming_turn_label,
+        )
         self._draw_hud_panel(
             canvas=canvas,
             vision=vision,
@@ -300,7 +319,7 @@ class TeslaOverlayRenderer:
         roi_y_start: int,
         frame_height: int,
     ) -> None:
-        """Draw perspective-scaled glowing racing-game checkpoint circles with indices on every dash.
+        """Draw perspective-scaled 3D shaded game-style checkpoint spheres with ground drop shadows on every real dash.
 
         input: canvas (np.ndarray), dashed_points (list[Tuple[int, int]]), roi_y_start (int), frame_height (int)
         output: None
@@ -328,53 +347,72 @@ class TeslaOverlayRenderer:
                 )
             )
             radii.append(ring_r)
-            glow_r = ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX + 1
-            min_x = min(min_x, cx - glow_r)
-            min_y = min(min_y, cy - glow_r)
-            max_x = max(max_x, cx + glow_r + 1)
-            max_y = max(max_y, cy + glow_r + 1)
+            pad_r = ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX + 2
+            min_x = min(min_x, cx - pad_r)
+            min_y = min(min_y, cy - pad_r)
+            max_x = max(max_x, cx + pad_r + 1)
+            max_y = max(max_y, cy + pad_r + int(round(ring_r * settings.SPHERE_3D_SHADOW_OFFSET_Y_RATIO)) + 2)
 
+        # Render soft elliptical ground drop-shadows + subtle outer halo in one fast ROI blend
         bx0 = max(0, min_x)
         by0 = max(0, min_y)
         bx1 = min(w, max_x)
         by1 = min(h, max_y)
         if bx1 > bx0 and by1 > by0:
             sub = canvas[by0:by1, bx0:bx1]
-            glow_sub = sub.copy()
+            shadow_sub = sub.copy()
             for (cx, cy), ring_r in zip(dashed_points, radii):
-                cv2.circle(
-                    glow_sub,
-                    (cx - bx0, cy - by0),
-                    ring_r + settings.CHECKPOINT_GLOW_EXTRA_RADIUS_PX,
-                    settings.COLOR_CHECKPOINT_OUTER_BGR,
+                sh_cx = cx - bx0
+                sh_cy = cy - by0 + int(round(float(ring_r) * settings.SPHERE_3D_SHADOW_OFFSET_Y_RATIO))
+                ax_x = max(2, int(round(float(ring_r) * settings.SPHERE_3D_SHADOW_SCALE_X)))
+                ax_y = max(1, int(round(float(ring_r) * settings.SPHERE_3D_SHADOW_SCALE_Y)))
+                cv2.ellipse(
+                    shadow_sub,
+                    (sh_cx, sh_cy),
+                    (ax_x, ax_y),
+                    0.0,
+                    0.0,
+                    settings.SPHERE_3D_ELLIPSE_FULL_DEG,
+                    settings.COLOR_SPHERE_3D_SHADOW_BGR,
                     -1,
                     cv2.LINE_AA,
                 )
             cv2.addWeighted(
-                glow_sub,
-                settings.CHECKPOINT_GLOW_ALPHA,
+                shadow_sub,
+                settings.SPHERE_3D_SHADOW_ALPHA,
                 sub,
-                1.0 - settings.CHECKPOINT_GLOW_ALPHA,
+                1.0 - settings.SPHERE_3D_SHADOW_ALPHA,
                 0.0,
                 dst=sub,
             )
 
+        # Draw layered 3D shaded orb (dark rim -> bright mid-sphere -> offset top-left specular highlight)
         for idx, ((cx, cy), ring_r) in enumerate(zip(dashed_points, radii), start=1):
-            ring_color = (
-                settings.COLOR_NEAR_DASH_MARKING_BGR
-                if idx <= settings.DASH_PRIMARY_NEAR_COUNT
-                else settings.COLOR_CHECKPOINT_INNER_BGR
+            is_near = idx <= settings.DASH_PRIMARY_NEAR_COUNT
+            dark_bgr = (
+                settings.COLOR_SPHERE_3D_NEAR_DARK_BGR
+                if is_near
+                else settings.COLOR_SPHERE_3D_FAR_DARK_BGR
             )
+            mid_bgr = (
+                settings.COLOR_SPHERE_3D_NEAR_MID_BGR
+                if is_near
+                else settings.COLOR_SPHERE_3D_FAR_MID_BGR
+            )
+            spec_bgr = (
+                settings.COLOR_SPHERE_3D_NEAR_SPEC_BGR
+                if is_near
+                else settings.COLOR_SPHERE_3D_FAR_SPEC_BGR
+            )
+            mid_r = max(2, int(round(float(ring_r) * settings.SPHERE_3D_MID_RADIUS_RATIO)))
+            spec_r = max(1, int(round(float(ring_r) * settings.SPHERE_3D_SPEC_RADIUS_RATIO)))
+            spec_dx = -max(1, int(round(float(ring_r) * settings.SPHERE_3D_SPEC_OFFSET_RATIO)))
+            spec_dy = -max(1, int(round(float(ring_r) * settings.SPHERE_3D_SPEC_OFFSET_RATIO)))
+
             cv2.circle(canvas, (cx, cy), ring_r + 1, settings.OVERLAY_OUTLINE_BGR, 2, cv2.LINE_AA)
-            cv2.circle(canvas, (cx, cy), ring_r, ring_color, 2, cv2.LINE_AA)
-            cv2.circle(
-                canvas,
-                (cx, cy),
-                settings.CHECKPOINT_INNER_DOT_RADIUS_PX,
-                settings.COLOR_HUD_TEXT_BGR,
-                -1,
-                cv2.LINE_AA,
-            )
+            cv2.circle(canvas, (cx, cy), ring_r, dark_bgr, -1, cv2.LINE_AA)
+            cv2.circle(canvas, (cx + spec_dx // 2, cy + spec_dy // 2), mid_r, mid_bgr, -1, cv2.LINE_AA)
+            cv2.circle(canvas, (cx + spec_dx, cy + spec_dy), spec_r, spec_bgr, -1, cv2.LINE_AA)
             cv2.putText(
                 canvas,
                 str(idx),
@@ -385,6 +423,127 @@ class TeslaOverlayRenderer:
                 1,
                 cv2.LINE_AA,
             )
+
+    @staticmethod
+    def _draw_top_navigation_arrow(
+        canvas: np.ndarray,
+        nav_intent: str,
+        nav_committed: bool,
+        nav_confidence: float,
+        upcoming_turn_label: str,
+    ) -> None:
+        """Draw a bold game-style top-center directional arrow banner (STRAIGHT / TURN RIGHT / TURN LEFT).
+
+        input: canvas (np.ndarray), nav_intent (str), nav_committed (bool), nav_confidence (float), upcoming_turn_label (str)
+        output: None
+        """
+        h, w = canvas.shape[:2]
+        bw = min(
+            settings.NAV_BANNER_WIDTH_PX,
+            max(settings.NAV_BANNER_MIN_WIDTH_PX, w // settings.NAV_BANNER_WIDTH_DIVISOR),
+        )
+        bh = settings.NAV_BANNER_HEIGHT_PX
+        x0 = max(0, (w - bw) // 2)
+        y0 = settings.NAV_BANNER_TOP_Y_PX
+        x1 = min(w, x0 + bw)
+        y1 = min(h, y0 + bh)
+        min_dim = settings.NAV_BANNER_MIN_RENDER_DIM_PX
+        if x1 <= x0 + min_dim or y1 <= y0 + min_dim:
+            return
+
+        if nav_intent == settings.NAV_INTENT_TURN_RIGHT:
+            accent = settings.COLOR_NAV_LOCK_BGR if nav_committed else settings.COLOR_NAV_TURN_BGR
+            title = "LOCK RIGHT" if nav_committed else "TURN RIGHT"
+        elif nav_intent == settings.NAV_INTENT_TURN_LEFT:
+            accent = settings.COLOR_NAV_LOCK_BGR if nav_committed else settings.COLOR_NAV_TURN_BGR
+            title = "LOCK LEFT" if nav_committed else "TURN LEFT"
+        else:
+            accent = settings.COLOR_NAV_STRAIGHT_BGR
+            title = "STRAIGHT"
+
+        roi = canvas[y0:y1, x0:x1]
+        bg = np.full_like(roi, settings.COLOR_HUD_BG_BGR)
+        cv2.addWeighted(
+            bg,
+            settings.NAV_BANNER_BG_ALPHA,
+            roi,
+            1.0 - settings.NAV_BANNER_BG_ALPHA,
+            0.0,
+            dst=roi,
+        )
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), accent, 2, cv2.LINE_AA)
+
+        # Draw crisp vector directional arrow icon on the left side of the banner
+        acx = x0 + settings.NAV_BANNER_ARROW_SIZE_PX + settings.NAV_BANNER_ARROW_PAD_X_PX
+        acy = y0 + (bh // 2)
+        sz = settings.NAV_BANNER_ARROW_SIZE_PX
+        arrow_t = settings.NAV_BANNER_ARROW_THICKNESS_PX
+        stem_dx = sz // settings.NAV_BANNER_TURN_STEM_DIV_X
+        elbow_dy = sz // settings.NAV_BANNER_TURN_ELBOW_DIV_Y
+        if nav_intent == settings.NAV_INTENT_STRAIGHT:
+            cv2.arrowedLine(
+                canvas,
+                (acx, acy + sz // 2),
+                (acx, acy - sz // 2),
+                accent,
+                arrow_t,
+                cv2.LINE_AA,
+                tipLength=settings.NAV_BANNER_ARROW_TIP_STRAIGHT,
+            )
+        elif nav_intent == settings.NAV_INTENT_TURN_RIGHT:
+            cv2.line(canvas, (acx - stem_dx, acy + sz // 2), (acx - stem_dx, acy - elbow_dy), accent, arrow_t, cv2.LINE_AA)
+            cv2.arrowedLine(
+                canvas,
+                (acx - stem_dx, acy - elbow_dy),
+                (acx + sz // 2, acy - elbow_dy),
+                accent,
+                arrow_t,
+                cv2.LINE_AA,
+                tipLength=settings.NAV_BANNER_ARROW_TIP_TURN,
+            )
+        else:
+            cv2.line(canvas, (acx + stem_dx, acy + sz // 2), (acx + stem_dx, acy - elbow_dy), accent, arrow_t, cv2.LINE_AA)
+            cv2.arrowedLine(
+                canvas,
+                (acx + stem_dx, acy - elbow_dy),
+                (acx - sz // 2, acy - elbow_dy),
+                accent,
+                arrow_t,
+                cv2.LINE_AA,
+                tipLength=settings.NAV_BANNER_ARROW_TIP_TURN,
+            )
+
+        tx = acx + sz // 2 + settings.NAV_BANNER_TEXT_GAP_X_PX
+        cv2.putText(
+            canvas,
+            title,
+            (tx, y0 + settings.NAV_BANNER_TITLE_Y_OFFSET_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.NAV_BANNER_FONT_SCALE,
+            accent,
+            2,
+            cv2.LINE_AA,
+        )
+        sub_lbl = f"NEXT: {upcoming_turn_label}" if upcoming_turn_label else f"CONF: {int(round(nav_confidence * settings.PERCENT_SCALE))}%"
+        cv2.putText(
+            canvas,
+            sub_lbl,
+            (tx, y0 + settings.NAV_BANNER_SUB_Y_OFFSET_PX),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            settings.NAV_BANNER_SUB_FONT_SCALE,
+            settings.COLOR_HUD_TEXT_BGR,
+            1,
+            cv2.LINE_AA,
+        )
+        # Compact bottom confidence meter bar
+        pad_r = settings.NAV_BANNER_BAR_PAD_RIGHT_PX
+        bar_y0 = y1 - settings.NAV_BANNER_BAR_TOP_FROM_BOT_PX
+        bar_y1 = y1 - settings.NAV_BANNER_BAR_BOT_FROM_BOT_PX
+        bar_w = max(1, x1 - tx - pad_r)
+        fill_w = max(0, min(bar_w, int(round(float(bar_w) * max(0.0, min(1.0, nav_confidence))))))
+        cv2.rectangle(canvas, (tx, bar_y0), (x1 - pad_r, bar_y1), settings.OVERLAY_OUTLINE_BGR, -1)
+        if fill_w > 0:
+            cv2.rectangle(canvas, (tx, bar_y0), (tx + fill_w, bar_y1), accent, -1)
 
     @staticmethod
     def _draw_boundaries_and_dashes(

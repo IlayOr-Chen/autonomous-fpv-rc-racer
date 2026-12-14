@@ -15,6 +15,7 @@ from src.control.hybrid_controller import (
 )
 from src.control.latency_compensator import LatencyCompensator, PredictedPose
 from src.control.models import ControlCommand, ManualInputState
+from src.control.navigation_intent import NavigationIntentDecision, NavigationIntentVoter
 from src.control.pid_controller import PIDSteeringController
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine, StateMachineOutput
@@ -32,6 +33,8 @@ __all__ = [
     "HybridSteeringOutput",
     "LatencyCompensator",
     "ManualInputState",
+    "NavigationIntentDecision",
+    "NavigationIntentVoter",
     "PIDSteeringController",
     "PredictedPose",
     "StateMachineOutput",

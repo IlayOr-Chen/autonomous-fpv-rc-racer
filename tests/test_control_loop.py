@@ -2533,3 +2533,82 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         for _ in range(8):
             auto.compute_command(tight_right_near_outer, dt=0.04)
         assert abs(auto.active_apex_hug_offset) < abs(wide_offset_open) * 0.4
+
+    def test_navigation_intent_voter_multi_frame_consensus_and_anti_reversal_lock(self) -> None:
+        """Verify 1-2 noisy frames cannot flip STRAIGHT and committed TURN_RIGHT blocks abrupt LEFT reversals.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.control import NavigationIntentVoter
+        from src.vision import RoadBoundaryObservation
+
+        voter = NavigationIntentVoter()
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        def _make_vis(near_s: float, far_s: float, e_n: float, e_f: float, n_dash: int = 3) -> VisionResult:
+            """Create a compact synthetic VisionResult for multi-frame intent consensus testing.
+
+            input: near_s (float), far_s (float), e_n (float), e_f (float), n_dash (int)
+            output: VisionResult instance
+            """
+            pts = [(320, 440 - 40 * i) for i in range(n_dash)]
+            return VisionResult(
+                frame_width=640,
+                frame_height=480,
+                roi_y_start=250,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=200.0,
+                tracking=LaneTrackingResult(
+                    detected=n_dash >= 1,
+                    using_turn_memory=False,
+                    confidence=0.92 if n_dash >= 1 else 0.0,
+                    center_points=pts,
+                    dashed_points=pts,
+                    near_dashed_valid=n_dash >= 1,
+                ),
+                slope=SlopeAnalysis(
+                    segments=[],
+                    near_slope=near_s,
+                    far_slope=far_s,
+                    curvature=far_s - near_s,
+                    lateral_error=e_n,
+                    target_point=(320, 380),
+                    near_lateral_error=e_n,
+                    far_lateral_error=e_f,
+                ),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+                boundary=RoadBoundaryObservation(
+                    boundary_visible=True,
+                    boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                    left_border_x_norm=-0.65,
+                    right_border_x_norm=0.65,
+                    front_wall_distance_norm=0.90,
+                ),
+            )
+
+        # 1. Steady straight frames followed by 1 isolated noisy LEFT spike -> stays STRAIGHT!
+        for _ in range(4):
+            dec = voter.update(_make_vis(0.02, 0.02, 0.0, 0.0), 0.02, 0.02, 0, False, 0)
+        assert dec.intent == settings.NAV_INTENT_STRAIGHT
+        dec_noise = voter.update(_make_vis(-0.65, -0.70, -0.2, -0.45, n_dash=1), -0.65, -0.70, 0, False, 0)
+        assert dec_noise.intent == settings.NAV_INTENT_STRAIGHT
+
+        # 2. Consistent multi-frame RIGHT bend commits TURN_RIGHT
+        for _ in range(5):
+            dec_r = voter.update(_make_vis(0.45, 0.65, 0.05, 0.35), 0.45, 0.65, 0, False, 1)
+        assert dec_r.intent == settings.NAV_INTENT_TURN_RIGHT
+        assert dec_r.committed is True
+
+        # 3. Single noisy LEFT wheel command during committed TURN_RIGHT is strictly clamped (no abrupt flip!)
+        clamped = voter.apply_anti_reversal_clamp(12.0, dec_r, _make_vis(0.0, 0.0, 0.0, 0.0, n_dash=0))
+        assert clamped >= settings.NAV_COMMIT_MIN_RIGHT_WHEEL_PCT
+
+        # 4. Exits committed TURN_RIGHT cleanly ONLY after >= 4 consecutive aligned straight frames
+        for _ in range(settings.NAV_INTENT_EXIT_STRAIGHT_FRAMES):
+            dec_exit = voter.update(_make_vis(0.03, 0.02, 0.02, 0.01, n_dash=3), 0.03, 0.02, 0, False, 0)
+        assert dec_exit.intent == settings.NAV_INTENT_STRAIGHT
+        assert dec_exit.committed is False

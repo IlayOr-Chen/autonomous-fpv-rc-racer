@@ -1311,3 +1311,41 @@ class TestTeslaOverlayRenderer:
             for px, py in vis.tracking.dashed_points:
                 assert py < 452
                 assert abs(px - 320) < 40
+
+    def test_no_fake_dual_border_midpoint_in_empty_side_gap_and_3d_hud_nav_banner(self) -> None:
+        """Verify two side-by-side borders without center dashes never hallucinate a road and 3D HUD renders cleanly.
+
+        input: none
+        output: None
+        """
+        # Pink mat with TWO parallel solid borders both on the LEFT side (empty between-lane gap like 174929 f=195)
+        # and ZERO center dashes between them
+        frame = np.full((480, 640, 3), (144, 118, 212), dtype=np.uint8)
+        frame[:240, :] = (148, 155, 160)
+        cv2.line(frame, (30, 479), (120, 260), (15, 8, 27), 12)
+        cv2.line(frame, (190, 479), (245, 260), (15, 8, 27), 12)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.tracking.reconstructed_from_borders is False
+        assert len(vis.tracking.dashed_points) == 0
+
+        # Render 3D dash spheres + top-center navigation arrow across all 3 intent states without error
+        renderer = TeslaOverlayRenderer()
+        for intent, locked in (
+            (settings.NAV_INTENT_STRAIGHT, False),
+            (settings.NAV_INTENT_TURN_RIGHT, True),
+            (settings.NAV_INTENT_TURN_LEFT, True),
+        ):
+            out = renderer.render(
+                frame_bgr=frame,
+                vision=vis,
+                wheel_pct=50.0,
+                speed_pct=25.0,
+                nav_intent=intent,
+                nav_committed=locked,
+                nav_confidence=0.92,
+            )
+            assert out.shape == frame.shape
+            # Top-center banner region must be modified by the directional arrow HUD
+            assert not np.array_equal(out[10:70, 220:420], frame[10:70, 220:420])

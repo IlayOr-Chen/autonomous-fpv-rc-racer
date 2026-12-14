@@ -53,6 +53,9 @@ class ControlCommand:
     upcoming_turn_label: str = ""
     turn_memory_active: bool = False
     control_tier: str = settings.CONTROL_TIER_DASHED_TRACK
+    nav_intent: str = settings.NAV_INTENT_STRAIGHT
+    nav_committed: bool = False
+    nav_confidence: float = 1.0
 
 
 @dataclass

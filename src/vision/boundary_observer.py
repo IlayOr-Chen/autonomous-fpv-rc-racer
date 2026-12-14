@@ -358,6 +358,19 @@ class RoadBoundaryObserver:
             dy_up = max(1.0, near_y - far_y)
             slope_rad = math.atan2(far_x - near_x, dy_up)
 
+            # For diagonal/sweeping front borders where flank asymmetry is weak (e.g. pink foam extending
+            # beyond the border), resolve side strictly from geometric slope so '/' ALWAYS opens RIGHT (LEFT wall)
+            # and '\' ALWAYS opens LEFT (RIGHT wall) without flipping on 1px centroid drift!
+            if (
+                flank_asym < settings.BOUNDARY_FLANK_ASYMMETRY_MIN
+                and abs(slope_rad) >= settings.BOUNDARY_SLOPE_SIDE_MIN_RAD
+            ):
+                side = (
+                    settings.BOUNDARY_SIDE_LEFT
+                    if slope_rad > 0.0
+                    else settings.BOUNDARY_SIDE_RIGHT
+                )
+
             if not is_solid:
                 is_off_center_glare_frag = (
                     (
