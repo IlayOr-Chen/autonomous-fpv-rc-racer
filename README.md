@@ -242,7 +242,7 @@ autonomous-fpv-rc-racer/
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**239/239 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **66** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**242/242 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **66** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 *(Theoretical flat-out physics lower bound: `22.90 m / 2.40 m/s = 9.54 s/lap` = `6.29 laps/min`. Our F1 curvature-limited + kinematic-braking + friction-circle controller achieves **5.42–5.73 laps/min — up to 91.1% of flat-out physics — with `0` off-track violations** across every theme and speed preset!)*

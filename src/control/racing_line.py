@@ -314,6 +314,10 @@ class RacingLinePlanner:
             self._active_turn_dir != 0
             and (en * float(self._active_turn_dir)) < -settings.STRAIGHT_LATERAL_DEADBAND
         )
+        already_outside = (
+            self._active_turn_dir != 0
+            and (en * float(self._active_turn_dir)) >= settings.LIVE_WIDE_IN_ALREADY_OUTSIDE_ERR
+        )
 
         if self._phase == settings.RACING_LINE_PHASE_STRAIGHT:
             if (
@@ -360,7 +364,9 @@ class RacingLinePlanner:
             ) or is_live_rc
             if is_live_rc:
                 early_efar_scale = settings.RACING_LINE_EARLY_EFAR_ATTENUATION
-            if self._active_turn_dir != 0 and not already_inside and lane_scale > 0.0:
+            # F1 Wide-In: move toward the OUTSIDE (opposite side of upcoming turn) unless ALREADY
+            # hugging the outside edge; outer wall gate strictly enforces safe clearance from the border!
+            if self._active_turn_dir != 0 and not already_outside and lane_scale > 0.0:
                 raw_wide = -float(self._active_turn_dir) * wide_ratio * lane_scale
                 target_offset, outer_clamped = self._apply_outer_wall_gate(
                     desired_offset=raw_wide,

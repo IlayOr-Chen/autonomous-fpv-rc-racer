@@ -300,24 +300,29 @@ class RoadBoundaryObserver:
             rx0 = min(roi_w, bx + bw)
             rx1 = min(roi_w, bx + bw + probe_px)
             band_h = max(1, y1 - y0)
+            has_left_flank = lx1 > lx0
+            has_right_flank = rx1 > rx0
             left_road = (
                 float(np.count_nonzero(road_bool[y0:y1, lx0:lx1]))
                 / float(band_h * (lx1 - lx0))
-                if lx1 > lx0
+                if has_left_flank
                 else 0.0
             )
             right_road = (
                 float(np.count_nonzero(road_bool[y0:y1, rx0:rx1]))
                 / float(band_h * (rx1 - rx0))
-                if rx1 > rx0
+                if has_right_flank
                 else 0.0
             )
             cx = float(centroids[cid, 0])
-            flank_asym = abs(right_road - left_road)
+            # Only trust flank road asymmetry when BOTH left and right probe windows lie inside the frame;
+            # a wall touching the right edge (rx1==rx0 -> right_road=0) must never falsely invert its side!
+            flank_valid = has_left_flank and has_right_flank
+            flank_asym = abs(right_road - left_road) if flank_valid else 0.0
 
-            if (right_road - left_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
+            if flank_valid and (right_road - left_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
                 side = settings.BOUNDARY_SIDE_LEFT
-            elif (left_road - right_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
+            elif flank_valid and (left_road - right_road) >= settings.BOUNDARY_FLANK_ASYMMETRY_MIN:
                 side = settings.BOUNDARY_SIDE_RIGHT
             else:
                 side = (
@@ -371,10 +376,14 @@ class RoadBoundaryObserver:
             dy_up = max(1.0, near_y - far_y)
             slope_rad = math.atan2(far_x - near_x, dy_up)
 
-            # For diagonal/sweeping front borders where flank asymmetry is weak (e.g. pink foam extending
-            # beyond the border), resolve side strictly from geometric slope so '/' ALWAYS opens RIGHT (LEFT wall)
-            # and '\' ALWAYS opens LEFT (RIGHT wall) without flipping on 1px centroid drift!
-            if (
+            # For wide sweeping diagonal corner borders OR weak flank asymmetry, resolve side strictly
+            # from geometric slope so '/' ALWAYS opens RIGHT (LEFT wall) and '\' ALWAYS opens LEFT (RIGHT wall)
+            # without EVER flipping on centroid drift or edge-clipped bounding boxes!
+            is_sweeping_diagonal = (
+                w_ratio >= settings.BOUNDARY_SWEEPING_WIDTH_MIN_RATIO
+                and abs(slope_rad) >= settings.BOUNDARY_SLOPE_SIDE_MIN_RAD
+            )
+            if is_sweeping_diagonal or (
                 flank_asym < settings.BOUNDARY_FLANK_ASYMMETRY_MIN
                 and abs(slope_rad) >= settings.BOUNDARY_SLOPE_SIDE_MIN_RAD
             ):
@@ -436,19 +445,29 @@ class RoadBoundaryObserver:
 
             x_norm = max(-1.0, min(1.0, (near_x - cal_center_work) / half_roi_w))
 
+            # Reject impossible-side assignments (e.g. a border at x=-0.42 must never populate right_border_x_norm)
+            if side == settings.BOUNDARY_SIDE_RIGHT and x_norm < -settings.BOUNDARY_WRONG_SIDE_MAX_NORM:
+                if slope_rad >= 0.0:
+                    side = settings.BOUNDARY_SIDE_LEFT
+            elif side == settings.BOUNDARY_SIDE_LEFT and x_norm > settings.BOUNDARY_WRONG_SIDE_MAX_NORM:
+                if slope_rad <= 0.0:
+                    side = settings.BOUNDARY_SIDE_RIGHT
+
             if side == settings.BOUNDARY_SIDE_LEFT:
                 margin = max(0.0, min(1.0, -x_norm))
-                # Prefer genuine left-side borders (x_norm <= 0) closest to center; never let a right-side stroke overwrite one
-                if left_border_x_norm is None or (
-                    x_norm <= 0.0 and (left_border_x_norm > 0.0 or x_norm > left_border_x_norm)
+                # Prefer genuine left-side borders (x_norm <= wrong-side tolerance) closest to center
+                if x_norm <= settings.BOUNDARY_WRONG_SIDE_MAX_NORM and (
+                    left_border_x_norm is None
+                    or (x_norm <= 0.0 and (left_border_x_norm > 0.0 or x_norm > left_border_x_norm))
                 ):
                     left_border_x_norm = x_norm
                     left_border_points = full_pts
             elif side == settings.BOUNDARY_SIDE_RIGHT:
                 margin = max(0.0, min(1.0, x_norm))
-                # Prefer genuine right-side borders (x_norm >= 0) closest to center; never let a left-side stroke overwrite one
-                if right_border_x_norm is None or (
-                    x_norm >= 0.0 and (right_border_x_norm < 0.0 or x_norm < right_border_x_norm)
+                # Prefer genuine right-side borders (x_norm >= -wrong-side tolerance) closest to center
+                if x_norm >= -settings.BOUNDARY_WRONG_SIDE_MAX_NORM and (
+                    right_border_x_norm is None
+                    or (x_norm >= 0.0 and (right_border_x_norm < 0.0 or x_norm < right_border_x_norm))
                 ):
                     right_border_x_norm = x_norm
                     right_border_points = full_pts
@@ -479,14 +498,24 @@ class RoadBoundaryObserver:
                 ]
                 all_polylines.append(f_full_pts)
                 f_x_norm = max(-1.0, min(1.0, (f_near[0] - cal_center_work) / half_roi_w))
+                if f_side == settings.BOUNDARY_SIDE_RIGHT and f_x_norm < -settings.BOUNDARY_WRONG_SIDE_MAX_NORM:
+                    if f_slope >= 0.0:
+                        f_side = settings.BOUNDARY_SIDE_LEFT
+                elif f_side == settings.BOUNDARY_SIDE_LEFT and f_x_norm > settings.BOUNDARY_WRONG_SIDE_MAX_NORM:
+                    if f_slope <= 0.0:
+                        f_side = settings.BOUNDARY_SIDE_RIGHT
                 if f_side == settings.BOUNDARY_SIDE_LEFT:
                     f_margin = max(0.0, min(1.0, -f_x_norm))
-                    if left_border_x_norm is None or f_x_norm > left_border_x_norm:
+                    if f_x_norm <= settings.BOUNDARY_WRONG_SIDE_MAX_NORM and (
+                        left_border_x_norm is None or f_x_norm > left_border_x_norm
+                    ):
                         left_border_x_norm = f_x_norm
                         left_border_points = f_full_pts
                 elif f_side == settings.BOUNDARY_SIDE_RIGHT:
                     f_margin = max(0.0, min(1.0, f_x_norm))
-                    if right_border_x_norm is None or f_x_norm < right_border_x_norm:
+                    if f_x_norm >= -settings.BOUNDARY_WRONG_SIDE_MAX_NORM and (
+                        right_border_x_norm is None or f_x_norm < right_border_x_norm
+                    ):
                         right_border_x_norm = f_x_norm
                         right_border_points = f_full_pts
                 else:
@@ -553,6 +582,27 @@ class RoadBoundaryObserver:
                 left_border_points = []
 
         margin, side, x_norm, slope_rad, _ = best_candidate
+
+        # Pixel-verified open-corridor reconciliation: when only a single sweeping outer corner wall
+        # is visible and the drivable road mask unambiguously shows open road on one side (open_bias),
+        # ensure side NEVER contradicts the open corridor (blocks 100% -> 0% off-mat flips on sweeping walls!).
+        single_wall_only = (left_border_x_norm is None) != (right_border_x_norm is None)
+        if single_wall_only and abs(open_bias) >= settings.BOUNDARY_OPEN_BIAS_RECONCILE_MIN:
+            if open_bias > 0.0 and side == settings.BOUNDARY_SIDE_RIGHT:
+                side = settings.BOUNDARY_SIDE_LEFT
+                if right_border_x_norm is not None:
+                    left_border_x_norm = min(0.0, right_border_x_norm)
+                    left_border_points = right_border_points
+                    right_border_x_norm = None
+                    right_border_points = []
+            elif open_bias < 0.0 and side == settings.BOUNDARY_SIDE_LEFT:
+                side = settings.BOUNDARY_SIDE_RIGHT
+                if left_border_x_norm is not None:
+                    right_border_x_norm = max(0.0, left_border_x_norm)
+                    right_border_points = left_border_points
+                    left_border_x_norm = None
+                    left_border_points = []
+
         return RoadBoundaryObservation(
             boundary_visible=True,
             boundary_side=side,

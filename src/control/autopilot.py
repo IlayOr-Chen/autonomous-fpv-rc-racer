@@ -98,6 +98,11 @@ class AutopilotController:
         self._in_straight_lock: bool = False
         self._apex_hug_offset: float = 0.0
         self._smooth_output_wheel: float = settings.WHEEL_PERCENT_CENTER
+        self._live_lock_dir: int = 0
+        self._live_lock_straight_streak: int = 0
+        self._live_lock_opposite_streak: int = 0
+        self._live_lock_inner_breach_streak: int = 0
+        self._live_lock_blind_frames: int = 0
 
     @property
     def mode(self) -> str:
@@ -374,6 +379,11 @@ class AutopilotController:
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
         self._smooth_output_wheel = settings.WHEEL_PERCENT_CENTER
+        self._live_lock_dir = 0
+        self._live_lock_straight_streak = 0
+        self._live_lock_opposite_streak = 0
+        self._live_lock_inner_breach_streak = 0
+        self._live_lock_blind_frames = 0
 
     def toggle_auto_manual(self) -> str:
         """Toggle instantly between AUTONOMOUS and MANUAL control modes.
@@ -441,6 +451,11 @@ class AutopilotController:
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
         self._smooth_output_wheel = settings.WHEEL_PERCENT_CENTER
+        self._live_lock_dir = 0
+        self._live_lock_straight_streak = 0
+        self._live_lock_opposite_streak = 0
+        self._live_lock_inner_breach_streak = 0
+        self._live_lock_blind_frames = 0
 
     def clear_emergency_stop(self, resume_mode: str = settings.MODE_MANUAL) -> None:
         """Release emergency stop latch and enter the requested operating mode.
@@ -495,6 +510,11 @@ class AutopilotController:
         self._straight_outlier_streak = 0
         self._in_straight_lock = False
         self._smooth_output_wheel = settings.WHEEL_PERCENT_CENTER
+        self._live_lock_dir = 0
+        self._live_lock_straight_streak = 0
+        self._live_lock_opposite_streak = 0
+        self._live_lock_inner_breach_streak = 0
+        self._live_lock_blind_frames = 0
 
     def compute_command(
         self,
@@ -997,10 +1017,22 @@ class AutopilotController:
             effective_lane_side = float(tm_decision.active_direction)
 
         # Full 100% steering lock inside sharp corners & chained back-to-back turns on live RC hardware:
-        # progressive ramp on turn approach -> break cleanly to 100% / 0% lock until turn(s) finish!
+        # F1 Out-In-Out sequence: allow APPROACH_OUTSIDE wide-in setup before turn-in, then snap to
+        # 100% / 0% full lock and HOLD continuously until >= 2 dashed lines confirm a straight exit (or S-curve)!
         hairpin_full_lock_active = False
+        live_wide_in_setup = (
+            self._is_live_rc_source
+            and self._live_lock_dir == 0
+            and racing_plan.phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+            and abs(comp_near_slope) < settings.LIVE_WIDE_IN_MAX_APPROACH_NEAR_SLOPE_RAD
+            and abs(comp_far_err) < settings.LIVE_FULL_LOCK_ENTRY_FAR_ERR
+            and abs(curv) < settings.SHARP_HAIRPIN_FULL_LOCK_CURVATURE
+            and not front_wall_close
+            and not boundary_turn_active
+        )
         live_sharp_committed = (
             self._is_live_rc_source
+            and not live_wide_in_setup
             and (nav_decision.committed or self._committed_turn_dir != 0)
             and (
                 abs(comp_near_slope) >= settings.LIVE_FULL_LOCK_ENTRY_SLOPE_RAD
@@ -1010,6 +1042,7 @@ class AutopilotController:
         )
         if (
             self._is_live_rc_source
+            and not live_wide_in_setup
             and not boundary_turn_active
             and not in_straight_dropout_grace
             and not corridor_centered
@@ -1028,10 +1061,14 @@ class AutopilotController:
             if hairpin_dir != 0:
                 left_b = vision.boundary.left_border_x_norm
                 right_b = vision.boundary.right_border_x_norm
-                both_ordered = left_b is not None and right_b is not None and left_b < right_b
+                both_ordered = (
+                    left_b is not None
+                    and right_b is not None
+                    and left_b < 0.0 < right_b
+                )
                 inner_too_close = both_ordered and vision.boundary_visible and (
-                    (hairpin_dir > 0 and right_b is not None and right_b < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
-                    or (hairpin_dir < 0 and left_b is not None and (-left_b) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
+                    (hairpin_dir > 0 and right_b < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
+                    or (hairpin_dir < 0 and (-left_b) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
                 )
                 inside_overshot = (vision.e_near * float(hairpin_dir)) <= -settings.CORNER_INSIDE_SAFE_EN_MAX
                 if not inner_too_close and not inside_overshot:
@@ -1042,6 +1079,31 @@ class AutopilotController:
                     )
                     raw_speed_pct = min(raw_speed_pct, self._profile.real_max_safe_corner_speed_pct)
                     hairpin_full_lock_active = True
+
+        # Continuous Live-RC Full-Lock Hold across back-to-back corners: once locked into a turn, NEVER drop
+        # back to 50% or counter-steer mid-arc until >= 2 dashed lines confirm straight exit (or S-curve)!
+        if self._is_live_rc_source and not in_recovery_now and not is_off_track:
+            raw_wheel_pct, raw_speed_pct, live_lock_holding = self._update_live_full_lock_hold(
+                vision=vision,
+                num_dashes=num_dashes,
+                comp_near_slope=comp_near_slope,
+                comp_far_slope=comp_far_slope,
+                comp_far_err=comp_far_err,
+                hairpin_full_lock_active=hairpin_full_lock_active,
+                boundary_turn_active=boundary_turn_active,
+                corridor_centered=corridor_centered,
+                tier2_dir=tier2_dir,
+                nav_decision=nav_decision,
+                raw_wheel_pct=raw_wheel_pct,
+                raw_speed_pct=raw_speed_pct,
+            )
+            if live_lock_holding:
+                hairpin_full_lock_active = True
+        else:
+            self._live_lock_dir = 0
+            self._live_lock_straight_streak = 0
+            self._live_lock_opposite_streak = 0
+            self._live_lock_blind_frames = 0
 
         # Tier 1 Straight-Line Anti-Drift Lock + 2-frame outlier confirmation (zero lag on turns)
         holding_turn = commit_holding or tm_decision.executing or boundary_turn_active or hairpin_full_lock_active
@@ -1540,6 +1602,7 @@ class AutopilotController:
         )
         # Single-wall anti-breach guard: if zero near dashes are visible and an unambiguous close single outer
         # wall directly blocks the car, never let a stale opposite turn lock steer straight through that wall!
+        open_bias = vision.open_corridor_bias
         single_left_wall_close = (
             not vision.near_dashed_valid
             and vision.boundary_visible
@@ -1549,6 +1612,7 @@ class AutopilotController:
                 vision.boundary_side == settings.BOUNDARY_SIDE_LEFT
                 or left_x <= 0.0
             )
+            and open_bias >= -settings.BOUNDARY_OPEN_BIAS_RECONCILE_MIN
             and (
                 front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
                 or vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
@@ -1563,6 +1627,7 @@ class AutopilotController:
                 vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT
                 or right_x >= 0.0
             )
+            and open_bias <= settings.BOUNDARY_OPEN_BIAS_RECONCILE_MIN
             and (
                 front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
                 or vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
@@ -1612,16 +1677,18 @@ class AutopilotController:
         # to prove geometrically which border is the genuine inner wall (never mis-trigger on a lone
         # border when only one wall is visible, such as a sweeping outer wall or recovery from the outer edge).
         both_borders_ordered = (
-            left_x is not None and right_x is not None and left_x < right_x
+            left_x is not None and right_x is not None and left_x < 0.0 < right_x
         )
         right_inner_critical = (
             both_borders_ordered
             and right_x is not None
+            and right_x > 0.0
             and right_x < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
         )
         left_inner_critical = (
             both_borders_ordered
             and left_x is not None
+            and left_x < 0.0
             and (-left_x) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN
         )
         inner_wall_critical = (
@@ -2052,14 +2119,188 @@ class AutopilotController:
             left_x = None
         if right_x is not None and not math.isfinite(float(right_x)):
             right_x = None
-        both_ordered = left_x is not None and right_x is not None and left_x < right_x
-        if turn_dir > 0 and right_x is not None:
+        both_ordered = left_x is not None and right_x is not None and left_x < 0.0 < right_x
+        if turn_dir > 0 and right_x is not None and right_x > 0.0:
             if both_ordered or vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT:
                 return max(0.0, float(right_x))
-        elif turn_dir < 0 and left_x is not None:
+        elif turn_dir < 0 and left_x is not None and left_x < 0.0:
             if both_ordered or vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
                 return max(0.0, float(-left_x))
         return None
+
+    def _update_live_full_lock_hold(
+        self,
+        vision: VisionResult,
+        num_dashes: int,
+        comp_near_slope: float,
+        comp_far_slope: float,
+        comp_far_err: float,
+        hairpin_full_lock_active: bool,
+        boundary_turn_active: bool,
+        corridor_centered: bool,
+        tier2_dir: int,
+        nav_decision: NavigationIntentDecision,
+        raw_wheel_pct: float,
+        raw_speed_pct: float,
+    ) -> Tuple[float, float, bool]:
+        """Hold continuous 100%/0% full lock on Live RC turns until >= 2 dashed lines confirm straight exit or opposite S-curve.
+
+        input: vision (VisionResult), num_dashes (int), comp_near_slope (float), comp_far_slope (float), comp_far_err (float), hairpin_full_lock_active (bool), boundary_turn_active (bool), corridor_centered (bool), tier2_dir (int), nav_decision (NavigationIntentDecision), raw_wheel_pct (float), raw_speed_pct (float)
+        output: tuple of (wheel_pct, speed_pct, lock_holding_active)
+        """
+        # 1. Check whether a new live full-lock turn should latch right now
+        if self._live_lock_dir == 0:
+            if hairpin_full_lock_active:
+                new_dir = 1 if raw_wheel_pct > settings.WHEEL_PERCENT_CENTER else (
+                    -1 if raw_wheel_pct < settings.WHEEL_PERCENT_CENTER else 0
+                )
+                if new_dir != 0:
+                    self._live_lock_dir = new_dir
+                    self._live_lock_straight_streak = 0
+                    self._live_lock_opposite_streak = 0
+                    self._live_lock_blind_frames = 0
+                    return (raw_wheel_pct, raw_speed_pct, True)
+            elif boundary_turn_active and not corridor_centered and tier2_dir != 0:
+                if (
+                    raw_wheel_pct >= settings.WHEEL_PERCENT_MAX - settings.EPSILON_SAFE_DIV
+                    or raw_wheel_pct <= settings.WHEEL_PERCENT_MIN + settings.EPSILON_SAFE_DIV
+                ):
+                    self._live_lock_dir = tier2_dir
+                    self._live_lock_straight_streak = 0
+                    self._live_lock_opposite_streak = 0
+                    self._live_lock_blind_frames = 0
+                    return (raw_wheel_pct, raw_speed_pct, True)
+            return (raw_wheel_pct, raw_speed_pct, False)
+
+        # 2. Active full-lock hold: evaluate ONLY verified exit conditions (wall override, straight exit, S-curve flip, inner wall, blind timeout)
+        lock_dir = self._live_lock_dir
+        has_verified_dashes = vision.near_dashed_valid and num_dashes >= settings.MIN_POINTS_FOR_SLOPE
+
+        # Immediate handoff if verified single close outer wall explicitly overrode stale lock direction
+        if (
+            boundary_turn_active
+            and not corridor_centered
+            and not vision.near_dashed_valid
+            and tier2_dir == -lock_dir
+        ):
+            self._live_lock_dir = tier2_dir
+            self._live_lock_straight_streak = 0
+            self._live_lock_opposite_streak = 0
+            self._live_lock_inner_breach_streak = 0
+            self._live_lock_blind_frames = 0
+            return (raw_wheel_pct, raw_speed_pct, True)
+
+        if has_verified_dashes:
+            self._live_lock_blind_frames = 0
+        else:
+            self._live_lock_blind_frames += 1
+
+        # Genuine inner-wall critical breach (strictly requiring left_x < 0 < right_x on true sides,
+        # confirmed for 2 consecutive frames, AND not contradicted by near dashes far on the turn side!)
+        left_b = vision.boundary.left_border_x_norm
+        right_b = vision.boundary.right_border_x_norm
+        both_strict = (
+            vision.boundary_visible
+            and left_b is not None
+            and right_b is not None
+            and left_b < 0.0 < right_b
+            and vision.front_wall_distance_norm > settings.FRONT_WALL_FULL_LOCK_DIST_NORM
+        )
+        near_dash_proves_room = (vision.e_near * float(lock_dir)) > settings.LIVE_LOCK_INNER_BREACH_MAX_SAME_SIDE_EN
+        inner_wall_breach_now = (
+            both_strict
+            and not near_dash_proves_room
+            and (
+                (lock_dir > 0 and right_b < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
+                or (lock_dir < 0 and (-left_b) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
+            )
+        )
+        if inner_wall_breach_now:
+            self._live_lock_inner_breach_streak += 1
+            if self._live_lock_inner_breach_streak >= settings.LIVE_LOCK_INNER_BREACH_CONFIRM_FRAMES:
+                self._live_lock_dir = 0
+                self._live_lock_straight_streak = 0
+                self._live_lock_opposite_streak = 0
+                self._live_lock_inner_breach_streak = 0
+                self._live_lock_blind_frames = 0
+                return (raw_wheel_pct, raw_speed_pct, False)
+        else:
+            self._live_lock_inner_breach_streak = 0
+
+        # Verified opposite S-curve turn (>= 2 real dashes curving strongly in opposite direction,
+        # OR multi-frame NavigationIntentVoter committed to the opposite direction!)
+        opp_dir = -lock_dir
+        opp_turn_now = (
+            (nav_decision.committed and nav_decision.direction == opp_dir)
+            or (
+                has_verified_dashes
+                and (
+                    (
+                        (comp_far_slope * float(opp_dir)) >= settings.S_CURVE_OPPOSITE_FAR_SLOPE_RAD
+                        and (comp_far_err * float(opp_dir)) >= settings.S_CURVE_OPPOSITE_FAR_ERR
+                    )
+                    or (comp_far_err * float(opp_dir)) >= settings.LIVE_LOCK_OPPOSITE_FAR_ERR_STRONG
+                )
+            )
+        )
+        if opp_turn_now:
+            self._live_lock_opposite_streak += 1
+            self._live_lock_straight_streak = 0
+            if self._live_lock_opposite_streak >= settings.LIVE_LOCK_OPPOSITE_CONFIRM_FRAMES:
+                self._live_lock_dir = opp_dir
+                self._live_lock_opposite_streak = 0
+                self._live_lock_inner_breach_streak = 0
+                flipped_wheel = (
+                    settings.WHEEL_PERCENT_MAX
+                    if opp_dir > 0
+                    else settings.WHEEL_PERCENT_MIN
+                )
+                return (
+                    flipped_wheel,
+                    min(raw_speed_pct, self._profile.real_max_safe_corner_speed_pct),
+                    True,
+                )
+        else:
+            self._live_lock_opposite_streak = 0
+
+        # Verified straight exit ONLY when >= 2 real dashes confirm near + far straight alignment for 3 consecutive frames
+        # (Use actual measured camera slopes/e_far so 170ms full-lock forward projection cannot mask a genuine straight exit!)
+        raw_ns = abs(float(vision.slope.near_slope)) if math.isfinite(vision.slope.near_slope) else 1.0
+        raw_fs = abs(float(vision.slope.far_slope)) if math.isfinite(vision.slope.far_slope) else 1.0
+        raw_ef = abs(float(vision.e_far)) if math.isfinite(vision.e_far) else 1.0
+        straight_exit_now = (
+            has_verified_dashes
+            and raw_ns <= settings.LIVE_LOCK_EXIT_MAX_NEAR_SLOPE_RAD
+            and raw_fs <= settings.LIVE_LOCK_EXIT_MAX_FAR_SLOPE_RAD
+            and raw_ef <= settings.LIVE_LOCK_EXIT_MAX_FAR_ERR
+        )
+        if straight_exit_now:
+            self._live_lock_straight_streak += 1
+            if self._live_lock_straight_streak >= settings.LIVE_LOCK_EXIT_STRAIGHT_FRAMES:
+                self._live_lock_dir = 0
+                self._live_lock_straight_streak = 0
+                self._live_lock_opposite_streak = 0
+                self._live_lock_blind_frames = 0
+                return (raw_wheel_pct, raw_speed_pct, False)
+        else:
+            self._live_lock_straight_streak = 0
+
+        # Blind timeout fallback so prolonged off-mat loss can transition cleanly into K-turn recovery
+        if self._live_lock_blind_frames >= settings.LIVE_LOCK_MAX_BLIND_HOLD_FRAMES:
+            self._live_lock_dir = 0
+            self._live_lock_straight_streak = 0
+            self._live_lock_opposite_streak = 0
+            self._live_lock_blind_frames = 0
+            return (raw_wheel_pct, raw_speed_pct, False)
+
+        # Hold continuous 100.0% / 0.0% full lock at grip-safe cornering speed!
+        held_wheel = (
+            settings.WHEEL_PERCENT_MAX
+            if lock_dir > 0
+            else settings.WHEEL_PERCENT_MIN
+        )
+        held_speed = min(raw_speed_pct, self._profile.real_max_safe_corner_speed_pct)
+        return (held_wheel, held_speed, True)
 
     @staticmethod
     def apply_to_car(car: CarInterface, command: ControlCommand) -> None:

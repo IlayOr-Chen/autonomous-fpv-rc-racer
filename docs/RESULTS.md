@@ -11,7 +11,7 @@
 
 We designed, implemented, calibrated, and verified an end-to-end real-time autonomous driving framework for a mini WiFi FPV RC car with **zero human in the loop**. The unified architecture drives identically across **three sources** — the physical WiFi RC car (RTSP + 16-byte UDP @ 20 Hz with XOR checksum & 10x stop safety), **recorded classroom FPV videos (`data/4.mp4`–`8.mp4`)**, and our **interactive multi-theme FPV racing simulator** — all controlled from a futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard**.
 
-Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **239/239 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all **66** Python source/test files.
+Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **242/242 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all **66** Python source/test files.
 
 ---
 
@@ -26,7 +26,7 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 | **REQ 5** | Measured Real/Sim `ChassisKinematicsProfile` + F1 Vehicle Dynamics ($v_{\max}(\kappa)$, Kinematic Braking, Friction Circle) + Corner-Type `RacingLinePlanner` (V-Line / U-Line / S-Curve Sacrifice), K-Turn Recovery & `SAFE_STOP` | `scripts/verify_sim_laps.py`: **7/7 races with `0` off-track** — **5 laps/60s** across ALL 3 themes Default (`10.97–11.07 s` [`5.42–5.47 LPM`], `0.106–0.109 m` CTE) & Turbo 100% (`10.47–10.57 s` [`5.68–5.73 LPM`], `0.107–0.112 m` CTE), **3 laps/60s Sim-to-Real `170 ms + Noise` (`17.03 s` [`3.52 LPM`], `0.116 m` CTE)** + **PASS** off-track recovery | **100% Complete** |
 | **REQ 6** | 640px Colored-Mat `(H,S,V)` Isolation, Purple-LED Guard, Border-Fragment Rejection, Anti-Hallucination Gate, 3D Dash Spheres & Top Nav Arrow | `8.67 ms` (`115.4 FPS`) across `2,136` frames of `183409` (`0` unwanted lock flips, `29` brisk reverse frames); `4.16–5.98 ms` on `174929`/`175124`; `5.6–9.1 ms` across all 8 `PinkR.jpeg` FPV crops (`0` Camel Sign / `4מ` locks); `154419` dual borders `90.4%`, near dash `95.1%`, `0.0%` low-conf | **100% Complete** |
 | **REQ 7** | Field Calibration Wizard (`scripts/track_setup.py --horizon`, `--hardware`, `--stopwatch`) & Benchmark (`docs/BENCHMARK.md`) | Separated `sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`; calibrated `real_car_latency_ms=170.0 ms` (`168ms` p50 / `196ms` p95), `MAX_FRESH_FRAME_AGE_MS=150.0 ms`, `yuv420p` low-copy pipe, `4.0 cm` wheelbase, `3.0 cm` cam height, `10.0 cm` lane width, `28/32 cm` turn diameters (`17.8°`), `0.27 m/s` @ 30%, `trim=-8`, `64/115` right lock, `0x85/0xA6/0x7B` floors | **100% Complete** |
-| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**239 passed, 0 failed**) | **100% Complete** |
+| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**242 passed, 0 failed**) | **100% Complete** |
 | **REQ 9** | Synchronized Race Recorder (`src/recorder/`) | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and exact `time,frame,wheel,speed` CSV | **100% Complete** |
 | **REQ 10** | Process-Isolated `IsolatedStreamGrabber`, Decoupled GUI, `< 1 ms` Manual UDP & E-Stop | `main.py` + `src/gui/` + `0.058 ms` manual UDP dispatch, Windows auto-repeat filter, `WASD`/`M`/`SPACE`/`ESC` hotkeys + 10x UDP stop | **100% Complete** |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Final quantitative metrics, lessons learned & roadmap | **100% Complete** |
@@ -47,7 +47,7 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 - **Measured Car Physics, Wide-Line Hairpin Override, `yuv420p` Pipe & Scan-Code Manual Control**: `4.0 cm` wheelbase, `3.0 cm` lens height, `10.0 cm` avg lane width, `0.27 m/s` @ 30%, `17.8°` max steer (`13–14 cm` min turn radius -> sub-radius `~11.5 cm` hairpins automatically take a wider outside-in arc bounded away from the outer wall), `real_car_latency_ms = 170.0 ms`, `MAX_FRESH_FRAME_AGE_MS = 150.0 ms`, separated `real_roi_top_ratio = 0.50` / `sim_roi_top_ratio = 0.52`, half-bandwidth `yuv420p` `readinto()` FFmpeg pipe, and Hebrew-safe Windows scan-code `W/A/S/D` manual driving + `focusOutEvent` safe stop.
 
 ### 3.3 Software Engineering & Quality Metrics
-- **Automated Test Suite**: **239 passed, 0 failed, 0 errors** across **11 test modules** (`tests/`).
+- **Automated Test Suite**: **242 passed, 0 failed, 0 errors** across **11 test modules** (`tests/`).
 - **Code Quality**: **66 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
 
 ---

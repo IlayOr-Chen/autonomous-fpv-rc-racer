@@ -879,3 +879,157 @@ class TestF1RacingLineCorneringAndSafety:
         assert (60.0 / best_lap_sec) >= 5.0
         assert snap.state.off_track_violations == 0
         assert min_wall_clearance_m > 0.08
+
+    def test_18_sweeping_diagonal_wall_never_mislabels_side_or_creates_negative_right_border(
+        self,
+    ) -> None:
+        """Verify sweeping '/' left outer corner border touching right frame edge never flips to Wall: RIGHT.
+
+        input: self
+        output: None
+        """
+        import cv2
+        from src.vision.boundary_observer import RoadBoundaryObserver
+        from src.vision.preprocessor import PreprocessOutput
+
+        roi_h, roi_w = 180, 320
+        road_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+        marking_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+
+        # Paint open pink road below/right of a sweeping '/' left outer wall that touches right frame edge
+        pts_road = np.array(
+            [[0, roi_h - 1], [15, roi_h - 25], [roi_w - 1, 25], [roi_w - 1, roi_h - 1]],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(road_mask, [pts_road], 255)
+        cv2.line(marking_mask, (15, roi_h - 25), (roi_w - 1, 25), 255, thickness=8)
+
+        pre = PreprocessOutput(
+            roi_y_start=180,
+            roi_y_end=360,
+            roi_gray=np.full((roi_h, roi_w), 180, dtype=np.uint8),
+            roi_clahe=np.full((roi_h, roi_w), 180, dtype=np.uint8),
+            road_mask=road_mask,
+            marking_mask=marking_mask,
+            edge_mask=marking_mask,
+            border_marking_mask=marking_mask,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            road_luminance=180.0,
+            scale_x=2.0,
+            scale_y=1.0,
+        )
+        obs = RoadBoundaryObserver.observe(pre=pre, frame_width=640)
+        assert obs.boundary_visible is True
+        assert obs.boundary_side == settings.BOUNDARY_SIDE_LEFT
+        assert obs.open_corridor_bias > 0.0
+        assert (
+            obs.right_border_x_norm is None
+            or obs.right_border_x_norm >= -settings.BOUNDARY_WRONG_SIDE_MAX_NORM
+        )
+
+    def test_19_live_rc_wide_in_before_right_and_left_turns_even_when_inside_center(
+        self,
+    ) -> None:
+        """Verify Live RC APPROACH_OUTSIDE shifts to the OPPOSITE side of the turn even from slightly inside centerline.
+
+        input: self
+        output: None
+        """
+        planner = RacingLinePlanner()
+        # Approaching a LEFT turn (-1) while slightly left of dash center (eN = +0.25) -> MUST shift RIGHT (+offset)!
+        for _ in range(4):
+            plan_left = planner.update(
+                near_slope=-0.12,
+                far_slope=-0.62,
+                curvature=-0.55,
+                near_error=0.25,
+                far_error=-0.50,
+                boundary_visible=True,
+                left_border_x_norm=-0.80,
+                right_border_x_norm=0.88,
+                lane_width_m=0.11,
+                is_live_rc=True,
+            )
+        assert plan_left.phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+        assert plan_left.lateral_offset > 0.05
+
+        # Mirrored: approaching a RIGHT turn (+1) while slightly right of center (eN = -0.25) -> MUST shift LEFT (-offset)!
+        planner.reset()
+        for _ in range(4):
+            plan_right = planner.update(
+                near_slope=0.12,
+                far_slope=0.62,
+                curvature=0.55,
+                near_error=-0.25,
+                far_error=0.50,
+                boundary_visible=True,
+                left_border_x_norm=-0.88,
+                right_border_x_norm=0.80,
+                lane_width_m=0.11,
+                is_live_rc=True,
+            )
+        assert plan_right.phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+        assert plan_right.lateral_offset < -0.05
+
+    def test_20_live_rc_continuous_full_lock_hold_through_chained_turns_until_verified_straight(
+        self,
+    ) -> None:
+        """Verify Live RC holds continuous 100%/0% full lock across chained turns and noisy frames until 3 verified straight frames.
+
+        input: self
+        output: None
+        """
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+
+        # 1. Enter sharp RIGHT hairpin -> snaps to 100.0% full lock
+        turn_vis = _make_vision(
+            near_slope=0.45,
+            far_slope=0.85,
+            curvature=0.82,
+            e_near=0.10,
+            e_far=0.72,
+            bend_metric=0.75,
+            left_border_x_norm=-0.85,
+            right_border_x_norm=0.85,
+            lane_width_m=0.11,
+        )
+        for _ in range(4):
+            cmd = auto.compute_command(turn_vis, dt=settings.SIM_DT_SEC)
+        assert cmd.wheel_pct >= 99.0
+
+        # 2. Mid-turn dip (eN=-0.45 inside, eF dips to +0.05, plus 1-frame noisy right border glitch R=0.20)
+        #    MUST HOLD 100.0% continuously without relaxing to 50% or flipping left!
+        dip_vis = _make_vision(
+            near_slope=0.30,
+            far_slope=0.35,
+            curvature=0.35,
+            e_near=-0.45,
+            e_far=0.05,
+            bend_metric=0.40,
+            left_border_x_norm=-0.90,
+            right_border_x_norm=0.20,
+            lane_width_m=0.11,
+        )
+        cmd_dip = auto.compute_command(dip_vis, dt=settings.SIM_DT_SEC)
+        assert cmd_dip.wheel_pct >= 99.0
+
+        # 3. Single straight frame must NOT prematurely break lock
+        straight_vis = _make_vision(
+            near_slope=0.02,
+            far_slope=0.03,
+            curvature=0.02,
+            e_near=0.0,
+            e_far=0.02,
+            bend_metric=0.02,
+            left_border_x_norm=-0.85,
+            right_border_x_norm=0.85,
+            lane_width_m=0.11,
+        )
+        cmd_str1 = auto.compute_command(straight_vis, dt=settings.SIM_DT_SEC)
+        assert cmd_str1.wheel_pct >= 95.0
+
+        # 4. Sustained verified straight (>= 2 dashes straight for consecutive frames) cleanly releases lock to ~50%
+        for _ in range(settings.LIVE_LOCK_EXIT_STRAIGHT_FRAMES + 6):
+            cmd_exit = auto.compute_command(straight_vis, dt=settings.SIM_DT_SEC)
+        assert 40.0 <= cmd_exit.wheel_pct <= 60.0
