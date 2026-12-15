@@ -425,6 +425,19 @@ class TeslaOverlayRenderer:
             )
 
     @staticmethod
+    def _compute_hud_scale(width: int, height: int) -> float:
+        """Compute proportional HUD scale factor normalized to 1280x720 reference resolution.
+
+        input: width (int), height (int) frame dimensions in pixels
+        output: clamped HUD scale float in [HUD_SCALE_MIN, HUD_SCALE_MAX]
+        """
+        raw = min(
+            float(width) / settings.HUD_REF_WIDTH_PX,
+            float(height) / settings.HUD_REF_HEIGHT_PX,
+        )
+        return max(settings.HUD_SCALE_MIN, min(settings.HUD_SCALE_MAX, raw))
+
+    @staticmethod
     def _draw_top_navigation_arrow(
         canvas: np.ndarray,
         nav_intent: str,
@@ -432,19 +445,32 @@ class TeslaOverlayRenderer:
         nav_confidence: float,
         upcoming_turn_label: str,
     ) -> None:
-        """Draw a bold game-style top-center directional arrow banner (STRAIGHT / TURN RIGHT / TURN LEFT).
+        """Draw a bold game-style top-center directional arrow banner scaled cleanly to frame resolution.
 
         input: canvas (np.ndarray), nav_intent (str), nav_committed (bool), nav_confidence (float), upcoming_turn_label (str)
         output: None
         """
         h, w = canvas.shape[:2]
-        bw = min(
-            settings.NAV_BANNER_WIDTH_PX,
-            max(settings.NAV_BANNER_MIN_WIDTH_PX, w // settings.NAV_BANNER_WIDTH_DIVISOR),
+        scale = max(
+            settings.NAV_BANNER_SCALE_MIN,
+            TeslaOverlayRenderer._compute_hud_scale(w, h),
         )
-        bh = settings.NAV_BANNER_HEIGHT_PX
+        bw = max(
+            settings.NAV_BANNER_MIN_WIDTH_PX,
+            min(
+                int(round(settings.NAV_BANNER_WIDTH_PX * scale)),
+                w // settings.NAV_BANNER_WIDTH_DIVISOR,
+            ),
+        )
+        bh = max(
+            settings.NAV_BANNER_MIN_RENDER_DIM_PX + settings.NAV_BANNER_MIN_HEIGHT_EXTRA_PX,
+            int(round(settings.NAV_BANNER_HEIGHT_PX * scale)),
+        )
         x0 = max(0, (w - bw) // 2)
-        y0 = settings.NAV_BANNER_TOP_Y_PX
+        y0 = max(
+            settings.NAV_BANNER_MIN_TOP_Y_PX,
+            int(round(settings.NAV_BANNER_TOP_Y_PX * scale)),
+        )
         x1 = min(w, x0 + bw)
         y1 = min(h, y0 + bh)
         min_dim = settings.NAV_BANNER_MIN_RENDER_DIM_PX
@@ -471,15 +497,26 @@ class TeslaOverlayRenderer:
             0.0,
             dst=roi,
         )
-        cv2.rectangle(canvas, (x0, y0), (x1, y1), accent, 2, cv2.LINE_AA)
+        border_thick = 1 if scale < settings.NAV_BANNER_BORDER_THICK_SCALE_THRESH else 2
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), accent, border_thick, cv2.LINE_AA)
 
         # Draw crisp vector directional arrow icon on the left side of the banner
-        acx = x0 + settings.NAV_BANNER_ARROW_SIZE_PX + settings.NAV_BANNER_ARROW_PAD_X_PX
+        sz = max(
+            settings.NAV_BANNER_MIN_ARROW_SIZE_PX,
+            int(round(settings.NAV_BANNER_ARROW_SIZE_PX * scale)),
+        )
+        pad_x = max(
+            settings.NAV_BANNER_MIN_ARROW_PAD_X_PX,
+            int(round(settings.NAV_BANNER_ARROW_PAD_X_PX * scale)),
+        )
+        acx = x0 + sz + pad_x
         acy = y0 + (bh // 2)
-        sz = settings.NAV_BANNER_ARROW_SIZE_PX
-        arrow_t = settings.NAV_BANNER_ARROW_THICKNESS_PX
-        stem_dx = sz // settings.NAV_BANNER_TURN_STEM_DIV_X
-        elbow_dy = sz // settings.NAV_BANNER_TURN_ELBOW_DIV_Y
+        arrow_t = max(
+            settings.NAV_BANNER_MIN_ARROW_THICK_PX,
+            int(round(settings.NAV_BANNER_ARROW_THICKNESS_PX * scale)),
+        )
+        stem_dx = max(2, sz // settings.NAV_BANNER_TURN_STEM_DIV_X)
+        elbow_dy = max(2, sz // settings.NAV_BANNER_TURN_ELBOW_DIV_Y)
         if nav_intent == settings.NAV_INTENT_STRAIGHT:
             cv2.arrowedLine(
                 canvas,
@@ -513,32 +550,57 @@ class TeslaOverlayRenderer:
                 tipLength=settings.NAV_BANNER_ARROW_TIP_TURN,
             )
 
-        tx = acx + sz // 2 + settings.NAV_BANNER_TEXT_GAP_X_PX
+        tx = acx + sz // 2 + max(
+            settings.NAV_BANNER_MIN_TEXT_GAP_X_PX,
+            int(round(settings.NAV_BANNER_TEXT_GAP_X_PX * scale)),
+        )
+        title_thick = 1 if scale < settings.NAV_BANNER_TITLE_THICK_SCALE_THRESH else 2
         cv2.putText(
             canvas,
             title,
-            (tx, y0 + settings.NAV_BANNER_TITLE_Y_OFFSET_PX),
+            (
+                tx,
+                y0 + max(
+                    settings.NAV_BANNER_MIN_TITLE_Y_OFFSET_PX,
+                    int(round(settings.NAV_BANNER_TITLE_Y_OFFSET_PX * scale)),
+                ),
+            ),
             cv2.FONT_HERSHEY_SIMPLEX,
-            settings.NAV_BANNER_FONT_SCALE,
+            settings.NAV_BANNER_FONT_SCALE * scale,
             accent,
-            2,
+            title_thick,
             cv2.LINE_AA,
         )
         sub_lbl = f"NEXT: {upcoming_turn_label}" if upcoming_turn_label else f"CONF: {int(round(nav_confidence * settings.PERCENT_SCALE))}%"
         cv2.putText(
             canvas,
             sub_lbl,
-            (tx, y0 + settings.NAV_BANNER_SUB_Y_OFFSET_PX),
+            (
+                tx,
+                y0 + max(
+                    settings.NAV_BANNER_MIN_SUB_Y_OFFSET_PX,
+                    int(round(settings.NAV_BANNER_SUB_Y_OFFSET_PX * scale)),
+                ),
+            ),
             cv2.FONT_HERSHEY_SIMPLEX,
-            settings.NAV_BANNER_SUB_FONT_SCALE,
+            settings.NAV_BANNER_SUB_FONT_SCALE * scale,
             settings.COLOR_HUD_TEXT_BGR,
             1,
             cv2.LINE_AA,
         )
         # Compact bottom confidence meter bar
-        pad_r = settings.NAV_BANNER_BAR_PAD_RIGHT_PX
-        bar_y0 = y1 - settings.NAV_BANNER_BAR_TOP_FROM_BOT_PX
-        bar_y1 = y1 - settings.NAV_BANNER_BAR_BOT_FROM_BOT_PX
+        pad_r = max(
+            settings.NAV_BANNER_MIN_BAR_PAD_RIGHT_PX,
+            int(round(settings.NAV_BANNER_BAR_PAD_RIGHT_PX * scale)),
+        )
+        bar_y0 = y1 - max(
+            settings.NAV_BANNER_MIN_BAR_TOP_FROM_BOT_PX,
+            int(round(settings.NAV_BANNER_BAR_TOP_FROM_BOT_PX * scale)),
+        )
+        bar_y1 = y1 - max(
+            settings.NAV_BANNER_MIN_BAR_BOT_FROM_BOT_PX,
+            int(round(settings.NAV_BANNER_BAR_BOT_FROM_BOT_PX * scale)),
+        )
         bar_w = max(1, x1 - tx - pad_r)
         fill_w = max(0, min(bar_w, int(round(float(bar_w) * max(0.0, min(1.0, nav_confidence))))))
         cv2.rectangle(canvas, (tx, bar_y0), (x1 - pad_r, bar_y1), settings.OVERLAY_OUTLINE_BGR, -1)
@@ -876,61 +938,98 @@ class TeslaOverlayRenderer:
             next_turn_text = "NEXT: CLEAR"
             next_turn_color = settings.COLOR_PHASE_STRAIGHT_BGR
 
-        age_part = f"   Age: {frame_age_ms:4.1f} ms" if frame_age_ms is not None else ""
-        wall_text = (
-            f"Wall: {vision.boundary_side} (m={vision.boundary_margin:.2f}, d={vision.front_wall_distance_norm:.2f})"
+        age_part = f" Age:{frame_age_ms:.0f}ms" if frame_age_ms is not None else ""
+        wall_short = (
+            f"W:{vision.boundary_side[:1]}({vision.boundary_margin:.2f},{vision.front_wall_distance_norm:.2f})"
             if vision.boundary_visible
-            else "Wall: NONE"
+            else "W:NONE"
         )
+
+        h, w = canvas.shape[:2]
+        scale = TeslaOverlayRenderer._compute_hud_scale(w, h)
+        font_ratio = max(settings.HUD_FONT_SCALE_MIN_RATIO, scale)
+        f_pri = settings.HUD_PRIMARY_FONT_SCALE * font_ratio
+        f_sec = settings.HUD_SECONDARY_FONT_SCALE * font_ratio
 
         lines = [
             (
-                f"Wheel: {wheel_pct:5.1f}%   Speed: {speed_pct:5.1f}%",
+                f"Wheel: {wheel_pct:5.1f}%  Speed: {speed_pct:5.1f}%",
                 settings.COLOR_YELLOW_CENTER_BGR,
-                settings.HUD_PRIMARY_FONT_SCALE,
+                f_pri,
             ),
             (
-                f"FPS: {fps:4.1f}   Lat: {vision.processing_ms:4.1f} ms{age_part}",
+                f"FPS:{fps:4.1f} Lat:{vision.processing_ms:3.1f}ms{age_part}",
                 settings.COLOR_HUD_TEXT_BGR,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
             (
-                f"Polarity: {pol_prefix} ({pol_short})   {wall_text}",
+                f"{pol_prefix}({pol_short}) {wall_short}",
                 settings.COLOR_HUD_TEXT_BGR,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
             (
-                f"Mode: {mode}   Conf: {vision.confidence:.2f} ({lock_status})",
+                f"{mode}  Conf:{vision.confidence:.2f} ({lock_status})",
                 settings.COLOR_HUD_TEXT_BGR,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
             (
-                f"Bend: {vision.bend_metric:.2f}   eN:{vision.e_near:+.2f}   eF:{vision.e_far:+.2f}",
+                f"B:{vision.bend_metric:.2f} eN:{vision.e_near:+.2f} eF:{vision.e_far:+.2f} N:{vision.near_slope:+.2f}",
                 settings.COLOR_SLOPE_VECTOR_BGR,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
             (
-                f"Slope N:{vision.near_slope:+.2f}  F:{vision.far_slope:+.2f}  d:{vision.curvature_delta:+.2f}",
-                settings.COLOR_SLOPE_VECTOR_BGR,
-                settings.HUD_SECONDARY_FONT_SCALE,
-            ),
-            (
-                f"TIER: {headline_state}",
+                f"{headline_state}",
                 state_color,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
             (
-                f"{next_turn_text}   |   FSM: {drive_state}",
+                f"{next_turn_text} | {drive_state}",
                 next_turn_color,
-                settings.HUD_SECONDARY_FONT_SCALE,
+                f_sec,
             ),
         ]
 
-        panel_x = settings.HUD_PANEL_X_PX
-        panel_y = settings.HUD_PANEL_Y_PX
-        panel_w = settings.HUD_PANEL_WIDTH_PX
-        panel_h = settings.HUD_PANEL_HEIGHT_PX
-        if panel_x + panel_w < canvas.shape[1] and panel_y + panel_h < canvas.shape[0]:
+        panel_x = max(
+            settings.HUD_PANEL_MIN_MARGIN_PX,
+            int(round(settings.HUD_PANEL_X_PX * scale)),
+        )
+        panel_y = max(
+            settings.HUD_PANEL_MIN_MARGIN_PX,
+            int(round(settings.HUD_PANEL_Y_PX * scale)),
+        )
+        pad_x = max(
+            settings.HUD_PANEL_MIN_PAD_X_PX,
+            int(round(settings.HUD_TEXT_OFFSET_X_PX * scale)),
+        )
+        start_y = max(
+            settings.HUD_PANEL_MIN_START_Y_PX,
+            int(round(settings.HUD_TEXT_START_Y_PX * font_ratio)),
+        )
+        line_step = max(
+            settings.HUD_PANEL_MIN_LINE_STEP_PX,
+            int(round(settings.HUD_TEXT_LINE_STEP_PX * font_ratio)),
+        )
+
+        max_text_w = 0
+        for text, _, font_scale in lines:
+            (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+            if tw > max_text_w:
+                max_text_w = tw
+        max_allowed_w = int(round(float(w) * settings.HUD_PANEL_MAX_WIDTH_RATIO))
+        panel_w = min(
+            max(max_allowed_w, int(round(settings.HUD_PANEL_WIDTH_PX * scale))),
+            max_text_w + pad_x * 2 + settings.HUD_PANEL_TEXT_EXTRA_PAD_PX,
+        )
+        panel_w = min(panel_w, max(1, w - panel_x * 2))
+        bottom_pad = max(
+            settings.HUD_PANEL_MIN_BOTTOM_PAD_PX,
+            int(round(settings.HUD_PANEL_BOTTOM_PAD_PX * scale)),
+        )
+        panel_h = min(
+            max(1, h - panel_y * 2),
+            start_y + (len(lines) - 1) * line_step + bottom_pad,
+        )
+        if panel_x + panel_w < w and panel_y + panel_h < h:
             sub = canvas[panel_y : panel_y + panel_h, panel_x : panel_x + panel_w]
             bg_block = np.empty_like(sub)
             bg_block[:] = settings.COLOR_HUD_BG_BGR
@@ -952,15 +1051,11 @@ class TeslaOverlayRenderer:
             )
 
         for idx, (text, color, font_scale) in enumerate(lines):
-            y_pos = (
-                panel_y
-                + settings.HUD_TEXT_START_Y_PX
-                + idx * settings.HUD_TEXT_LINE_STEP_PX
-            )
+            y_pos = panel_y + start_y + idx * line_step
             cv2.putText(
                 canvas,
                 text,
-                (panel_x + settings.HUD_TEXT_OFFSET_X_PX, y_pos),
+                (panel_x + pad_x, y_pos),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 font_scale,
                 color,

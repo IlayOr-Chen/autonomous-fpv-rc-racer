@@ -1473,3 +1473,38 @@ class TestTeslaOverlayRenderer:
         vis_sweep = pipeline.process(sweep, dt=settings.SIM_DT_SEC)
         assert vis_sweep.boundary_visible is True
         assert vis_sweep.boundary_side == settings.BOUNDARY_SIDE_LEFT
+
+    def test_hud_panel_scales_compactly_without_overlapping_nav_banner_on_360p(self) -> None:
+        """Verify top-left HUD card stays compact on 640x360 without overlapping nav banner or horizon.
+
+        input: none
+        output: None
+        """
+        frame = np.full((360, 640, 3), (120, 120, 120), dtype=np.uint8)
+        frame[210:, :] = settings.SIM_THEME_PINK_MAT_BGR
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.configure_source_roi(is_live_rc=True)
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        renderer = TeslaOverlayRenderer()
+        out = renderer.render(
+            frame,
+            vis,
+            wheel_pct=50.0,
+            speed_pct=45.0,
+            fps=28.0,
+            mode=settings.MODE_AUTONOMOUS,
+            show_horizon=True,
+            show_debug_mask=True,
+            control_tier=settings.CONTROL_TIER_BOUNDARY_TURN,
+            upcoming_turn_label="RIGHT",
+            nav_intent=settings.NAV_INTENT_TURN_RIGHT,
+            nav_committed=True,
+            nav_confidence=0.95,
+        )
+        # Clear vertical corridor between top-left HUD (~x<=245) and centered nav banner (~x>=260)
+        assert np.array_equal(out[5:115, 246:256], frame[5:115, 246:256])
+        # Clear horizontal band between bottom of HUD (~y<=110) and ROI horizon label
+        clear_bottom = max(120, vis.roi_y_start - 20)
+        assert clear_bottom > 115
+        assert np.array_equal(out[115:clear_bottom, 5:230], frame[115:clear_bottom, 5:230])
+
