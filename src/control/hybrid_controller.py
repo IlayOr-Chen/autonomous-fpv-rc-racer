@@ -331,10 +331,38 @@ class HybridStanleyPurePursuitController:
             kd_v_scale = 1.0 + settings.F1_SIM_STEER_KD_SCHED_SLOPE * v_excess
             kf_v_scale = 1.0
         elif real_straight_damped:
-            # Critically damp straight-line lane centering on narrow 11cm tracks under ~170ms WiFi latency
-            kp_v_scale = settings.REAL_LATENCY_STRAIGHT_KP_SCALE
+            # Critically damp straight-line lane centering on narrow 11cm tracks under ~170-200ms latency,
+            # scaling Kp down smoothly at high straightaway speeds (60%-100%) to prevent 4cm-wheelbase zig-zag!
+            speed_damp = (
+                max(
+                    settings.LIVE_STRAIGHT_HIGH_SPEED_MIN_KP_SCALE,
+                    settings.LIVE_STRAIGHT_HIGH_SPEED_REF_MPS / max(settings.EPSILON_SAFE_DIV, v_mps),
+                )
+                if v_mps > settings.LIVE_STRAIGHT_HIGH_SPEED_REF_MPS
+                else 1.0
+            )
+            kp_v_scale = settings.REAL_LATENCY_STRAIGHT_KP_SCALE * speed_damp
             kd_v_scale = settings.REAL_LATENCY_STRAIGHT_KD_SCALE
             kf_v_scale = settings.REAL_LATENCY_STRAIGHT_KF_SCALE
+        elif (
+            not is_sim_chassis
+            and safe_lat_ms >= settings.REAL_LATENCY_DAMP_MIN_MS
+            and v_mps > settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS
+        ):
+            # Speed x Latency predictive early turn-in lead on real mini-RC corners
+            v_span = max(
+                settings.EPSILON_SAFE_DIV,
+                settings.LIVE_LATENCY_LEAD_MAX_SPEED_MPS - settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS,
+            )
+            v_frac = min(1.0, (v_mps - settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS) / v_span)
+            lat_frac = min(
+                1.2,
+                safe_lat_ms / max(settings.EPSILON_SAFE_DIV, settings.LIVE_LATENCY_LEAD_REF_MS),
+            )
+            lead_norm = min(1.0, v_frac * lat_frac)
+            kp_v_scale = 1.0
+            kd_v_scale = 1.0
+            kf_v_scale = 1.0 + lead_norm * settings.LIVE_LATENCY_FAR_LEAD_GAIN
         else:
             kp_v_scale = 1.0
             kd_v_scale = 1.0

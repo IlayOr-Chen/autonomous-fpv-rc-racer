@@ -376,6 +376,11 @@ class RacingTrack:
                 lineType=cv2.LINE_AA,
             )
 
+        # In Formula 1 Grand Prix theme, paint iconic red/white F1 rumble kerbs cleanly OUTSIDE
+        # the solid white track limits so they frame every corner without disturbing lane CV!
+        if theme.name == settings.SIM_THEME_F1_GRAND_PRIX:
+            self._paint_f1_grand_prix_kerbs(canvas)
+
         # Draw crisp solid left & right track borders
         border_px = max(2, int(round(self._border_width_m * self._ppm)))
         left_px = self._points_to_px_int(self._left_border)
@@ -423,6 +428,54 @@ class RacingTrack:
 
         self._texture_cache[theme.name] = canvas
         return canvas
+
+    def _paint_f1_grand_prix_kerbs(self, canvas: np.ndarray) -> None:
+        """Paint alternating red and white Formula 1 apex rumble kerbs outside both track limits.
+
+        input: canvas (np.ndarray) mutable top-down BGR world texture canvas
+        output: None
+        """
+        kerb_offset_m = (
+            self._lane_width_m * 0.5 + settings.SIM_THEME_F1_KERB_OFFSET_EXTRA_M
+        )
+        kerb_thick_px = max(2, int(round(settings.SIM_THEME_F1_KERB_WIDTH_M * self._ppm)))
+        left_kerb_px = self._points_to_px_int(
+            self._centerline - self._right_normals * kerb_offset_m
+        )
+        right_kerb_px = self._points_to_px_int(
+            self._centerline + self._right_normals * kerb_offset_m
+        )
+        stripe_len = max(settings.EPSILON_SAFE_DIV, settings.SIM_THEME_F1_KERB_STRIPE_LEN_M)
+        stripe_ids = np.floor(self._cumulative_s / stripe_len).astype(np.int32)
+        idx = 0
+        while idx < self._num_pts:
+            cur_id = int(stripe_ids[idx])
+            start_i = idx
+            while idx < self._num_pts and int(stripe_ids[idx]) == cur_id:
+                idx += 1
+            end_i = min(self._num_pts, idx + 1)
+            color = (
+                settings.SIM_THEME_F1_KERB_RED_BGR
+                if (cur_id % 2 == 0)
+                else settings.SIM_THEME_F1_KERB_WHITE_BGR
+            )
+            if end_i - start_i >= 2:
+                cv2.polylines(
+                    canvas,
+                    [left_kerb_px[start_i:end_i]],
+                    isClosed=False,
+                    color=color,
+                    thickness=kerb_thick_px,
+                    lineType=cv2.LINE_AA,
+                )
+                cv2.polylines(
+                    canvas,
+                    [right_kerb_px[start_i:end_i]],
+                    isClosed=False,
+                    color=color,
+                    thickness=kerb_thick_px,
+                    lineType=cv2.LINE_AA,
+                )
 
     def _points_to_px_int(self, pts_m: np.ndarray) -> np.ndarray:
         """Convert an ``(N, 2)`` metric coordinate array to integer texture pixels.

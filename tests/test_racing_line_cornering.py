@@ -1096,3 +1096,87 @@ class TestF1RacingLineCorneringAndSafety:
             max_wheel_l = max(max_wheel_l, cmd_l.wheel_pct)
         assert auto.active_racing_line_phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
         assert max_wheel_l > 56.0
+
+    def test_22_live_rc_high_speed_latency_lead_early_turn_in_inside_apex_and_no_wrong_way_flip(
+        self,
+    ) -> None:
+        """Verify 80% speed + 200ms latency triggers early turn-in, inside apex hug, and zero wrong-way lock flips.
+
+        input: self
+        output: None
+        """
+        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
+
+        c80, mx80, mn80, cap80 = compute_real_master_scaled_speeds(80.0)
+        assert mx80 >= 95.0
+        assert cap80 <= settings.REAL_MASTER_CORNER_CAP_MAX_PCT
+        assert mn80 <= cap80
+
+        profile = TunableProfile(
+            real_target_cruise_speed_pct=c80,
+            real_max_straight_speed_pct=mx80,
+            real_min_curve_speed_pct=mn80,
+            real_max_safe_corner_speed_pct=cap80,
+            real_car_latency_ms=200.0,
+        )
+        auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+
+        # 1. Cruise straight at 80% speed, then sharp right turn appears ahead (mimics recording f0212)
+        straight_v = _make_vision(near_slope=0.0, far_slope=0.0, curvature=0.0, e_near=0.0, e_far=0.0)
+        for _ in range(10):
+            auto.compute_command(straight_v, dt=settings.SIM_DT_SEC)
+
+        sharp_right_ahead = _make_vision(
+            near_slope=0.15,
+            far_slope=0.72,
+            curvature=0.70,
+            e_near=0.21,
+            e_far=0.90,
+            bend_metric=0.60,
+            left_border_x_norm=-0.68,
+            right_border_x_norm=0.72,
+            lane_width_m=0.11,
+        )
+        cmd_entry = auto.compute_command(sharp_right_ahead, dt=settings.SIM_DT_SEC)
+        assert cmd_entry.wheel_pct >= 90.0
+        assert cmd_entry.speed_pct <= cap80 + 0.5
+
+        # 2. Inside LATE_APEX_TURN on standard/sharp corners (curv < sub-radius hairpin), planner MUST pull toward INSIDE apex (+turn_dir)!
+        planner = RacingLinePlanner()
+        for _ in range(5):
+            plan_in = planner.update(
+                near_slope=0.50,
+                far_slope=0.72,
+                curvature=0.72,
+                near_error=0.08,
+                far_error=0.68,
+                boundary_visible=True,
+                left_border_x_norm=-0.82,
+                right_border_x_norm=0.80,
+                lane_width_m=0.11,
+                is_live_rc=True,
+                latency_ms=200.0,
+                speed_mps=0.58,
+            )
+        assert plan_in.phase == settings.RACING_LINE_PHASE_LATE_APEX_TURN
+        assert plan_in.lateral_offset > 0.08
+
+        # 3. Mid-turn latency yaw subtraction (tiny/negative near_slope while e_far=+0.86 RIGHT)
+        #    MUST NEVER flip full lock to 0.0% LEFT (mimics recording f539..f545)!
+        yaw_dip_v = _make_vision(
+            near_slope=0.08,
+            far_slope=0.65,
+            curvature=0.62,
+            e_near=0.49,
+            e_far=0.86,
+            bend_metric=0.44,
+            left_border_x_norm=-0.65,
+            right_border_x_norm=None,
+            front_wall_dist=0.32,
+            lane_width_m=0.11,
+        )
+        for _ in range(5):
+            cmd_hold = auto.compute_command(yaw_dip_v, dt=settings.SIM_DT_SEC)
+            assert cmd_hold.wheel_pct >= 95.0
+

@@ -657,8 +657,14 @@ class AdaptiveSpeedController:
             if self._is_live_rc
             else settings.F1_SIM_FAR_PREVIEW_DIST_M
         )
+        lat_extra_margin_m = (
+            (max(0.0, float(latency_ms)) / settings.PERCENT_SCALE)
+            * settings.REAL_LATENCY_BRAKE_MARGIN_PER_100MS_M
+            if (self._is_live_rc and math.isfinite(latency_ms))
+            else 0.0
+        )
         brake_margin_m = (
-            settings.F1_REAL_BRAKE_MARGIN_M
+            settings.F1_REAL_BRAKE_MARGIN_M + lat_extra_margin_m
             if self._is_live_rc
             else settings.F1_SIM_BRAKE_MARGIN_M
         )

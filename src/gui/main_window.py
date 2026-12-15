@@ -53,7 +53,7 @@ from src.hardware import (
     VideoFilePlayer,
 )
 from src.recorder import RaceRecorder
-from src.simulation import SimCarInterface, SimulationSnapshot
+from src.simulation import FPVSimulatorRenderer, SimCarInterface, SimulationSnapshot
 from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer, VisionResult
 
 
@@ -109,7 +109,7 @@ class MissionControlWindow(QMainWindow):
         self._recorder: RaceRecorder = RaceRecorder(output_dir=self._recordings_dir)
 
         # Backends (active based on selected source)
-        self._sim: SimCarInterface = SimCarInterface(theme_name=settings.SIM_THEME_WHITE_MAT)
+        self._sim: SimCarInterface = SimCarInterface(theme_name=settings.SIM_THEME_F1_GRAND_PRIX)
         self._sim.connect()
         self._video_player: Optional[VideoFilePlayer] = None
         self._live_grabber: Optional[IsolatedStreamGrabber] = None
@@ -958,6 +958,14 @@ class MissionControlWindow(QMainWindow):
                 nav_committed=cmd.nav_committed,
                 nav_confidence=cmd.nav_confidence,
             )
+            if self._sim.theme.name == settings.SIM_THEME_F1_GRAND_PRIX:
+                overlay = FPVSimulatorRenderer.render_f1_broadcast_hud(
+                    canvas=overlay,
+                    state=state,
+                    wheel_pct=cmd.wheel_pct,
+                    speed_pct=cmd.speed_pct,
+                    max_speed_mps=self._autopilot.chassis_profile.max_speed_mps,
+                )
         else:
             overlay = raw_fpv
 

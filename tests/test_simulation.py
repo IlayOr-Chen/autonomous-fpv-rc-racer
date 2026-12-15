@@ -547,3 +547,56 @@ class TestSimCarInterfaceAndAutonomousLaps:
         assert snap.state.best_lap_time_sec is not None
         assert snap.state.best_lap_time_sec < 35.0
         assert (sum(ctes) / max(1, len(ctes))) < 0.045
+
+    def test_f1_grand_prix_circuit_completes_fast_lap_zero_off_track_and_renders_broadcast_hud(
+        self,
+    ) -> None:
+        """Verify F1 Grand Prix theme completes >= 1 fast lap with 0 off-track and renders F1 broadcast HUD.
+
+        input: self
+        output: None
+        """
+        from src.simulation import FPVSimulatorRenderer
+        import numpy as np
+
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_F1_GRAND_PRIX)
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        pipeline.configure_source_roi(is_live_rc=False)
+        autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        autopilot.configure_source_latency(is_live_rc=False)
+
+        dt = settings.SIM_DT_SEC
+        max_steps = int(round(25.0 / dt))
+        with sim:
+            snap = sim.reset()
+            for _ in range(max_steps):
+                vision = pipeline.process(snap.fpv_frame, dt=dt)
+                cmd = autopilot.compute_command(
+                    vision=vision,
+                    dt=dt,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                    current_speed_mps=snap.state.speed_mps,
+                )
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=dt)
+                if snap.state.laps_completed >= 1:
+                    break
+
+        assert snap.state.laps_completed >= 1
+        assert snap.state.off_track_violations == 0
+        assert snap.state.best_lap_time_sec is not None
+        assert snap.state.best_lap_time_sec < 15.0
+
+        # Broadcast HUD renders cleanly onto bottom-center pod without raising
+        hud_canvas = snap.fpv_frame.copy()
+        out = FPVSimulatorRenderer.render_f1_broadcast_hud(
+            canvas=hud_canvas,
+            state=snap.state,
+            wheel_pct=50.0,
+            speed_pct=92.0,
+        )
+        assert out.shape == snap.fpv_frame.shape
+        assert not np.array_equal(out[-60:, 240:400], snap.fpv_frame[-60:, 240:400])
+

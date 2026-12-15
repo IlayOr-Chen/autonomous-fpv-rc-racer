@@ -111,10 +111,11 @@ class RacingLinePlanner:
         latency_ms: float = 0.0,
         frame_age_ms: float = 0.0,
         dt: float = settings.SIM_DT_SEC,
+        speed_mps: float = 0.0,
     ) -> RacingLinePlan:
         """Advance the 4-phase racing line state machine by one frame with strict safety clamping.
 
-        input: near_slope (float), far_slope (float), curvature (float), near_error (float), far_error (float), boundary_visible (bool), left_border_x_norm (Optional[float]), right_border_x_norm (Optional[float]), lane_width_m (Optional[float]), queued_dir (int), committed_turn_dir (int), last_wheel_pct (float), is_live_rc (bool), latency_ms (float), frame_age_ms (float), dt (float)
+        input: near_slope (float), far_slope (float), curvature (float), near_error (float), far_error (float), boundary_visible (bool), left_border_x_norm (Optional[float]), right_border_x_norm (Optional[float]), lane_width_m (Optional[float]), queued_dir (int), committed_turn_dir (int), last_wheel_pct (float), is_live_rc (bool), latency_ms (float), frame_age_ms (float), dt (float), speed_mps (float)
         output: bounded, finite RacingLinePlan
         """
         # 1. Input sanitization: never raise or emit NaN/Inf on corrupted or stale telemetry
@@ -192,10 +193,35 @@ class RacingLinePlanner:
             or abs(ef) >= settings.RACING_LINE_APPROACH_FAR_ERR_MIN
             or q_dir != 0
         )
+        safe_lat_ms = max(0.0, self._safe_finite(latency_ms, 0.0))
+        safe_v_mps = max(0.0, self._safe_finite(speed_mps, 0.0))
+        lead_norm = 0.0
+        if is_live_rc and safe_v_mps > settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS and safe_lat_ms > 0.0:
+            v_span = max(
+                settings.EPSILON_SAFE_DIV,
+                settings.LIVE_LATENCY_LEAD_MAX_SPEED_MPS - settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS,
+            )
+            v_frac = min(1.0, (safe_v_mps - settings.LIVE_LATENCY_LEAD_MIN_SPEED_MPS) / v_span)
+            lat_frac = min(1.2, safe_lat_ms / max(settings.EPSILON_SAFE_DIV, settings.LIVE_LATENCY_LEAD_REF_MS))
+            lead_norm = min(1.0, v_frac * lat_frac)
+        eff_turn_in_far_err = (
+            settings.LIVE_WIDE_IN_TURN_IN_FAR_ERR
+            - lead_norm * settings.LIVE_LATENCY_EARLY_TURN_IN_EF_SHIFT
+        )
+        early_live_turn_in = (
+            is_live_rc
+            and raw_far_dir != 0
+            and abs(ef) >= eff_turn_in_far_err
+            and (
+                abs(ef - en) >= (settings.LIVE_FULL_LOCK_MIN_BEND_DELTA - lead_norm * settings.LIVE_LATENCY_EARLY_LOCK_BEND_SHIFT)
+                or abs(fs) >= settings.RACING_LINE_APPROACH_FAR_SLOPE_MIN_RAD
+            )
+        )
         entering_turn_now = (
             abs(ns) >= settings.RACING_LINE_TURN_IN_NEAR_SLOPE_RAD
             or (abs(curv) >= settings.RACING_LINE_TURN_IN_CURVATURE and abs(ns) >= settings.APEX_HUG_MIN_SLOPE_RAD)
             or (c_dir != 0 and abs(ns) >= settings.APEX_HUG_MIN_SLOPE_RAD)
+            or early_live_turn_in
         )
         is_sub_radius_hairpin = (
             abs(curv) >= settings.RACING_LINE_SUB_RADIUS_HAIRPIN_CURV
@@ -310,6 +336,10 @@ class RacingLinePlanner:
         s_curve_sacrifice_active = False
         outer_clamped = False
         inner_clamped = False
+        already_deep_inside = (
+            self._active_turn_dir != 0
+            and (en * float(self._active_turn_dir)) <= -settings.RACING_LINE_INSIDE_TARGET_MAX_EN
+        )
         already_inside = (
             self._active_turn_dir != 0
             and (en * float(self._active_turn_dir)) < -settings.STRAIGHT_LATERAL_DEADBAND
@@ -362,7 +392,7 @@ class RacingLinePlanner:
                 settings.CORNER_TYPE_HAIRPIN,
                 settings.CORNER_TYPE_SCURVE,
             ) or is_live_rc
-            if is_live_rc:
+            if is_live_rc and not already_outside:
                 early_efar_scale = settings.RACING_LINE_EARLY_EFAR_ATTENUATION
             # F1 Wide-In: move toward the OUTSIDE (opposite side of upcoming turn) unless ALREADY
             # hugging the outside edge; outer wall gate strictly enforces safe clearance from the border!
@@ -379,8 +409,9 @@ class RacingLinePlanner:
                 target_offset = 0.0
 
         elif self._phase == settings.RACING_LINE_PHASE_LATE_APEX_TURN:
-            # Phase 3: Committed rotation; V-Line wide outside-in on hairpins, U-Line geometric arc on sweepers,
-            # and Late Apex in second half of turn strictly gated by inner solid wall!
+            # Phase 3: F1 Cornering — outer-wall-gated wide line on extreme sub-radius hairpins
+            # (curv >= 0.85 where inner radius < physical turn radius), and decisive INSIDE-APEX clip
+            # on all standard & medium-sharp corners (strictly bounded by inner solid wall!).
             suppress_exit_accel = (
                 corner_type in (settings.CORNER_TYPE_HAIRPIN, settings.CORNER_TYPE_SCURVE)
                 or is_live_rc
@@ -407,12 +438,12 @@ class RacingLinePlanner:
             elif (
                 corner_type == settings.CORNER_TYPE_SWEEPER
                 and self._active_turn_dir != 0
-                and not already_inside
+                and not (already_deep_inside if is_live_rc else already_inside)
                 and lane_scale > 0.0
             ):
-                # U-Line fast sweeper: smooth continuous geometric arc with inner-wall guard
+                # U-Line fast sweeper: smooth continuous inside geometric arc with inner-wall guard
                 u_ratio = (
-                    settings.RACING_LINE_SWEEPER_U_OFFSET_RATIO
+                    settings.RACING_LINE_LATE_APEX_OFFSET_RATIO
                     if is_live_rc
                     else settings.RACING_LINE_SIM_SWEEPER_U_OFFSET_RATIO
                 )
@@ -427,7 +458,7 @@ class RacingLinePlanner:
             elif (
                 self._active_turn_dir != 0
                 and self._turn_frames >= settings.RACING_LINE_LATE_APEX_START_FRAMES
-                and not already_inside
+                and not (already_deep_inside if is_live_rc else already_inside)
                 and lane_scale > 0.0
             ):
                 apex_ratio = (
