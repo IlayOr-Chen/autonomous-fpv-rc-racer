@@ -712,7 +712,7 @@ class DrivingStateMachine:
 
             return StateMachineOutput(
                 wheel_pct=wheel,
-                speed_pct=settings.RECOVERY_REVERSE_SPEED_PCT,
+                speed_pct=settings.REAL_RECOVERY_REVERSE_SPEED_PCT,
                 allow_reverse=True,
                 drive_state=settings.DRIVE_STATE_SHORT_REVERSE_REACQUIRE,
             )
@@ -857,9 +857,14 @@ class DrivingStateMachine:
                 drive_state=settings.DRIVE_STATE_REACQUIRE,
             )
 
+        rev_spd = (
+            settings.REAL_RECOVERY_REVERSE_SPEED_PCT
+            if is_live_rc
+            else settings.RECOVERY_REVERSE_SPEED_PCT
+        )
         return StateMachineOutput(
             wheel_pct=wheel,
-            speed_pct=settings.RECOVERY_REVERSE_SPEED_PCT,
+            speed_pct=rev_spd,
             allow_reverse=True,
             drive_state=settings.DRIVE_STATE_RECOVERY_REVERSE,
         )

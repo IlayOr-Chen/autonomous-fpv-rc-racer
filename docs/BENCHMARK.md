@@ -57,13 +57,16 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (LPM) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.97 s (`5.47 LPM`)** | **0.109 m** | **0** | **59.7** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.00 s (`5.45 LPM`)** | **0.109 m** | **0** | **58.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.07 s (`5.42 LPM`)** | **0.106 m** | **0** | **59.1** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.47 s (`5.73 LPM`)** | **0.107 m** | **0** | **63.7** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.57 s (`5.68 LPM`)** | **0.110 m** | **0** | **61.9** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.57 s (`5.68 LPM`)** | **0.112 m** | **0** | **46.5** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.03 s (`3.52 LPM`)** | **0.116 m** | **0** | **15.0** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.30 s (`5.31 LPM`)** | **0.111 m** | **0** | **82.9** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.03 s (`5.44 LPM`)** | **0.115 m** | **0** | **69.7** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.20 s (`5.36 LPM`)** | **0.112 m** | **0** | **70.0** |
+| `Pink Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.13 s (`5.39 LPM`)** | **0.109 m** | **0** | **66.8** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.43 s (`5.75 LPM`)** | **0.117 m** | **0** | **67.9** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.63 s (`5.64 LPM`)** | **0.115 m** | **0** | **63.8** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.53 s (`5.70 LPM`)** | **0.113 m** | **0** | **62.9** |
+| `Pink Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.50 s (`5.71 LPM`)** | **0.109 m** | **0** | **66.8** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.40 s (`3.45 LPM`)** | **0.124 m** | **0** | **17.0** |
+| `Pink Track #4 (Real Mini-RC, 4.61m, 11cm, 4cm WB, 170ms, 30% scrub) [Master 45%]` | `DARK_LINES_ON_LIGHT_ROAD` | **1 (+0.66)** | **24.90 s (`2.41 LPM`)** | **0.024 m** | **—** | **30.0** |
 
 - **F1 Vehicle Dynamics & Autonomous R&D Optimization**: Replaced the coarse binary `48%` corner speed ceiling on smooth sweepers with continuous curvature-limited speed $v_{\max}(\kappa)=\sqrt{a_{\text{lat,max}}/|\kappa|}$ (`F1_SIM_A_LAT_MAX_MPS2=3.85` vs `F1_REAL_A_LAT_MAX_MPS2=0.55`), kinematic braking lookahead $d_{\text{brake}}=\max(0,v^2-v_c^2)/(2a_{\text{brake}})+v\tau_{\text{latency}}$, friction-circle throttle coupling $(1-|\delta|^p)$, corner-type (`STRAIGHT` / `SWEEPER` U-Line / `HAIRPIN` V-Line / `S_CURVE`) classification, speed-adaptive output EMA phase-lag reduction, and Ackermann-matched high-speed corner feedforward. Cut Default lap times from **`16.83 s` (`3.56 LPM`, 3 laps) → `10.97 s` (`5.47 LPM`, 5 laps)**, Turbo 100% from **`16.77 s` → `10.47 s` (`5.73 LPM`, 91.1% of `9.54 s` theoretical flat-out minimum)**, Sim-to-Real `170 ms` from **`23.73 s` (2 laps) → `17.03 s` (`3.52 LPM`, 3 laps)**, and slashed Mean CTE in half (`0.225 m → 0.106–0.116 m`) with strictly **`0` off-track violations**.
 

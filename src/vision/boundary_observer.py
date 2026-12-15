@@ -585,23 +585,54 @@ class RoadBoundaryObserver:
 
         # Pixel-verified open-corridor reconciliation: when only a single sweeping outer corner wall
         # is visible and the drivable road mask unambiguously shows open road on one side (open_bias),
-        # ensure side NEVER contradicts the open corridor (blocks 100% -> 0% off-mat flips on sweeping walls!).
+        # ensure side NEVER contradicts the open corridor — while protecting sweeping diagonal walls
+        # whose slope geometrically defines their side ('/' positive slope = LEFT wall curving right;
+        # '\' negative slope = RIGHT wall curving left)!
         single_wall_only = (left_border_x_norm is None) != (right_border_x_norm is None)
-        if single_wall_only and abs(open_bias) >= settings.BOUNDARY_OPEN_BIAS_RECONCILE_MIN:
-            if open_bias > 0.0 and side == settings.BOUNDARY_SIDE_RIGHT:
+        if single_wall_only:
+            if (
+                side == settings.BOUNDARY_SIDE_RIGHT
+                and slope_rad >= settings.BOUNDARY_SWEEP_SLOPE_PROTECT_RAD
+            ):
                 side = settings.BOUNDARY_SIDE_LEFT
                 if right_border_x_norm is not None:
                     left_border_x_norm = min(0.0, right_border_x_norm)
                     left_border_points = right_border_points
                     right_border_x_norm = None
                     right_border_points = []
-            elif open_bias < 0.0 and side == settings.BOUNDARY_SIDE_LEFT:
+            elif (
+                side == settings.BOUNDARY_SIDE_LEFT
+                and slope_rad <= -settings.BOUNDARY_SWEEP_SLOPE_PROTECT_RAD
+            ):
                 side = settings.BOUNDARY_SIDE_RIGHT
                 if left_border_x_norm is not None:
                     right_border_x_norm = max(0.0, left_border_x_norm)
                     right_border_points = left_border_points
                     left_border_x_norm = None
                     left_border_points = []
+            elif abs(open_bias) >= settings.BOUNDARY_OPEN_BIAS_RECONCILE_MIN:
+                if (
+                    open_bias > 0.0
+                    and side == settings.BOUNDARY_SIDE_RIGHT
+                    and slope_rad > -settings.BOUNDARY_SWEEP_SLOPE_PROTECT_RAD
+                ):
+                    side = settings.BOUNDARY_SIDE_LEFT
+                    if right_border_x_norm is not None:
+                        left_border_x_norm = min(0.0, right_border_x_norm)
+                        left_border_points = right_border_points
+                        right_border_x_norm = None
+                        right_border_points = []
+                elif (
+                    open_bias < 0.0
+                    and side == settings.BOUNDARY_SIDE_LEFT
+                    and slope_rad < settings.BOUNDARY_SWEEP_SLOPE_PROTECT_RAD
+                ):
+                    side = settings.BOUNDARY_SIDE_RIGHT
+                    if left_border_x_norm is not None:
+                        right_border_x_norm = max(0.0, left_border_x_norm)
+                        right_border_points = left_border_points
+                        left_border_x_norm = None
+                        left_border_points = []
 
         return RoadBoundaryObservation(
             boundary_visible=True,

@@ -69,6 +69,24 @@ TRACK_THEMES: Dict[str, TrackTheme] = {
         wall_lower_bgr=(96, 94, 92),
         expected_polarity=settings.POLARITY_DARK_ON_LIGHT,
     ),
+    settings.SIM_THEME_PINK_MAT: TrackTheme(
+        name=settings.SIM_THEME_PINK_MAT,
+        mat_bgr=settings.SIM_THEME_PINK_MAT_BGR,
+        line_bgr=settings.SIM_THEME_PINK_LINE_BGR,
+        floor_bgr=settings.SIM_THEME_PINK_FLOOR_BGR,
+        wall_upper_bgr=settings.SIM_THEME_PINK_WALL_UPPER_BGR,
+        wall_lower_bgr=settings.SIM_THEME_PINK_WALL_LOWER_BGR,
+        expected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+    ),
+    settings.SIM_THEME_PINK_MINI_RC: TrackTheme(
+        name=settings.SIM_THEME_PINK_MINI_RC,
+        mat_bgr=settings.SIM_THEME_PINK_MAT_BGR,
+        line_bgr=settings.SIM_THEME_PINK_LINE_BGR,
+        floor_bgr=settings.SIM_THEME_PINK_FLOOR_BGR,
+        wall_upper_bgr=settings.SIM_THEME_PINK_WALL_UPPER_BGR,
+        wall_lower_bgr=settings.SIM_THEME_PINK_WALL_LOWER_BGR,
+        expected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+    ),
 }
 
 

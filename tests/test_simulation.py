@@ -495,3 +495,55 @@ class TestSimCarInterfaceAndAutonomousLaps:
 
         assert snap.state.laps_completed >= 1
         assert snap.state.off_track_violations == 0
+
+    def test_pink_track_4_real_mini_rc_digital_twin_geometry_and_closed_loop_lap(self) -> None:
+        """Verify Pink Track #4 (Real Mini-RC) uses 4cm wheelbase/11cm lane/170ms latency and completes a full lap.
+
+        input: none
+        output: None
+        """
+        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
+
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        c, mx, mn, cap = compute_real_master_scaled_speeds(45.0)
+        profile.real_target_cruise_speed_pct = c
+        profile.real_max_straight_speed_pct = mx
+        profile.real_min_curve_speed_pct = mn
+        profile.real_max_safe_corner_speed_pct = cap
+
+        sim = SimCarInterface(theme_name=settings.SIM_THEME_PINK_MINI_RC)
+        assert sim.real_mini_rc_mode is True
+        assert sim.latency_ms == pytest.approx(settings.SIM_REALISTIC_LATENCY_MS)
+        assert sim.track.lane_width_m == pytest.approx(settings.SIM_REAL_TRACK_LANE_WIDTH_M)
+        assert 3.8 <= sim.track.total_length_m <= 5.2
+
+        # Dynamic theme switch back to standard White Mat restores standard scale cleanly
+        sim.set_theme(settings.SIM_THEME_WHITE_MAT)
+        assert sim.real_mini_rc_mode is False
+        assert sim.track.lane_width_m == pytest.approx(settings.SIM_TRACK_LANE_WIDTH_M)
+        sim.set_theme(settings.SIM_THEME_PINK_MINI_RC)
+        assert sim.real_mini_rc_mode is True
+
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        pipeline.configure_source_roi(is_live_rc=True)
+        autopilot = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        autopilot.configure_source_latency(is_live_rc=True)
+
+        dt = settings.SIM_DT_SEC
+        max_steps = int(round(settings.RACE_DURATION_SEC / dt))
+        ctes = []
+        with sim:
+            snap = sim.reset()
+            for _ in range(max_steps):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = autopilot.compute_command(vision=vision, dt=dt)
+                autopilot.apply_to_car(sim, cmd)
+                snap = sim.step(dt=dt)
+                ctes.append(abs(snap.state.cross_track_error_m))
+                if snap.state.laps_completed >= 1:
+                    break
+
+        assert snap.state.laps_completed >= 1
+        assert snap.state.best_lap_time_sec is not None
+        assert snap.state.best_lap_time_sec < 35.0
+        assert (sum(ctes) / max(1, len(ctes))) < 0.045

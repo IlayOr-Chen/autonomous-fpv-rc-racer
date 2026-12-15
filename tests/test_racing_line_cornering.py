@@ -1033,3 +1033,66 @@ class TestF1RacingLineCorneringAndSafety:
         for _ in range(settings.LIVE_LOCK_EXIT_STRAIGHT_FRAMES + 6):
             cmd_exit = auto.compute_command(straight_vis, dt=settings.SIM_DT_SEC)
         assert 40.0 <= cmd_exit.wheel_pct <= 60.0
+
+    def test_21_live_rc_physical_wide_in_steers_outside_before_turn_and_master_speed_scales_corners(
+        self,
+    ) -> None:
+        """Verify Live-RC APPROACH_OUTSIDE physically steers left before right turns (and vice versa) and scales real speeds.
+
+        input: none
+        output: None
+        """
+        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
+
+        c50, mx50, mn50, cap50 = compute_real_master_scaled_speeds(50.0)
+        c60, mx60, mn60, cap60 = compute_real_master_scaled_speeds(60.0)
+        assert mx50 > c50 > cap50 >= mn50 >= 30.0
+        assert cap60 >= 48.0 and mx60 >= 80.0
+
+        profile = TunableProfile(
+            real_target_cruise_speed_pct=c60,
+            real_max_straight_speed_pct=mx60,
+            real_min_curve_speed_pct=mn60,
+            real_max_safe_corner_speed_pct=cap60,
+        )
+        auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+
+        # Approaching a sharp RIGHT turn while centered on straight -> physically steers LEFT (<44%)!
+        right_approach = _make_vision(
+            near_slope=0.05,
+            far_slope=0.45,
+            curvature=0.45,
+            e_near=0.08,
+            e_far=0.62,
+            bend_metric=0.54,
+            left_border_x_norm=-0.92,
+            right_border_x_norm=0.92,
+            lane_width_m=0.11,
+        )
+        min_wheel_r = 100.0
+        for _ in range(3):
+            cmd_r = auto.compute_command(right_approach, dt=settings.SIM_DT_SEC)
+            min_wheel_r = min(min_wheel_r, cmd_r.wheel_pct)
+        assert auto.active_racing_line_phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+        assert min_wheel_r < 44.0
+
+        # Approaching a sharp LEFT turn while centered on straight -> physically steers RIGHT (>56%)!
+        auto.reset()
+        left_approach = _make_vision(
+            near_slope=-0.05,
+            far_slope=-0.45,
+            curvature=-0.45,
+            e_near=-0.08,
+            e_far=-0.62,
+            bend_metric=0.54,
+            left_border_x_norm=-0.92,
+            right_border_x_norm=0.92,
+            lane_width_m=0.11,
+        )
+        max_wheel_l = 0.0
+        for _ in range(3):
+            cmd_l = auto.compute_command(left_approach, dt=settings.SIM_DT_SEC)
+            max_wheel_l = max(max_wheel_l, cmd_l.wheel_pct)
+        assert auto.active_racing_line_phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+        assert max_wheel_l > 56.0

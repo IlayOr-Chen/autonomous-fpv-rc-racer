@@ -312,9 +312,16 @@ class HybridStanleyPurePursuitController:
             wheelbase_eff = self._chassis.wheelbase_m * k_pp
             pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
 
-        # 2. Unified Image-Space Normalized PD + Feedforward Core with High-Speed Gain Scheduling:
+        # 2. Unified Image-Space Normalized PD + Feedforward Core with High-Speed & Real-Latency Gain Scheduling:
         #    u = G_steer * (Kp(v) * e_primary + Kd(v) * d(e_near)/dt + Kf(v) * e_far + K_slp(v) * psi_err)
         is_sim_chassis = self._chassis.wheelbase_m >= settings.SIM_CAR_WHEELBASE_M * 0.5
+        safe_lat_ms = max(0.0, self._safe_finite(latency_ms, 0.0))
+        real_straight_damped = (
+            not is_sim_chassis
+            and safe_lat_ms >= settings.REAL_LATENCY_DAMP_MIN_MS
+            and abs(near_eff) < settings.REAL_LATENCY_STRAIGHT_MAX_SLOPE_RAD
+            and abs(raw_far_lat - near_err_eff) < settings.REAL_LATENCY_STRAIGHT_MAX_BEND_DELTA
+        )
         if is_sim_chassis and v_mps > settings.F1_SIM_STEER_SCHED_REF_MPS:
             v_excess = v_mps - settings.F1_SIM_STEER_SCHED_REF_MPS
             kp_v_scale = max(
@@ -322,9 +329,16 @@ class HybridStanleyPurePursuitController:
                 1.0 / (1.0 + settings.F1_SIM_STEER_KP_SCHED_SLOPE * v_excess),
             )
             kd_v_scale = 1.0 + settings.F1_SIM_STEER_KD_SCHED_SLOPE * v_excess
+            kf_v_scale = 1.0
+        elif real_straight_damped:
+            # Critically damp straight-line lane centering on narrow 11cm tracks under ~170ms WiFi latency
+            kp_v_scale = settings.REAL_LATENCY_STRAIGHT_KP_SCALE
+            kd_v_scale = settings.REAL_LATENCY_STRAIGHT_KD_SCALE
+            kf_v_scale = settings.REAL_LATENCY_STRAIGHT_KF_SCALE
         else:
             kp_v_scale = 1.0
             kd_v_scale = 1.0
+            kf_v_scale = 1.0
 
         e_primary = (
             settings.CORE_PD_LAT_ERR_WEIGHT * lat_eff_used
@@ -354,10 +368,11 @@ class HybridStanleyPurePursuitController:
         )
         sim_far_scale = settings.F1_SIM_FF_FAR_SCALE if in_sim_fast_curve else 1.0
         sim_slope_scale = settings.F1_SIM_FF_SLOPE_SCALE if in_sim_fast_curve else 1.0
+        real_kp_damp = 1.0 if is_sim_chassis else kp_v_scale
         u_pd_ff = settings.CORE_PD_STEER_GAIN * (
-            (settings.CORE_PD_KP * kp_scale) * e_primary
+            (settings.CORE_PD_KP * kp_scale * real_kp_damp) * e_primary
             + (settings.CORE_PD_KD * kd_scale * kd_v_scale) * deriv_used
-            + (settings.CORE_PD_KF * ff_scale * kf_speed_scale * sim_far_scale * far_inside_scale) * far_lat_eff
+            + (settings.CORE_PD_KF * ff_scale * kf_speed_scale * kf_v_scale * sim_far_scale * far_inside_scale) * far_lat_eff
             + (settings.CORE_PD_SLOPE_GAIN * ff_scale * sim_slope_scale) * psi_err
         )
 

@@ -74,19 +74,14 @@ class CarKinematics:
         track (RacingTrack): Racing circuit used for starting pose and queries.
     """
 
-    def __init__(self, track: RacingTrack) -> None:
+    def __init__(self, track: RacingTrack, real_mini_rc_mode: bool = False) -> None:
         """Initialize vehicle kinematics at the track start/finish pose.
 
-        Description:
-            Stores reference to ``RacingTrack`` and calls ``reset()``.
-
-        Args:
-            track (RacingTrack): Active racing circuit.
-
-        Returns:
-            None.
+        input: track (RacingTrack), real_mini_rc_mode (bool) True to use physical 4cm mini-RC chassis & tire scrub
+        output: None
         """
         self._track: RacingTrack = track
+        self._real_mini_rc_mode: bool = bool(real_mini_rc_mode or track.real_mini_rc_mode)
         self._x_m: float = 0.0
         self._y_m: float = 0.0
         self._yaw_rad: float = 0.0
@@ -202,27 +197,42 @@ class CarKinematics:
             max(settings.WHEEL_PERCENT_MIN, min(settings.WHEEL_PERCENT_MAX, float(wheel_pct)))
             - settings.WHEEL_PERCENT_CENTER
         ) / settings.WHEEL_PERCENT_CENTER
-        target_steer_rad = steer_norm * settings.SIM_CAR_MAX_STEER_RAD
-
-        # Target speed (m/s)
-        if speed_pct >= 0.0:
-            spd_norm = min(settings.SPEED_PERCENT_MAX, float(speed_pct)) / settings.SPEED_PERCENT_MAX
-            target_speed_mps = spd_norm * settings.SIM_CAR_MAX_SPEED_MPS
+        if self._real_mini_rc_mode:
+            chassis = settings.REAL_CHASSIS_PROFILE
+            target_steer_rad = steer_norm * chassis.max_steer_rad
+            raw_target_mps = chassis.speed_pct_to_mps(float(speed_pct))
+            # Physical foam-mat full-lock front-tire scrub reduces longitudinal speed in tight turns
+            scrub_scale = 1.0 - settings.SIM_REAL_TIRE_SCRUB_MAX_LOSS * (steer_norm * steer_norm)
+            target_speed_mps = raw_target_mps * scrub_scale
+            steer_resp = settings.SIM_REAL_CAR_STEER_RESPONSE
+            accel_resp = settings.SIM_REAL_CAR_ACCEL_RESPONSE
+            wheelbase_m = chassis.wheelbase_m
         else:
-            rev_scale = abs(settings.SPEED_PERCENT_MIN_REVERSE)
-            rev_norm = min(rev_scale, abs(float(speed_pct))) / rev_scale
-            target_speed_mps = -rev_norm * settings.SIM_CAR_MAX_REVERSE_MPS
+            target_steer_rad = steer_norm * settings.SIM_CAR_MAX_STEER_RAD
+            # Target speed (m/s)
+            if speed_pct >= 0.0:
+                spd_norm = (
+                    min(settings.SPEED_PERCENT_MAX, float(speed_pct)) / settings.SPEED_PERCENT_MAX
+                )
+                target_speed_mps = spd_norm * settings.SIM_CAR_MAX_SPEED_MPS
+            else:
+                rev_scale = abs(settings.SPEED_PERCENT_MIN_REVERSE)
+                rev_norm = min(rev_scale, abs(float(speed_pct))) / rev_scale
+                target_speed_mps = -rev_norm * settings.SIM_CAR_MAX_REVERSE_MPS
+            steer_resp = settings.SIM_CAR_STEER_RESPONSE
+            accel_resp = settings.SIM_CAR_ACCEL_RESPONSE
+            wheelbase_m = settings.SIM_CAR_WHEELBASE_M
 
         # First-order actuator lag for smooth, realistic RC dynamics
-        steer_alpha = min(1.0, settings.SIM_CAR_STEER_RESPONSE * safe_dt)
-        accel_alpha = min(1.0, settings.SIM_CAR_ACCEL_RESPONSE * safe_dt)
+        steer_alpha = min(1.0, steer_resp * safe_dt)
+        accel_alpha = min(1.0, accel_resp * safe_dt)
         self._steer_rad += (target_steer_rad - self._steer_rad) * steer_alpha
         self._speed_mps += (target_speed_mps - self._speed_mps) * accel_alpha
 
         # Bicycle / Ackermann kinematic integration
         self._x_m += self._speed_mps * math.cos(self._yaw_rad) * safe_dt
         self._y_m += self._speed_mps * math.sin(self._yaw_rad) * safe_dt
-        yaw_rate = (self._speed_mps / settings.SIM_CAR_WHEELBASE_M) * math.tan(self._steer_rad)
+        yaw_rate = (self._speed_mps / wheelbase_m) * math.tan(self._steer_rad)
         self._yaw_rad = math.atan2(
             math.sin(self._yaw_rad + yaw_rate * safe_dt),
             math.cos(self._yaw_rad + yaw_rate * safe_dt),

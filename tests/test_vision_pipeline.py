@@ -1436,3 +1436,40 @@ class TestTeslaOverlayRenderer:
         assert len(vis.tracking.dashed_points) >= 2
         assert vis.near_slope < -0.25
         assert vis.far_slope < -0.45
+
+    def test_close_up_wide_black_dash_global_fill_and_sweeping_wall_slope_protection(self) -> None:
+        """Verify wide close-up black dashes stay solid via global fill and sweeping '/' walls stay LEFT.
+
+        input: none
+        output: None
+        """
+        # 1. Wide close-up black dashes (56px wide > local box filter!) on pink foam mat
+        pink = settings.SIM_THEME_PINK_MAT_BGR
+        frame = np.full((480, 640, 3), pink, dtype=np.uint8)
+        frame[:240, :] = (128, 130, 134)
+        cv2.line(frame, (55, 479), (155, 255), (18, 20, 22), 14)
+        cv2.line(frame, (585, 479), (485, 255), (18, 20, 22), 14)
+        # Giant close-up bottom dash (56x64 px) + mid/far dashes
+        cv2.rectangle(frame, (292, 395), (348, 459), (18, 20, 22), -1)
+        cv2.rectangle(frame, (304, 330), (336, 366), (18, 20, 22), -1)
+        cv2.rectangle(frame, (311, 280), (329, 304), (18, 20, 22), -1)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.configure_source_roi(is_live_rc=True)
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.dashed_points) >= 2
+        assert abs(vis.e_near) < 0.15
+
+        # 2. Single sweeping '/' diagonal outer LEFT wall crossing center upward-right -> MUST stay LEFT!
+        sweep = np.full((480, 640, 3), pink, dtype=np.uint8)
+        sweep[:240, :] = (128, 130, 134)
+        arc = np.array(
+            [[210, 478], [285, 420], [385, 360], [505, 315], [635, 295]],
+            dtype=np.int32,
+        )
+        cv2.polylines(sweep, [arc], isClosed=False, color=(18, 20, 22), thickness=24)
+        pipeline.reset()
+        vis_sweep = pipeline.process(sweep, dt=settings.SIM_DT_SEC)
+        assert vis_sweep.boundary_visible is True
+        assert vis_sweep.boundary_side == settings.BOUNDARY_SIDE_LEFT

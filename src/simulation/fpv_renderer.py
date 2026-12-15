@@ -41,36 +41,51 @@ class FPVSimulatorRenderer:
         fpv_width: int = settings.SIM_FPV_WIDTH,
         fpv_height: int = settings.SIM_FPV_HEIGHT,
         minimap_size: int = settings.SIM_MINIMAP_SIZE_PX,
+        real_mini_rc_mode: bool = False,
     ) -> None:
         """Precompute pinhole camera ground-plane ray tables and backdrop caches.
 
-        Description:
-            Calculates per-pixel ground-plane ``(forward_m, lateral_m)`` arrays
-            for all rows below the virtual camera horizon.
-
-        Args:
-            track (RacingTrack): Active racing circuit.
-            fpv_width (int): FPV width in pixels.
-            fpv_height (int): FPV height in pixels.
-            minimap_size (int): Mini-map square pixel size.
-
-        Returns:
-            None.
+        input: track (RacingTrack), fpv_width (int), fpv_height (int), minimap_size (int), real_mini_rc_mode (bool)
+        output: None
         """
         self._track: RacingTrack = track
         self._width: int = fpv_width
         self._height: int = fpv_height
         self._minimap_size: int = minimap_size
+        self._real_mini_rc_mode: bool = bool(real_mini_rc_mode or track.real_mini_rc_mode)
 
         # Pinhole camera intrinsics
-        hfov_rad = math.radians(settings.SIM_CAMERA_HFOV_DEG)
+        hfov_deg = (
+            settings.SIM_REAL_CAMERA_HFOV_DEG
+            if self._real_mini_rc_mode
+            else settings.SIM_CAMERA_HFOV_DEG
+        )
+        hfov_rad = math.radians(hfov_deg)
         fx = (float(fpv_width) * 0.5) / math.tan(hfov_rad * 0.5)
         fy = fx
         cx = float(fpv_width) * 0.5
         cy = float(fpv_height) * 0.5
 
-        pitch = settings.SIM_CAMERA_PITCH_RAD
-        cam_h = settings.SIM_CAMERA_HEIGHT_M
+        pitch = (
+            settings.SIM_REAL_CAMERA_PITCH_RAD
+            if self._real_mini_rc_mode
+            else settings.SIM_CAMERA_PITCH_RAD
+        )
+        cam_h = (
+            settings.SIM_REAL_CAMERA_HEIGHT_M
+            if self._real_mini_rc_mode
+            else settings.SIM_CAMERA_HEIGHT_M
+        )
+        near_plane = (
+            settings.SIM_REAL_CAMERA_NEAR_PLANE_M
+            if self._real_mini_rc_mode
+            else settings.SIM_CAMERA_NEAR_PLANE_M
+        )
+        far_plane = (
+            settings.SIM_REAL_CAMERA_FAR_PLANE_M
+            if self._real_mini_rc_mode
+            else settings.SIM_CAMERA_FAR_PLANE_M
+        )
 
         # Horizon row sits where downward ray angle equals 0
         self._horizon_row: int = max(
@@ -88,14 +103,8 @@ class FPVSimulatorRenderer:
 
         forward_m = cam_h / tan_angle
         # Clip extreme horizon rays cleanly to far plane
-        valid_ground = (forward_m >= settings.SIM_CAMERA_NEAR_PLANE_M) & (
-            forward_m <= settings.SIM_CAMERA_FAR_PLANE_M
-        )
-        forward_m = np.clip(
-            forward_m,
-            settings.SIM_CAMERA_NEAR_PLANE_M,
-            settings.SIM_CAMERA_FAR_PLANE_M,
-        )
+        valid_ground = (forward_m >= near_plane) & (forward_m <= far_plane)
+        forward_m = np.clip(forward_m, near_plane, far_plane)
         lateral_m = forward_m * ((grid_x - cx) / fx)
 
         self._ground_forward_m: np.ndarray = forward_m.astype(np.float32)
@@ -365,10 +374,11 @@ class FPVSimulatorRenderer:
         )
         pts = self._track.centerline
 
-        min_x = float(np.min(pts[:, 0])) - settings.SIM_TRACK_LANE_WIDTH_M
-        max_x = float(np.max(pts[:, 0])) + settings.SIM_TRACK_LANE_WIDTH_M
-        min_y = float(np.min(pts[:, 1])) - settings.SIM_TRACK_LANE_WIDTH_M
-        max_y = float(np.max(pts[:, 1])) + settings.SIM_TRACK_LANE_WIDTH_M
+        lane_w_m = self._track.lane_width_m
+        min_x = float(np.min(pts[:, 0])) - lane_w_m
+        max_x = float(np.max(pts[:, 0])) + lane_w_m
+        min_y = float(np.min(pts[:, 1])) - lane_w_m
+        max_y = float(np.max(pts[:, 1])) + lane_w_m
 
         span_x = max(settings.SIM_MINIMAP_SPAN_EPSILON, max_x - min_x)
         span_y = max(settings.SIM_MINIMAP_SPAN_EPSILON, max_y - min_y)
@@ -383,7 +393,7 @@ class FPVSimulatorRenderer:
 
         lane_thick = max(
             settings.SIM_MINIMAP_MIN_LANE_THICK_PX,
-            int(round(settings.SIM_TRACK_LANE_WIDTH_M * scale)),
+            int(round(lane_w_m * scale)),
         )
         # Road ribbon + crisp border + dashed hint
         cv2.polylines(

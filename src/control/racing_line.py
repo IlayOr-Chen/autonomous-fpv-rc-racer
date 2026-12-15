@@ -482,13 +482,28 @@ class RacingLinePlanner:
                 target_offset = 0.0
                 suppress_exit_accel = wheel_dev > settings.RACING_LINE_EXIT_ACCEL_MAX_STEER_DEV_PCT
 
-        # 5. Smooth rate-limited offset update (guarantees zero jerk on fake-turn aborts or phase changes)
+        # 5. Smooth rate-limited offset update (brisk wide-in on Live RC, zero jerk on fake-turn aborts)
         target_offset = max(
             -settings.RACING_LINE_MAX_ABS_OFFSET,
             min(settings.RACING_LINE_MAX_ABS_OFFSET, target_offset),
         )
+        is_live_wide_engaging = (
+            is_live_rc
+            and self._phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+            and abs(target_offset) > abs(self._current_offset)
+        )
+        engage_alpha = (
+            settings.RACING_LINE_LIVE_ENGAGE_ALPHA
+            if is_live_wide_engaging
+            else settings.RACING_LINE_ENGAGE_ALPHA
+        )
+        max_step = (
+            settings.RACING_LINE_LIVE_MAX_OFFSET_STEP_PER_FRAME
+            if is_live_wide_engaging
+            else settings.RACING_LINE_MAX_OFFSET_STEP_PER_FRAME
+        )
         alpha = (
-            settings.RACING_LINE_ENGAGE_ALPHA
+            engage_alpha
             if abs(target_offset) > abs(self._current_offset)
             else (
                 settings.RACING_LINE_ABORT_DECAY_ALPHA
@@ -498,10 +513,7 @@ class RacingLinePlanner:
         )
         blended = (1.0 - alpha) * self._current_offset + alpha * target_offset
         step = blended - self._current_offset
-        clamped_step = max(
-            -settings.RACING_LINE_MAX_OFFSET_STEP_PER_FRAME,
-            min(settings.RACING_LINE_MAX_OFFSET_STEP_PER_FRAME, step),
-        )
+        clamped_step = max(-max_step, min(max_step, step))
         self._current_offset = max(
             -settings.RACING_LINE_MAX_ABS_OFFSET,
             min(settings.RACING_LINE_MAX_ABS_OFFSET, self._current_offset + clamped_step),

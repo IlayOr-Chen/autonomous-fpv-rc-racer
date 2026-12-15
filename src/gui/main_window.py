@@ -263,7 +263,7 @@ class MissionControlWindow(QMainWindow):
         self._source_combo.currentTextChanged.connect(self.switch_source)
 
         self._theme_combo = QComboBox()
-        for theme_name in settings.SIM_AVAILABLE_THEMES:
+        for theme_name in settings.SIM_GUI_THEMES:
             self._theme_combo.addItem(theme_name)
         self._theme_combo.currentTextChanged.connect(self.switch_sim_theme)
 
@@ -525,19 +525,17 @@ class MissionControlWindow(QMainWindow):
         self._update_mode_button_style()
 
     def switch_sim_theme(self, theme_name: str) -> None:
-        """Switch the simulator track visual theme dynamically and reset polarity memory.
+        """Switch the simulator track visual theme dynamically and sync Mini-RC real-scale profile when active.
 
-        Description:
-            Proves live color-agnostic tracking when toggling between White Mat,
-            Dark Asphalt, and High-Contrast Gray.
-
-        Args:
-            theme_name (str): Theme name from ``settings.SIM_AVAILABLE_THEMES``.
-
-        Returns:
-            None.
+        input: theme_name (str) theme identifier from settings.SIM_GUI_THEMES
+        output: None
         """
         self._sim.set_theme(theme_name)
+        is_real_mini = self._sim.real_mini_rc_mode
+        if self._active_source == settings.SOURCE_SIMULATION:
+            self._vision.configure_source_roi(is_live_rc=is_real_mini)
+            self._autopilot.configure_source_latency(is_live_rc=is_real_mini)
+            self._autopilot.reset()
         self._vision.reset()
         if self._active_source == settings.SOURCE_SIMULATION:
             self._last_sim_snapshot = self._sim.render_snapshot()

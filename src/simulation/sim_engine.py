@@ -61,20 +61,34 @@ class SimCarInterface(CarInterface):
         latency_ms: Optional[float] = None,
         enable_sensor_noise: Optional[bool] = None,
         noise_seed: int = settings.SIM_REALISTIC_RNG_SEED,
+        real_mini_rc_mode: Optional[bool] = None,
     ) -> None:
-        """Initialize track geometry, vehicle physics, renderer, theme, and optional Sim-to-Real fidelity.
+        """Initialize track geometry, vehicle physics, renderer, theme, and optional Sim-to-Real / Mini-RC fidelity.
 
-        input: theme_name (str), realistic_mode (bool), latency_ms (Optional[float]), enable_sensor_noise (Optional[bool]), noise_seed (int)
+        input: theme_name (str), realistic_mode (bool), latency_ms (Optional[float]), enable_sensor_noise (Optional[bool]), noise_seed (int), real_mini_rc_mode (Optional[bool])
         output: None
         """
-        self._track: RacingTrack = RacingTrack()
-        self._kinematics: CarKinematics = CarKinematics(self._track)
-        self._renderer: FPVSimulatorRenderer = FPVSimulatorRenderer(self._track)
         self._theme: TrackTheme = get_theme(theme_name)
+        self._real_mini_rc_mode: bool = (
+            bool(real_mini_rc_mode)
+            if real_mini_rc_mode is not None
+            else (self._theme.name == settings.SIM_THEME_PINK_MINI_RC)
+        )
+        self._track: RacingTrack = RacingTrack(real_mini_rc_mode=self._real_mini_rc_mode)
+        self._kinematics: CarKinematics = CarKinematics(
+            self._track,
+            real_mini_rc_mode=self._real_mini_rc_mode,
+        )
+        self._renderer: FPVSimulatorRenderer = FPVSimulatorRenderer(
+            self._track,
+            real_mini_rc_mode=self._real_mini_rc_mode,
+        )
         self._connected: bool = False
         self._wheel_pct: float = settings.WHEEL_PERCENT_CENTER
         self._speed_pct: float = settings.SPEED_PERCENT_MIN
-        self._realistic_mode: bool = bool(realistic_mode)
+        self._explicit_latency_ms: Optional[float] = latency_ms
+        self._explicit_sensor_noise: Optional[bool] = enable_sensor_noise
+        self._realistic_mode: bool = bool(realistic_mode or self._real_mini_rc_mode)
         self._latency_ms: float = (
             max(0.0, float(latency_ms))
             if latency_ms is not None
@@ -83,7 +97,7 @@ class SimCarInterface(CarInterface):
         self._sensor_noise_enabled: bool = (
             bool(enable_sensor_noise)
             if enable_sensor_noise is not None
-            else self._realistic_mode
+            else bool(realistic_mode)
         )
         self._noise_seed: int = int(noise_seed)
         self._rng: np.random.Generator = np.random.default_rng(self._noise_seed)
@@ -95,6 +109,15 @@ class SimCarInterface(CarInterface):
         self._reset_delay_queue()
         self._trail: Deque[Tuple[float, float]] = deque(maxlen=settings.SIM_TRAIL_MAX_POINTS)
         self._record_trail_point()
+
+    @property
+    def real_mini_rc_mode(self) -> bool:
+        """Return True when simulating the real-scale 4cm wheelbase Pink Track #4 mini-RC car.
+
+        input: none
+        output: boolean real mini-RC digital twin flag
+        """
+        return self._real_mini_rc_mode
 
     @property
     def realistic_mode(self) -> bool:
@@ -252,19 +275,31 @@ class SimCarInterface(CarInterface):
         return (self._wheel_pct, self._speed_pct)
 
     def set_theme(self, theme_name: str) -> None:
-        """Switch the simulator track visual theme dynamically at runtime.
+        """Switch the simulator track visual theme (and physical scale when toggling Real Mini-RC mode).
 
-        Description:
-            Allows instant visual switching between White Mat, Dark Asphalt,
-            and High-Contrast Gray without resetting car position.
-
-        Args:
-            theme_name (str): Theme name from ``settings.SIM_AVAILABLE_THEMES``.
-
-        Returns:
-            None.
+        input: theme_name (str) theme identifier from settings.SIM_GUI_THEMES
+        output: None
         """
-        self._theme = get_theme(theme_name)
+        new_theme = get_theme(theme_name)
+        want_real_mini = new_theme.name == settings.SIM_THEME_PINK_MINI_RC
+        self._theme = new_theme
+        if want_real_mini != self._real_mini_rc_mode:
+            self._real_mini_rc_mode = want_real_mini
+            self._track = RacingTrack(real_mini_rc_mode=want_real_mini)
+            self._kinematics = CarKinematics(self._track, real_mini_rc_mode=want_real_mini)
+            self._renderer = FPVSimulatorRenderer(self._track, real_mini_rc_mode=want_real_mini)
+            if self._explicit_latency_ms is None:
+                self._latency_ms = settings.SIM_REALISTIC_LATENCY_MS if want_real_mini else 0.0
+                self._delay_steps = max(
+                    0,
+                    int(round(self._latency_ms / (settings.MS_PER_SECOND * settings.SIM_DT_SEC))),
+                )
+            self._wheel_pct = settings.WHEEL_PERCENT_CENTER
+            self._speed_pct = settings.SPEED_PERCENT_MIN
+            self._reset_delay_queue()
+            self._kinematics.reset()
+            self._trail.clear()
+            self._record_trail_point()
 
     def set_pose(self, x_m: float, y_m: float, yaw_rad: float) -> SimulationSnapshot:
         """Teleport the simulated vehicle to an explicit world pose and render.

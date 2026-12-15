@@ -54,25 +54,51 @@ class RacingTrack:
         ``TrackTheme`` for ultra-fast FPV ground-plane perspective remapping.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, real_mini_rc_mode: bool = False) -> None:
         """Build closed circuit centerline, borders, arclength table, and world bounds.
 
-        Description:
-            Generates evenly arc-length-resampled waypoints in meters, computes
-            left/right border offsets, and calculates world-to-pixel transforms.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: real_mini_rc_mode (bool) True to build the real-scale Pink Track #4 mini-RC layout
+        output: None
         """
-        # Metric control loop (meters) featuring:
-        # - Long bottom straightaway (y=0.0, x=0.0 -> 5.8)
-        # - Sharp 90-deg right-to-up corner (top-right in image y-down coords is bottom-right)
-        # - Inner U-turn hairpin chicane on the upper-middle section
-        # - Sweeping 90-deg corner back onto the start/finish straight
-        control_pts = np.array(settings.SIM_TRACK_CONTROL_POINTS, dtype=np.float64)
+        self._real_mini_rc_mode: bool = bool(real_mini_rc_mode)
+        self._lane_width_m: float = (
+            settings.SIM_REAL_TRACK_LANE_WIDTH_M
+            if self._real_mini_rc_mode
+            else settings.SIM_TRACK_LANE_WIDTH_M
+        )
+        self._border_width_m: float = (
+            settings.SIM_REAL_TRACK_BORDER_WIDTH_M
+            if self._real_mini_rc_mode
+            else settings.SIM_TRACK_BORDER_WIDTH_M
+        )
+        self._dash_width_m: float = (
+            settings.SIM_REAL_TRACK_DASH_WIDTH_M
+            if self._real_mini_rc_mode
+            else settings.SIM_TRACK_DASH_WIDTH_M
+        )
+        self._dash_length_m: float = (
+            settings.SIM_REAL_TRACK_DASH_LENGTH_M
+            if self._real_mini_rc_mode
+            else settings.SIM_TRACK_DASH_LENGTH_M
+        )
+        self._dash_gap_m: float = (
+            settings.SIM_REAL_TRACK_DASH_GAP_M
+            if self._real_mini_rc_mode
+            else settings.SIM_TRACK_DASH_GAP_M
+        )
+        self._mat_outer_margin_m: float = (
+            settings.SIM_REAL_MAT_OUTER_MARGIN_M
+            if self._real_mini_rc_mode
+            else settings.SIM_MAT_OUTER_MARGIN_M
+        )
+        control_pts = np.array(
+            (
+                settings.SIM_REAL_TRACK_CONTROL_POINTS
+                if self._real_mini_rc_mode
+                else settings.SIM_TRACK_CONTROL_POINTS
+            ),
+            dtype=np.float64,
+        )
 
         self._centerline: np.ndarray = self._build_uniform_closed_curve(
             control_pts,
@@ -101,22 +127,48 @@ class RacingTrack:
         )
         self._total_length_m: float = float(np.sum(seg_lengths))
 
-        half_w = settings.SIM_TRACK_LANE_WIDTH_M * 0.5
+        half_w = self._lane_width_m * 0.5
         self._left_border: np.ndarray = self._centerline - self._right_normals * half_w
         self._right_border: np.ndarray = self._centerline + self._right_normals * half_w
 
         # Metric world bounding box with generous room floor padding around the mat
-        pad = settings.SIM_WORLD_PADDING_M
+        pad = (
+            settings.SIM_REAL_WORLD_PADDING_M
+            if self._real_mini_rc_mode
+            else settings.SIM_WORLD_PADDING_M
+        )
         self._min_x: float = float(np.min(self._centerline[:, 0])) - pad
         self._max_x: float = float(np.max(self._centerline[:, 0])) + pad
         self._min_y: float = float(np.min(self._centerline[:, 1])) - pad
         self._max_y: float = float(np.max(self._centerline[:, 1])) + pad
 
-        self._ppm: float = settings.SIM_WORLD_PIXELS_PER_METER
+        self._ppm: float = (
+            settings.SIM_REAL_WORLD_PIXELS_PER_METER
+            if self._real_mini_rc_mode
+            else settings.SIM_WORLD_PIXELS_PER_METER
+        )
         self._world_w_px: int = int(math.ceil((self._max_x - self._min_x) * self._ppm))
         self._world_h_px: int = int(math.ceil((self._max_y - self._min_y) * self._ppm))
 
         self._texture_cache: Dict[str, np.ndarray] = {}
+
+    @property
+    def lane_width_m(self) -> float:
+        """Return physical track lane width in meters.
+
+        input: none
+        output: lane width float in meters
+        """
+        return self._lane_width_m
+
+    @property
+    def real_mini_rc_mode(self) -> bool:
+        """Return True when using real-scale Pink Track #4 mini-RC geometry.
+
+        input: none
+        output: boolean flag indicating real mini-RC scale
+        """
+        return self._real_mini_rc_mode
 
     @property
     def total_length_m(self) -> float:
@@ -239,7 +291,7 @@ class RacingTrack:
         progress = float(
             self._cumulative_s[nearest_idx] / max(settings.EPSILON_SAFE_DIV, self._total_length_m)
         )
-        max_allowed = settings.SIM_TRACK_LANE_WIDTH_M * settings.SIM_OFF_TRACK_MARGIN_RATIO
+        max_allowed = self._lane_width_m * settings.SIM_OFF_TRACK_MARGIN_RATIO
 
         return TrackQueryResult(
             nearest_index=nearest_idx,
@@ -278,7 +330,7 @@ class RacingTrack:
             settings.SIM_MIN_MAT_THICKNESS_PX,
             int(
                 round(
-                    (settings.SIM_TRACK_LANE_WIDTH_M + 2.0 * settings.SIM_MAT_OUTER_MARGIN_M)
+                    (self._lane_width_m + 2.0 * self._mat_outer_margin_m)
                     * self._ppm
                 )
             ),
@@ -293,8 +345,39 @@ class RacingTrack:
             lineType=cv2.LINE_AA,
         )
 
+        # In real-scale Pink Track #4 mode, paint the continuous rectangular foam mat & off-road warning sign
+        if self._real_mini_rc_mode:
+            pad_px = int(round(self._mat_outer_margin_m * self._ppm))
+            x0 = max(0, int(np.min(center_px[:, 0])) - pad_px)
+            y0 = max(0, int(np.min(center_px[:, 1])) - pad_px)
+            x1 = min(self._world_w_px - 1, int(np.max(center_px[:, 0])) + pad_px)
+            y1 = min(self._world_h_px - 1, int(np.max(center_px[:, 1])) + pad_px)
+            cv2.rectangle(canvas, (x0, y0), (x1, y1), theme.mat_bgr, -1)
+
+            # Off-road triangular warning sign outside solid borders (validates wall occlusion)
+            sx_m, sy_m = settings.SIM_REAL_WARNING_SIGN_POS_M
+            sign_u, sign_v = self.world_to_pixel(sx_m, sy_m)
+            half_s = settings.SIM_REAL_WARNING_SIGN_SIZE_M * 0.5 * self._ppm
+            tri = np.array(
+                [
+                    [int(round(sign_u)), int(round(sign_v - half_s))],
+                    [int(round(sign_u - half_s)), int(round(sign_v + half_s))],
+                    [int(round(sign_u + half_s)), int(round(sign_v + half_s))],
+                ],
+                dtype=np.int32,
+            )
+            cv2.fillConvexPoly(canvas, tri, settings.SIM_REAL_WARNING_SIGN_WHITE_BGR, cv2.LINE_AA)
+            cv2.polylines(
+                canvas,
+                [tri],
+                isClosed=True,
+                color=settings.SIM_REAL_WARNING_SIGN_RED_BGR,
+                thickness=settings.SIM_REAL_WARNING_SIGN_BORDER_PX,
+                lineType=cv2.LINE_AA,
+            )
+
         # Draw crisp solid left & right track borders
-        border_px = max(2, int(round(settings.SIM_TRACK_BORDER_WIDTH_M * self._ppm)))
+        border_px = max(2, int(round(self._border_width_m * self._ppm)))
         left_px = self._points_to_px_int(self._left_border)
         right_px = self._points_to_px_int(self._right_border)
         cv2.polylines(
@@ -315,9 +398,9 @@ class RacingTrack:
         )
 
         # Draw dashed center line spaced accurately in metric arc-length
-        dash_px = max(2, int(round(settings.SIM_TRACK_DASH_WIDTH_M * self._ppm)))
-        period = settings.SIM_TRACK_DASH_LENGTH_M + settings.SIM_TRACK_DASH_GAP_M
-        in_dash = (self._cumulative_s % period) < settings.SIM_TRACK_DASH_LENGTH_M
+        dash_px = max(2, int(round(self._dash_width_m * self._ppm)))
+        period = self._dash_length_m + self._dash_gap_m
+        in_dash = (self._cumulative_s % period) < self._dash_length_m
 
         idx = 0
         while idx < self._num_pts:

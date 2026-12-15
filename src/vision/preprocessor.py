@@ -844,7 +844,6 @@ class ColorAgnosticPreprocessor:
         input: roi_gray (np.ndarray blurred V-channel ROI), road_luma (float), polarity (str), road_mask (np.ndarray), sat_mask (Optional[np.ndarray]), led_glare_mask (Optional[np.ndarray])
         output: tuple of (cleaned_dash_mask, border_preserving_wall_mask) uint8 binary masks
         """
-        del road_luma  # Local neighborhood mean supersedes global row-band reference against shadows
         roi_h, roi_w = roi_gray.shape[:2]
         if not np.any(road_mask):
             empty = np.zeros((roi_h, roi_w), dtype=np.uint8)
@@ -877,13 +876,26 @@ class ColorAgnosticPreprocessor:
             ksize=(max(1, k_w), max(1, k_h)),
             borderType=cv2.BORDER_REPLICATE,
         )
+        road_ref_u8 = max(0, min(int(settings.BINARY_MASK_MAX_VAL), int(round(road_luma))))
         if polarity == settings.POLARITY_DARK_ON_LIGHT:
             diff = cv2.subtract(local_bg, roi_gray)
+            global_diff = cv2.subtract(road_ref_u8, roi_gray)
         else:
             diff = cv2.subtract(roi_gray, local_bg)
+            global_diff = cv2.subtract(roi_gray, road_ref_u8)
         _, contrast_mask = cv2.threshold(
             diff, local_thr, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY
         )
+        # Fill solid interiors of wide close-up dashes/borders where the local box filter falls inside the stroke
+        global_thr = max(
+            settings.GLOBAL_CONTRAST_FILL_MIN_DIFF,
+            int(round(float(local_thr) * settings.GLOBAL_CONTRAST_FILL_MULT)),
+        )
+        global_thr = max(1, min(int(settings.BINARY_MASK_MAX_VAL) - 1, global_thr))
+        _, global_fill_mask = cv2.threshold(
+            global_diff, global_thr, settings.BINARY_MASK_MAX_VAL, cv2.THRESH_BINARY
+        )
+        contrast_mask = cv2.bitwise_or(contrast_mask, global_fill_mask)
 
         if sat_mask is not None and sat_mask.shape[:2] == contrast_mask.shape[:2]:
             strong_markings = cv2.bitwise_or(contrast_mask, sat_mask)
