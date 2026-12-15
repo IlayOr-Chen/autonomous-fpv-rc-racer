@@ -186,11 +186,16 @@ class HybridStanleyPurePursuitController:
         d_alpha = min(settings.DERIV_EMA_ALPHA, dt_alpha)
         self._filt_d_e_near = (1.0 - d_alpha) * self._filt_d_e_near + d_alpha * raw_d_e
 
-        # Corridor-based cornering: resolve active corner direction ONLY when far preview shows a real curve
+        # Corridor-based cornering: resolve active corner direction from position-invariant bend + far slope
         if active_turn_dir != 0:
             active_sign = 1 if active_turn_dir > 0 else -1
+            bend_delta = (raw_far_lat - near_err_eff) * float(active_sign)
             far_curving_active = (
                 (raw_far_lat * float(active_sign)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+                or (
+                    bend_delta >= settings.CORNER_ACTIVE_BEND_DELTA
+                    and (psi_far * float(active_sign)) >= settings.CORNER_ACTIVE_SLOPE_THRESHOLD_RAD
+                )
             )
             corner_dir = active_sign if far_curving_active else 0
         elif abs(raw_far_lat) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD:
@@ -215,17 +220,20 @@ class HybridStanleyPurePursuitController:
         cte_eff_m_used = cte_eff_m
         deriv_used = self._filt_d_e_near
         if corner_dir != 0 and inner_wall_safe:
+            base_en_scale = (
+                settings.CORNER_INSIDE_EN_SCALE
+                if self._chassis.wheelbase_m < settings.SIM_CAR_WHEELBASE_M * 0.5
+                else settings.SIM_CORNER_INSIDE_EN_SCALE
+            )
             if inside_en_mag <= settings.CORNER_INSIDE_RAMP_START_EN:
-                en_scale = settings.CORNER_INSIDE_EN_SCALE
+                en_scale = base_en_scale
             else:
                 ramp_span = max(
                     settings.EPSILON_SAFE_DIV,
                     settings.CORNER_INSIDE_SAFE_EN_MAX - settings.CORNER_INSIDE_RAMP_START_EN,
                 )
                 ramp_t = min(1.0, (inside_en_mag - settings.CORNER_INSIDE_RAMP_START_EN) / ramp_span)
-                en_scale = settings.CORNER_INSIDE_EN_SCALE + (
-                    1.0 - settings.CORNER_INSIDE_EN_SCALE
-                ) * ramp_t
+                en_scale = base_en_scale + (1.0 - base_en_scale) * ramp_t
             if (lat_eff_used * float(corner_dir)) < 0.0:
                 lat_eff_used *= en_scale
                 cte_eff_m_used *= en_scale

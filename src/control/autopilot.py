@@ -898,8 +898,18 @@ class AutopilotController:
         elif tm_decision.active_direction != 0 and effective_lane_side == 0.0:
             effective_lane_side = float(tm_decision.active_direction)
 
-        # Full 100% steering lock inside high-curvature hairpins on live RC hardware (crosses 0.90 steering knee)
+        # Full 100% steering lock inside sharp corners & chained back-to-back turns on live RC hardware:
+        # progressive ramp on turn approach -> break cleanly to 100% / 0% lock until turn(s) finish!
         hairpin_full_lock_active = False
+        live_sharp_committed = (
+            self._is_live_rc_source
+            and (nav_decision.committed or self._committed_turn_dir != 0)
+            and (
+                abs(comp_near_slope) >= settings.LIVE_FULL_LOCK_ENTRY_SLOPE_RAD
+                or abs(comp_far_err) >= settings.LIVE_FULL_LOCK_ENTRY_FAR_ERR
+                or abs(curv) >= settings.SHARP_HAIRPIN_FULL_LOCK_CURVATURE
+            )
+        )
         if (
             self._is_live_rc_source
             and not boundary_turn_active
@@ -907,7 +917,8 @@ class AutopilotController:
             and not corridor_centered
             and not s_curve_opposite_ahead
             and (
-                abs(curv) >= settings.SHARP_HAIRPIN_FULL_LOCK_CURVATURE
+                live_sharp_committed
+                or abs(curv) >= settings.SHARP_HAIRPIN_FULL_LOCK_CURVATURE
                 or abs(comp_near_slope) >= settings.SHARP_HAIRPIN_FULL_LOCK_SLOPE_RAD
             )
         ):
@@ -924,7 +935,7 @@ class AutopilotController:
                     (hairpin_dir > 0 and right_b is not None and right_b < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
                     or (hairpin_dir < 0 and left_b is not None and (-left_b) < settings.NAV_COMMIT_WALL_ESCAPE_MARGIN)
                 )
-                inside_overshot = (vision.e_near * float(hairpin_dir)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR
+                inside_overshot = (vision.e_near * float(hairpin_dir)) <= -settings.CORNER_INSIDE_SAFE_EN_MAX
                 if not inner_too_close and not inside_overshot:
                     raw_wheel_pct = (
                         settings.WHEEL_PERCENT_MAX
@@ -949,10 +960,22 @@ class AutopilotController:
         if is_calm_straight:
             self._in_straight_lock = True
             self._straight_outlier_streak = 0
-            a_str = settings.STRAIGHT_LOCK_EMA_ALPHA
+            # Unwind briskly when returning from a sharp turn; apply calm 0.20 lock once near center
+            a_str = (
+                settings.STRAIGHT_LOCK_EMA_ALPHA
+                if abs(self._straight_smooth_wheel - settings.WHEEL_PERCENT_CENTER)
+                <= settings.STRAIGHT_LOCK_ENGAGE_DEV_PCT
+                else settings.STEER_OUTPUT_EMA_ALPHA
+            )
             self._straight_smooth_wheel = (
                 (1.0 - a_str) * self._straight_smooth_wheel + a_str * raw_wheel_pct
             )
+            if (
+                abs(self._straight_smooth_wheel - settings.WHEEL_PERCENT_CENTER)
+                <= settings.STRAIGHT_CENTER_SNAP_PCT
+                and abs(comp_far_err) < settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+            ):
+                self._straight_smooth_wheel = settings.WHEEL_PERCENT_CENTER
             raw_wheel_pct = self._straight_smooth_wheel
         elif (
             self._in_straight_lock
@@ -1039,6 +1062,16 @@ class AutopilotController:
                 (floor_inside_en_mag - settings.CORNER_INSIDE_RAMP_START_EN) / floor_span
             )
         floor_inner_safe = floor_wall_safe and floor_corridor_scale > 0.0
+        floor_bend_delta = (comp_far_err - comp_near_err) * float(floor_turn_dir) if floor_turn_dir != 0 else 0.0
+        floor_curve_active = (
+            boundary_turn_active
+            or (comp_far_err * float(floor_turn_dir)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+            or (
+                floor_bend_delta >= settings.CORNER_ACTIVE_BEND_DELTA
+                and (comp_far_slope * float(floor_turn_dir)) >= settings.CORNER_ACTIVE_SLOPE_THRESHOLD_RAD
+            )
+        )
+        floor_source_scale = 1.0 if self._is_live_rc_source else settings.SIM_TURN_FLOOR_SCALE
         if (
             floor_turn_dir != 0
             and floor_inner_safe
@@ -1046,10 +1079,7 @@ class AutopilotController:
             and not wall_overrode_nav
             and not in_recovery_now
             and not is_off_track
-            and (
-                boundary_turn_active
-                or (comp_far_err * float(floor_turn_dir)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
-            )
+            and floor_curve_active
         ):
             ef_mag = max(0.0, comp_far_err * float(floor_turn_dir))
             floor_offset = (
@@ -1059,6 +1089,7 @@ class AutopilotController:
                     + settings.TURN_FLOOR_EF_GAIN_PCT * ef_mag,
                 )
                 * floor_corridor_scale
+                * floor_source_scale
             )
             if floor_turn_dir > 0:
                 raw_wheel_pct = max(
@@ -1180,10 +1211,7 @@ class AutopilotController:
                 and floor_inner_safe
                 and not s_curve_opposite_ahead
                 and not wall_overrode_nav
-                and (
-                    boundary_turn_active
-                    or (comp_far_err * float(floor_turn_dir)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
-                )
+                and floor_curve_active
             ):
                 ef_mag = max(0.0, comp_far_err * float(floor_turn_dir))
                 min_hold = (
@@ -1196,6 +1224,7 @@ class AutopilotController:
                             + settings.TURN_FLOOR_EF_GAIN_PCT * ef_mag,
                         )
                         * floor_corridor_scale
+                        * floor_source_scale
                     )
                 )
                 if floor_turn_dir > 0 and final_wheel_pct >= settings.WHEEL_PERCENT_CENTER:
@@ -1335,10 +1364,23 @@ class AutopilotController:
         )
 
         # Case 2A: Both LEFT and RIGHT solid borders visible with clear road ahead -> corridor centering
-        # (Never fire blind full-lock turn memory when both solid borders visibly frame an open corridor!)
+        # (NEVER let corridor-midpoint steer opposite to an active committed turn when inner wall is safe!)
         left_x = vision.boundary.left_border_x_norm
         right_x = vision.boundary.right_border_x_norm
         front_dist = vision.front_wall_distance_norm
+        active_commit_dir = (
+            tm_direction
+            if tm_direction != 0
+            else (
+                self._committed_turn_dir
+                if self._committed_turn_dir != 0
+                else (
+                    nav_decision.direction
+                    if (nav_decision is not None and nav_decision.committed and nav_decision.direction != 0)
+                    else 0
+                )
+            )
+        )
         if (
             vision.boundary_visible
             and left_x is not None
@@ -1348,16 +1390,22 @@ class AutopilotController:
             and front_dist >= settings.FRONT_WALL_TURN_DIST_NORM
         ):
             corridor_mid = 0.5 * (left_x + right_x)
-            center_wheel = max(
-                settings.WHEEL_PERCENT_MIN,
-                min(
-                    settings.WHEEL_PERCENT_MAX,
-                    settings.WHEEL_PERCENT_CENTER
-                    + settings.CORRIDOR_CENTER_STEER_GAIN_PCT * corridor_mid,
-                ),
-            )
             mid_dir = 1 if corridor_mid > 0.0 else (-1 if corridor_mid < 0.0 else 0)
-            return (True, center_wheel, safe_spd, mid_dir)
+            inner_safe_for_commit = (
+                active_commit_dir == 0
+                or (active_commit_dir > 0 and right_x >= settings.CORNER_INNER_WALL_SAFETY_MARGIN)
+                or (active_commit_dir < 0 and (-left_x) >= settings.CORNER_INNER_WALL_SAFETY_MARGIN)
+            )
+            if active_commit_dir == 0 or not inner_safe_for_commit or mid_dir == active_commit_dir:
+                center_wheel = max(
+                    settings.WHEEL_PERCENT_MIN,
+                    min(
+                        settings.WHEEL_PERCENT_MAX,
+                        settings.WHEEL_PERCENT_CENTER
+                        + settings.CORRIDOR_CENTER_STEER_GAIN_PCT * corridor_mid,
+                    ),
+                )
+                return (True, center_wheel, safe_spd, mid_dir)
 
         # Case 2B: Single solid border or front-crossing hairpin wall -> resolve turn direction first
         # so inside-overshoot and inner-wall safety guards protect EVERY resolved turn direction

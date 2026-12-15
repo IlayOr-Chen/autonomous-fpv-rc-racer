@@ -3581,3 +3581,107 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         assert snap.state.off_track_violations == 0
         assert snap.state.elapsed_time_sec < 22.0
         assert mean_delta_wheel < 6.0
+
+    def test_live_rc_progressive_50_to_ramp_to_100_chained_turns_and_no_case2a_flip(self) -> None:
+        """Verify Live RC drives 50% straight, ramps into turn, holds 100%/0% through chained turns, and resists Case 2A flips.
+
+        input: self
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        def _vis(
+            ns: float,
+            fs: float,
+            en: float,
+            ef: float,
+            curv: float,
+            ndv: bool = True,
+            lb: float = -0.70,
+            rb: float = 0.70,
+        ) -> VisionResult:
+            """Create a synthetic VisionResult for progressive turn-profile verification.
+
+            input: ns (float), fs (float), en (float), ef (float), curv (float), ndv (bool), lb (float), rb (float)
+            output: VisionResult
+            """
+            pts = [(320, 340), (340, 290), (400, 240)] if ndv else []
+            return VisionResult(
+                frame_width=640,
+                frame_height=360,
+                roi_y_start=180,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=165.0,
+                tracking=LaneTrackingResult(
+                    detected=ndv,
+                    using_turn_memory=False,
+                    confidence=0.92 if ndv else 0.0,
+                    center_points=pts,
+                    dashed_points=pts,
+                    near_dashed_valid=ndv,
+                ),
+                slope=SlopeAnalysis(
+                    segments=[LaneSegment((320, 340), (340, 290), ns, 50.0)] if ndv else [],
+                    near_slope=ns,
+                    far_slope=fs,
+                    curvature=curv,
+                    lateral_error=en,
+                    target_point=(340, 290) if ndv else None,
+                    near_lateral_error=en,
+                    far_lateral_error=ef,
+                ),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+                boundary=RoadBoundaryObservation(
+                    boundary_visible=True,
+                    boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                    left_border_x_norm=lb,
+                    right_border_x_norm=rb,
+                    front_wall_distance_norm=0.75,
+                ),
+            )
+
+        # 1. Calm straight -> exact 50.0%
+        straight_v = _vis(0.01, 0.02, 0.02, 0.02, 0.01)
+        for _ in range(4):
+            cmd = auto.compute_command(straight_v, dt=settings.SIM_DT_SEC)
+        assert cmd.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
+
+        # 2. Turn approach -> rises moderately above 50% (progressive entry)
+        approach_v = _vis(0.14, 0.48, 0.05, 0.38, 0.35)
+        for _ in range(4):
+            cmd = auto.compute_command(approach_v, dt=settings.SIM_DT_SEC)
+        assert 55.0 < cmd.wheel_pct < 90.0
+
+        # 3. Sharp RIGHT turn -> breaks cleanly to 100% full lock and holds through chained 2nd RIGHT turn
+        sharp_r = _vis(0.50, 0.72, -0.25, 0.65, 0.55)
+        for _ in range(4):
+            cmd = auto.compute_command(sharp_r, dt=settings.SIM_DT_SEC)
+            assert cmd.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+
+        chained_r = _vis(0.18, 0.66, -0.35, 0.62, 0.52)
+        for _ in range(4):
+            cmd = auto.compute_command(chained_r, dt=settings.SIM_DT_SEC)
+            assert cmd.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+
+        # 4. 1-frame dash blink mid-RIGHT-turn with lb=-1.0, rb=+0.63 (f=52 bug) -> NEVER counter-steers LEFT!
+        blink_v = _vis(0.0, 0.0, -0.25, 0.41, 0.0, ndv=False, lb=-1.0, rb=0.63)
+        cmd_blink = auto.compute_command(blink_v, dt=settings.SIM_DT_SEC)
+        assert cmd_blink.wheel_pct > settings.WHEEL_PERCENT_CENTER
+
+        # 5. Exit straight -> returns cleanly back toward 50.0%
+        for _ in range(8):
+            cmd_exit = auto.compute_command(straight_v, dt=settings.SIM_DT_SEC)
+        assert abs(cmd_exit.wheel_pct - settings.WHEEL_PERCENT_CENTER) <= 3.0
+
+        # 6. Opposite sharp LEFT turn -> breaks cleanly to 0% full left lock
+        sharp_l = _vis(-0.50, -0.72, 0.25, -0.65, -0.55)
+        for _ in range(5):
+            cmd_l = auto.compute_command(sharp_l, dt=settings.SIM_DT_SEC)
+        assert cmd_l.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MIN)

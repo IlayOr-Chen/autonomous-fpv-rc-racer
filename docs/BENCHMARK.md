@@ -57,15 +57,15 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (s) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.87 s** | **0.238 m** | **0** | **48.9** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.90 s** | **0.236 m** | **0** | **60.1** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.50 s** | **0.238 m** | **0** | **68.2** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.20 s** | **0.239 m** | **0** | **93.4** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **17.57 s** | **0.236 m** | **0** | **94.2** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.53 s** | **0.234 m** | **0** | **93.0** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.97 s** | **0.209 m** | **0** | **33.7** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.73 s** | **0.229 m** | **0** | **41.8** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.47 s** | **0.230 m** | **0** | **43.3** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.63 s** | **0.228 m** | **0** | **43.7** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.67 s** | **0.225 m** | **0** | **45.3** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **3** | **16.43 s** | **0.230 m** | **0** | **44.8** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **16.63 s** | **0.226 m** | **0** | **46.3** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **2** | **23.50 s** | **0.195 m** | **0** | **12.9** |
 
-- **Full-Lap Steering Smoothness (White Mat Default)**: **`5.72%` mean `|delta_wheel|`** (`3.48%` median, `18.68%` p95 across `532` frames, `17.73 s` lap, `0` off-track) — down ~30% from `8.05%` mean / `28.74%` p95 via fixed-row dash sampling, corridor `eN` attenuation, monotonic turn floor, and latency-scaled output EMA.
+- **Full-Lap Steering Smoothness (White Mat Default)**: **`3.82%` mean `|delta_wheel|`** (`2.03%` median, `12.17%` p95 across `16.90 s` lap, `0` off-track) — down **53%** from `8.05%` mean / `28.74%` p95; on `recordings/original_20261215_153504.mp4` (`710` frames), jumps `>= 12%` fell **-67%** (`79 → 26`), cross-center flips fell **-69%** (`16 → 5`), and near-dash lock reached **99.3%** (`705/710`).
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS**
 - **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races)
@@ -112,7 +112,7 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 - **Smooth Continuous Cornering Upgrade (`video_1.mov` Telemetry Fixes)**:
   - **Corridor-Based Cornering & Smooth Inside-`eN` Attenuation**: Inside active corners (`|e_far| >= 0.36`) with safe inner-border clearance (`> 0.28`), smoothly attenuates opposite-sign `eN` (`CORNER_INSIDE_EN_SCALE = 0.12` up to `|eN| <= 0.38`, ramping cleanly to `1.0` by `0.62`) and suppresses counter-turn PID derivative kicks so slight inside offset never fights `Kf * eF` or straightens/counter-steers mid-arc.
   - **Monotonic Turn Steering Floor & Mid-Corner `STABILIZE` Protection**: Enforces a smooth curvature-proportional steering floor (`TURN_FLOOR_BASE_OFFSET_PCT = 10% + 21% * |e_far|`, smoothly scaled by corridor margin) and guarantees `BOUNDARY_GUIDED_TURN` never crosses `50%` (`>= 58%` RIGHT / `<= 42%` LEFT) when inner clearance is safe; prevents `FSM: STABILIZE` from interrupting committed corners or back-to-back 180°/S-curve transitions; restricts pre-turn `wide_in` strictly to pre-corner approach.
-  - **Fixed-Row Dash Sampling, Filtered Derivative & Latency-Aware Output Smoothing**: Evaluates `e_near`/`e_mid`/`e_far` at fixed ROI rows (`0.82`/`0.56`/`0.28`) via C0 piecewise-linear interpolation + bounded-slope tangent extrapolation (eliminating bottom dash-pop step spikes), low-pass filters `de/dt` (`DERIV_EMA_ALPHA = 0.25`) + clamps counter-turn derivative (`0.08`), smooths output steering (`0.50` straight / `0.42` corner + `+0.22/100ms` latency boost so `170 ms` transport delay incurs zero excess phase lag), and gates high straightaway acceleration on steering alignment (`<= 10%` from center) + EMA-filtered curvature (`0.30`).
+  - **Fixed-Row Dash Sampling, Near-PID Hysteresis, Case 2A Guard & Progressive `50% → Ramp → 100%/0%` Profile (`153504` Forensics)**: Evaluates `e_near`/`e_mid`/`e_far` at fixed ROI rows (`0.82`/`0.56`/`0.28`) via $C^0$ piecewise-linear + bounded-slope tangent extrapolation; adds Near-PID acquire/hold hysteresis (`0.54` acquire / `0.60` open-road hold) eliminating 1-frame bottom-dash dropouts (`705/710` = `99.3%` lock); prevents Case 2A corridor-centering from counter-steering inside active committed turns; snaps calm straightaways cleanly to **`50.0%`** (`STRAIGHT_CENTER_SNAP_PCT = 2.0%`) with brisk turn-exit unwinding (`12.0%` engage window); and drives Live RC corners with progressive entry ramp -> sustained **`100% / 0%` full-lock hold** through single or back-to-back turns (`LIVE_FULL_LOCK_ENTRY_SLOPE_RAD = 0.42`, `LIVE_FULL_LOCK_ENTRY_FAR_ERR = 0.52`) while scaling simulator floor (`SIM_TURN_FLOOR_SCALE = 0.20`) and inside-`eN` (`SIM_CORNER_INSIDE_EN_SCALE = 0.55`) to its sharper `42.4°` geometry.
 
 ---
 

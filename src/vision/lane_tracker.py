@@ -289,9 +289,24 @@ class BottomUpLaneTracker:
             camera_center_offset_pct=camera_center_offset_pct,
             chassis_profile=chassis_profile,
         )
-        # Strict Near-PID Zone Gate: anchor dash MUST lie in lower NEAR_PID_ZONE_RATIO of ROI
-        # Reject isolated 1-blob artifacts on extreme frame edges or near a closing front wall (e.g. 4מ / glare wall fragment)
-        near_pid_y_min_work = float(roi_h) * (1.0 - settings.NEAR_PID_ZONE_RATIO)
+        # Strict Near-PID Zone Gate with acquire/hold hysteresis:
+        # require lower NEAR_PID_ZONE_RATIO (0.54) to acquire a new chain or when a front wall is ahead;
+        # hold an already-locked multi-dash chain up to NEAR_PID_ZONE_HOLD_RATIO (0.60) across bottom-dash exits.
+        open_road_ahead = (
+            boundary is None
+            or not boundary.boundary_visible
+            or boundary.front_wall_distance_norm >= settings.FRONT_WALL_TURN_DIST_NORM
+        )
+        active_near_zone_ratio = (
+            settings.NEAR_PID_ZONE_HOLD_RATIO
+            if (
+                self._last_chain_len >= settings.MIN_POINTS_FOR_SLOPE
+                and len(chain) >= settings.MIN_POINTS_FOR_SLOPE
+                and open_road_ahead
+            )
+            else settings.NEAR_PID_ZONE_RATIO
+        )
+        near_pid_y_min_work = float(roi_h) * (1.0 - active_near_zone_ratio)
         has_near_pid_anchor = bool(chain) and (chain[0].cy >= near_pid_y_min_work)
         min_single_confirm_area = (
             float(settings.DASH_MIN_AREA_PX * settings.DASH_SOLIDITY_MIN_AREA_FACTOR) * area_scale
