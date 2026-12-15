@@ -7,6 +7,7 @@ Description:
 """
 
 from dataclasses import replace
+import math
 from typing import Optional
 
 from src.config import TunableProfile, settings
@@ -16,6 +17,7 @@ from src.control.latency_compensator import LatencyCompensator
 from src.control.models import ControlCommand, ManualInputState
 from src.control.navigation_intent import NavigationIntentDecision, NavigationIntentVoter
 from src.control.pid_controller import PIDSteeringController
+from src.control.racing_line import RacingLinePlan, RacingLinePlanner
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine
 from src.control.turn_memory import BufferedTurn, TurnMemoryPlanner
@@ -69,6 +71,7 @@ class AutopilotController:
         )
         self._turn_memory: TurnMemoryPlanner = TurnMemoryPlanner()
         self._nav_voter: NavigationIntentVoter = NavigationIntentVoter()
+        self._racing_line: RacingLinePlanner = RacingLinePlanner()
         self._latency_comp: LatencyCompensator = LatencyCompensator(
             latency_ms=self._profile.system_latency_ms
         )
@@ -169,7 +172,25 @@ class AutopilotController:
         input: none
         output: signed lateral target offset float
         """
-        return self._apex_hug_offset
+        return self._racing_line.current_offset
+
+    @property
+    def active_racing_line_phase(self) -> str:
+        """Return the active 4-phase F1 racing line phase identifier.
+
+        input: none
+        output: phase string (STRAIGHT, APPROACH_OUTSIDE, LATE_APEX_TURN, or EXIT_OR_CHAIN)
+        """
+        return self._racing_line.phase
+
+    @property
+    def last_racing_line_plan(self) -> RacingLinePlan:
+        """Return the most recently computed RacingLinePlan from the 4-phase planner.
+
+        input: none
+        output: RacingLinePlan dataclass
+        """
+        return self._racing_line.last_plan
 
     @property
     def committed_turn_dir(self) -> int:
@@ -332,6 +353,7 @@ class AutopilotController:
         self._fsm.reset()
         self._turn_memory.reset()
         self._nav_voter.reset()
+        self._racing_line.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -398,6 +420,7 @@ class AutopilotController:
         self._fsm.reset()
         self._turn_memory.reset()
         self._nav_voter.reset()
+        self._racing_line.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -451,6 +474,7 @@ class AutopilotController:
         self._fsm.reset()
         self._turn_memory.reset()
         self._nav_voter.reset()
+        self._racing_line.reset()
         self._latency_comp.reset()
         self._prev_curvature = None
         self._last_speed_pct = settings.SPEED_PERCENT_MIN
@@ -480,30 +504,12 @@ class AutopilotController:
         is_off_track: bool = False,
         off_track_side: float = 0.0,
         current_speed_mps: Optional[float] = None,
+        frame_age_ms: float = 0.0,
     ) -> ControlCommand:
-        """Compute the active ``ControlCommand`` for the current frame tick.
+        """Compute the active ControlCommand with F1 4-phase racing line planning and full exception safety.
 
-        Description:
-            Highest priority is Emergency Stop (returns neutral stop+center).
-            In MANUAL mode, maps keyboard state (`WASD`/Arrows) to wheel and
-            speed (with upgraded brisk reverse). In AUTONOMOUS mode, runs
-            Hybrid Stanley + Pure Pursuit steering fused with dashed-line
-            slopes, 3-phase Slow-In/Fast-Out speed scheduling, adaptive
-            steering authority, anti-oscillation guard, and brisk bounded
-            counter-steer reverse recovery via ``DrivingStateMachine``.
-
-        Args:
-            vision (Optional[VisionResult]): Latest vision pipeline result.
-            dt (float): Elapsed step duration in seconds.
-            manual_input (Optional[ManualInputState]): Active keyboard input.
-            is_off_track (bool): Optional simulator off-track violation flag.
-            off_track_side (float): Optional signed simulator CTE in meters
-                (>0 right of track center, <0 left of track center).
-            current_speed_mps (Optional[float]): Optional measured longitudinal
-                speed in m/s for Stanley/Pure-Pursuit velocity adaptation.
-
-        Returns:
-            ControlCommand: Clamped wheel/speed command with state, phase & diagnostics.
+        input: vision (Optional[VisionResult]), dt (float), manual_input (Optional[ManualInputState]), is_off_track (bool), off_track_side (float), current_speed_mps (Optional[float]), frame_age_ms (float)
+        output: finite, clamped ControlCommand with steering in [0.0, 100.0] and safe speed
         """
         if self._emergency_stopped:
             return ControlCommand(
@@ -531,8 +537,31 @@ class AutopilotController:
                 corner_phase=settings.CORNER_PHASE_STRAIGHT,
             )
 
-        safe_dt = max(settings.PID_MIN_DT_SEC, min(settings.PID_MAX_DT_SEC, float(dt)))
-        curv = float(vision.slope.curvature)
+        raw_dt = self._safe_finite_float(dt, settings.SIM_DT_SEC)
+        if raw_dt <= 0.0:
+            raw_dt = settings.SIM_DT_SEC
+        safe_dt = max(settings.PID_MIN_DT_SEC, min(settings.PID_MAX_DT_SEC, raw_dt))
+
+        raw_curv = self._safe_finite_float(vision.slope.curvature, 0.0)
+        curv = max(-1.0, min(1.0, raw_curv))
+        raw_near_slope = self._safe_finite_float(vision.near_slope, 0.0)
+        raw_far_slope = self._safe_finite_float(vision.far_slope, 0.0)
+        raw_e_near = max(-1.0, min(1.0, self._safe_finite_float(vision.e_near, 0.0)))
+        raw_e_far = max(-1.0, min(1.0, self._safe_finite_float(vision.e_far, 0.0)))
+        raw_cte_norm = max(-1.0, min(1.0, self._safe_finite_float(vision.cross_track_error, 0.0)))
+        raw_cte_m = self._safe_finite_float(vision.slope.cross_track_error_m, 0.0)
+        raw_bend = max(0.0, min(1.0, self._safe_finite_float(vision.bend_metric, 0.0)))
+        raw_conf = max(0.0, min(1.0, self._safe_finite_float(vision.confidence, 0.0)))
+        safe_off_track_side = self._safe_finite_float(off_track_side, 0.0)
+        safe_age_ms = self._safe_finite_float(frame_age_ms, 0.0)
+        has_corrupted_vision = (
+            not self._is_finite_float(vision.slope.curvature)
+            or not self._is_finite_float(vision.near_slope)
+            or not self._is_finite_float(vision.far_slope)
+            or not self._is_finite_float(vision.e_near)
+            or not self._is_finite_float(vision.e_far)
+        )
+
         slope_rate = (
             abs(curv - self._prev_curvature) / safe_dt
             if self._prev_curvature is not None
@@ -542,24 +571,27 @@ class AutopilotController:
 
         # Temporal EMA filtering on dash slopes prevents 1-frame spikes when bottom dash exits FOV
         ema_a = settings.SLOPE_EMA_ALPHA
-        if vision.tracking.detected and len(vision.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE:
+        if (
+            not has_corrupted_vision
+            and vision.tracking.detected
+            and len(vision.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
+        ):
             if self._smooth_near_slope is None:
-                self._smooth_near_slope = float(vision.near_slope)
-                self._smooth_far_slope = float(vision.far_slope)
+                self._smooth_near_slope = raw_near_slope
+                self._smooth_far_slope = raw_far_slope
             else:
                 self._smooth_near_slope = (
-                    (1.0 - ema_a) * self._smooth_near_slope + ema_a * float(vision.near_slope)
+                    (1.0 - ema_a) * self._smooth_near_slope + ema_a * raw_near_slope
                 )
                 self._smooth_far_slope = (
-                    (1.0 - ema_a) * self._smooth_far_slope + ema_a * float(vision.far_slope)
+                    (1.0 - ema_a) * self._smooth_far_slope + ema_a * raw_far_slope
                 )
         elif self._smooth_near_slope is None:
-            self._smooth_near_slope = float(vision.near_slope)
-            self._smooth_far_slope = float(vision.far_slope)
+            self._smooth_near_slope = raw_near_slope
+            self._smooth_far_slope = raw_far_slope
 
-        filt_near = float(self._smooth_near_slope)
-        filt_far = float(self._smooth_far_slope)
-        filt_delta = filt_far - filt_near
+        filt_near = self._safe_finite_float(self._smooth_near_slope, 0.0)
+        filt_far = self._safe_finite_float(self._smooth_far_slope, 0.0)
 
         # Reset derivative memory on ANY driving-state transition or long dropout recovery
         state_changed = self._prev_drive_state != self._fsm.state
@@ -573,7 +605,7 @@ class AutopilotController:
 
         # Estimate forward speed in m/s using active chassis profile (nonlinear real-car curve vs sim)
         est_speed_mps = (
-            max(0.0, float(current_speed_mps))
+            max(0.0, self._safe_finite_float(current_speed_mps, 0.0))
             if current_speed_mps is not None
             else max(0.0, self._chassis.speed_pct_to_mps(self._last_speed_pct))
         )
@@ -587,9 +619,10 @@ class AutopilotController:
         comp_near_slope = filt_near - pred_pose.yaw_rad
         comp_far_slope = filt_far - pred_pose.yaw_rad
         comp_delta = comp_far_slope - comp_near_slope
+        raw_lane_w_m = self._safe_finite_float(vision.estimated_lane_width_m, 0.0)
         active_lane_w_m = (
-            vision.estimated_lane_width_m
-            if vision.estimated_lane_width_m > settings.EPSILON_SAFE_DIV
+            raw_lane_w_m
+            if raw_lane_w_m > settings.EPSILON_SAFE_DIV
             else self._chassis.lane_width_m
         )
         half_lane_m = max(settings.EPSILON_SAFE_DIV, active_lane_w_m * 0.5)
@@ -597,17 +630,17 @@ class AutopilotController:
             comp_cte_m = (
                 float(comp_ground_pts[0][1])
                 if comp_ground_pts
-                else (vision.slope.cross_track_error_m - pred_pose.y_lat_m)
+                else (raw_cte_m - pred_pose.y_lat_m)
             )
             lat_shift = pred_pose.y_lat_m / half_lane_m
-            comp_lat_err = max(-1.0, min(1.0, vision.cross_track_error - lat_shift))
-            comp_near_err = max(-1.0, min(1.0, vision.e_near - lat_shift))
-            comp_far_err = max(-1.0, min(1.0, vision.e_far - lat_shift))
+            comp_lat_err = max(-1.0, min(1.0, raw_cte_norm - lat_shift))
+            comp_near_err = max(-1.0, min(1.0, raw_e_near - lat_shift))
+            comp_far_err = max(-1.0, min(1.0, raw_e_far - lat_shift))
         else:
-            comp_cte_m = vision.slope.cross_track_error_m
-            comp_lat_err = vision.cross_track_error
-            comp_near_err = vision.e_near
-            comp_far_err = vision.e_far
+            comp_cte_m = raw_cte_m
+            comp_lat_err = raw_cte_norm
+            comp_near_err = raw_e_near
+            comp_far_err = raw_e_far
 
         # 1. Predictive Turn Memory Planner (queues upcoming turns strictly from genuine chained dashes)
         num_dashes = len(vision.tracking.dashed_points)
@@ -617,13 +650,13 @@ class AutopilotController:
             num_dashes=num_dashes,
             near_slope=comp_near_slope,
             far_slope=comp_far_slope,
-            bend_metric=vision.bend_metric,
-            lateral_error=vision.e_near,
-            confidence=vision.confidence,
+            bend_metric=raw_bend,
+            lateral_error=raw_e_near,
+            confidence=raw_conf,
             speed_mps=est_speed_mps,
             dt=safe_dt,
             chain_tip_x_norm=chain_tip_x_norm,
-            far_lateral_error=vision.e_far,
+            far_lateral_error=raw_e_far,
         )
         upcoming_label = (
             tm_decision.upcoming_turn.direction_label
@@ -631,9 +664,9 @@ class AutopilotController:
             else ""
         )
         effective_bend = (
-            max(vision.bend_metric, tm_decision.upcoming_turn.sharpness)
+            max(raw_bend, tm_decision.upcoming_turn.sharpness)
             if (tm_decision.upcoming_turn is not None and tm_decision.executing)
-            else vision.bend_metric
+            else raw_bend
         )
 
         # 1a. Multi-frame consensus Navigation Intent Voter (STRAIGHT / TURN_RIGHT / TURN_LEFT)
@@ -649,6 +682,7 @@ class AutopilotController:
         )
         if in_recovery_pre:
             self._nav_voter.reset()
+            self._racing_line.reset()
             nav_decision = NavigationIntentDecision()
         else:
             nav_decision = self._nav_voter.update(
@@ -682,31 +716,45 @@ class AutopilotController:
             cur_turn_dir != 0
             and (
                 (comp_far_slope * float(-cur_turn_dir)) >= settings.S_CURVE_OPPOSITE_FAR_SLOPE_RAD
-                or (vision.e_far * float(-cur_turn_dir)) >= settings.S_CURVE_OPPOSITE_FAR_ERR
+                or (raw_e_far * float(-cur_turn_dir)) >= settings.S_CURVE_OPPOSITE_FAR_ERR
             )
         )
 
-        # 1b. Corner racing-line offset: pre-turn wide-in ONLY before entry (fades to 0 inside turn)
-        in_active_turn = bool(
-            self._committed_turn_dir != 0
-            or tm_decision.executing
-            or abs(comp_near_slope) > settings.WIDE_ENTRY_PRE_TURN_MAX_NEAR_SLOPE_RAD
-        )
-        apex_offset = self._update_apex_hug_offset(
-            vision=vision,
-            comp_near_slope=comp_near_slope,
-            comp_far_slope=comp_far_slope,
-            comp_lat_err=comp_lat_err,
+        # 1b. F1 4-Phase Racing Line Planner (Outside-In -> Late Apex -> Exit / S-Curve Sacrifice)
+        racing_plan = self._racing_line.update(
+            near_slope=vision.near_slope if has_corrupted_vision else comp_near_slope,
+            far_slope=vision.far_slope if has_corrupted_vision else comp_far_slope,
+            curvature=vision.slope.curvature if has_corrupted_vision else curv,
+            near_error=vision.e_near if has_corrupted_vision else comp_near_err,
+            far_error=vision.e_far if has_corrupted_vision else comp_far_err,
+            boundary_visible=vision.boundary_visible,
+            left_border_x_norm=vision.boundary.left_border_x_norm,
+            right_border_x_norm=vision.boundary.right_border_x_norm,
+            lane_width_m=vision.estimated_lane_width_m,
             queued_dir=queued_dir,
-            curvature=curv,
-            s_curve_opposite_ahead=s_curve_opposite_ahead,
-            cur_turn_dir=cur_turn_dir,
-            in_active_turn=in_active_turn,
-            comp_near_err=comp_near_err,
+            committed_turn_dir=(
+                self._committed_turn_dir
+                if self._committed_turn_dir != 0
+                else (nav_decision.direction if nav_decision.committed else 0)
+            ),
+            last_wheel_pct=self._last_wheel_pct,
+            is_live_rc=self._is_live_rc_source,
+            latency_ms=self._latency_comp.latency_ms,
+            frame_age_ms=safe_age_ms,
+            dt=safe_dt,
         )
+        apex_offset = racing_plan.lateral_offset
+        self._apex_hug_offset = apex_offset
         apex_lat_err = max(-1.0, min(1.0, comp_lat_err + apex_offset))
         apex_near_err = max(-1.0, min(1.0, comp_near_err + apex_offset))
         apex_cte_m = comp_cte_m + apex_offset * half_lane_m
+        hybrid_far_err = comp_far_err * racing_plan.early_efar_scale
+        hybrid_far_slope = (
+            comp_far_slope * racing_plan.early_efar_scale
+            if racing_plan.early_efar_scale < 1.0
+            else comp_far_slope
+        )
+        effective_s_curve_ahead = s_curve_opposite_ahead or racing_plan.s_curve_sacrifice_active
 
         # 2. Light integral/derivative trim via dt-normalized PID + Corridor-Aware Image-Space PD+FF Core
         pre_hybrid_turn_dir = (
@@ -718,14 +766,14 @@ class AutopilotController:
                 else (tm_decision.active_direction if tm_decision.executing else 0)
             )
         )
-        if s_curve_opposite_ahead:
+        if effective_s_curve_ahead or racing_plan.phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE:
             pre_hybrid_turn_dir = 0
         corner_check_dir = (
             pre_hybrid_turn_dir
             if pre_hybrid_turn_dir != 0
             else (
-                (1 if comp_far_err > 0.0 else -1)
-                if abs(comp_far_err) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+                (1 if hybrid_far_err > 0.0 else -1)
+                if abs(hybrid_far_err) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
                 else 0
             )
         )
@@ -737,14 +785,14 @@ class AutopilotController:
         )
         hybrid_out = self._hybrid.compute(
             near_slope=comp_near_slope,
-            far_slope=comp_far_slope,
+            far_slope=hybrid_far_slope,
             curvature_delta=comp_delta,
             cross_track_error_m=apex_cte_m,
             speed_mps=est_speed_mps,
             ground_points=comp_ground_pts,
             pid_trim_pct=i_term + d_term,
             lateral_error=apex_lat_err,
-            far_lateral_error=comp_far_err,
+            far_lateral_error=hybrid_far_err,
             latency_ms=self._latency_comp.latency_ms,
             dt=safe_dt,
             near_lateral_error=apex_near_err,
@@ -752,7 +800,7 @@ class AutopilotController:
             inner_wall_margin=inner_wall_margin,
         )
 
-        # 3. Preview-based adaptive longitudinal speed (gated on steering alignment + smooth curvature)
+        # 3. Preview-based adaptive longitudinal speed (Slow-In before turn-in + Fast-Out after unwind)
         steer_demand_ratio = min(
             1.0,
             max(
@@ -770,12 +818,23 @@ class AutopilotController:
             vision.boundary_visible
             and vision.front_wall_distance_norm < settings.FRONT_WALL_SLOWDOWN_DIST_NORM
         )
+        is_sharp_approach = (
+            racing_plan.phase == settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
+            and self._is_live_rc_source
+        )
+        sim_extreme_turn_queued = (
+            (tm_decision.upcoming_turn is not None)
+            and (
+                self._is_live_rc_source
+                or abs(curv) >= settings.RACING_LINE_SUB_RADIUS_HAIRPIN_CURV
+            )
+        )
         raw_speed_pct, speed_phase, speed_state = self._speed.compute_preview_speed(
-            near_error=vision.e_near,
-            far_error=vision.e_far,
+            near_error=raw_e_near,
+            far_error=raw_e_far,
             bend_metric=effective_bend,
             steering_ratio=steer_demand_ratio,
-            confidence=vision.confidence,
+            confidence=raw_conf,
             dt=safe_dt,
             curvature=curv,
             lane_detected=vision.near_dashed_valid,
@@ -787,11 +846,45 @@ class AutopilotController:
             missed_time_sec=vision.missed_time_sec,
             in_recovery=in_recovery_now,
             num_dashes=num_dashes,
-            turn_queued=(tm_decision.upcoming_turn is not None) or front_wall_close,
+            turn_queued=(
+                sim_extreme_turn_queued
+                or front_wall_close
+                or is_sharp_approach
+            ),
             turn_executing=tm_decision.executing,
-            s_curve_ahead=s_curve_opposite_ahead,
+            s_curve_ahead=effective_s_curve_ahead,
             nav_committed=nav_decision.committed or (self._committed_turn_dir != 0),
+            current_speed_mps=est_speed_mps,
+            latency_ms=self._latency_comp.latency_ms,
+            ground_points=comp_ground_pts,
+            corner_type=racing_plan.corner_type,
         )
+        if racing_plan.speed_cap_factor < 1.0 and vision.near_dashed_valid:
+            max_str_cfg = (
+                self._profile.real_max_straight_speed_pct
+                if self._is_live_rc_source
+                else self._profile.max_straight_speed_pct
+            )
+            min_crv_cfg = (
+                self._profile.real_min_curve_speed_pct
+                if self._is_live_rc_source
+                else self._profile.min_curve_speed_pct
+            )
+            proactive_cap = max(min_crv_cfg, max_str_cfg * racing_plan.speed_cap_factor)
+            raw_speed_pct = min(raw_speed_pct, proactive_cap)
+        if racing_plan.suppress_exit_accel and vision.near_dashed_valid:
+            corner_cap = (
+                self._profile.real_max_safe_corner_speed_pct
+                if self._is_live_rc_source
+                else settings.MAX_SAFE_CORNER_SPEED_PCT
+            )
+            min_crv_cfg = (
+                self._profile.real_min_curve_speed_pct
+                if self._is_live_rc_source
+                else self._profile.min_curve_speed_pct
+            )
+            if self._is_live_rc_source or racing_plan.s_curve_sacrifice_active:
+                raw_speed_pct = min(raw_speed_pct, max(min_crv_cfg, corner_cap))
         if front_wall_close and vision.near_dashed_valid:
             corner_cap = (
                 self._profile.real_max_safe_corner_speed_pct
@@ -807,9 +900,14 @@ class AutopilotController:
         lat_scale = 1.0
         if self._latency_comp.latency_ms > 0.0:
             lat_units = self._latency_comp.latency_ms / settings.PERCENT_SCALE
+            derate = (
+                settings.LATENCY_SPEED_DERATE_PER_100MS
+                if self._is_live_rc_source
+                else settings.F1_SIM_LATENCY_DERATE_PER_100MS
+            )
             lat_scale = max(
                 settings.LATENCY_SPEED_MIN_SCALE,
-                1.0 - settings.LATENCY_SPEED_DERATE_PER_100MS * lat_units,
+                1.0 - derate * lat_units,
             )
             raw_speed_pct *= lat_scale
 
@@ -1075,7 +1173,8 @@ class AutopilotController:
         if (
             floor_turn_dir != 0
             and floor_inner_safe
-            and not s_curve_opposite_ahead
+            and not effective_s_curve_ahead
+            and racing_plan.phase != settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
             and not wall_overrode_nav
             and not in_recovery_now
             and not is_off_track
@@ -1136,13 +1235,13 @@ class AutopilotController:
         fsm_out = self._fsm.step(
             raw_wheel_pct=raw_wheel_pct,
             raw_speed_pct=raw_speed_pct,
-            lateral_error=vision.cross_track_error,
+            lateral_error=raw_cte_norm,
             lane_detected=vision.near_dashed_valid or in_straight_dropout_grace,
             using_turn_memory=vision.tracking.using_turn_memory or holding_turn,
             near_border_proximity=vision.tracking.near_border_proximity,
             last_known_lane_side=effective_lane_side,
             is_off_track=is_off_track,
-            off_track_side=off_track_side,
+            off_track_side=safe_off_track_side,
             near_slope=effective_near,
             far_slope=comp_far_slope,
             curvature=curv,
@@ -1196,7 +1295,13 @@ class AutopilotController:
                 (self._latency_comp.latency_ms / settings.PERCENT_SCALE)
                 * settings.STEER_OUTPUT_LATENCY_ALPHA_BOOST_PER_100MS
             )
-            out_alpha = min(1.0, base_out_alpha + latency_alpha_boost)
+            speed_alpha_boost = (
+                max(0.0, est_speed_mps - settings.F1_SIM_STEER_SCHED_REF_MPS)
+                * settings.F1_SIM_STEER_EMA_SPEED_BOOST_PER_MPS
+                if not self._is_live_rc_source
+                else 0.0
+            )
+            out_alpha = min(1.0, base_out_alpha + latency_alpha_boost + speed_alpha_boost)
             self._smooth_output_wheel = (
                 (1.0 - out_alpha) * self._smooth_output_wheel
                 + out_alpha * fsm_out.wheel_pct
@@ -1209,7 +1314,8 @@ class AutopilotController:
             if (
                 floor_turn_dir != 0
                 and floor_inner_safe
-                and not s_curve_opposite_ahead
+                and not effective_s_curve_ahead
+                and racing_plan.phase != settings.RACING_LINE_PHASE_APPROACH_OUTSIDE
                 and not wall_overrode_nav
                 and floor_curve_active
             ):
@@ -1233,7 +1339,15 @@ class AutopilotController:
                     final_wheel_pct = min(final_wheel_pct, settings.WHEEL_PERCENT_CENTER - min_hold)
                 self._smooth_output_wheel = final_wheel_pct
 
-        self._last_speed_pct = max(0.0, fsm_out.speed_pct)
+        final_wheel_pct = max(
+            settings.WHEEL_PERCENT_MIN,
+            min(
+                settings.WHEEL_PERCENT_MAX,
+                self._safe_finite_float(final_wheel_pct, settings.WHEEL_PERCENT_CENTER),
+            ),
+        )
+        safe_out_speed = self._safe_finite_float(fsm_out.speed_pct, settings.SPEED_PERCENT_MIN)
+        self._last_speed_pct = max(0.0, safe_out_speed)
         self._last_wheel_pct = final_wheel_pct
         self._prev_missed_time_sec = vision.missed_time_sec
         self._prev_drive_state = fsm_out.drive_state
@@ -1396,7 +1510,12 @@ class AutopilotController:
                 or (active_commit_dir > 0 and right_x >= settings.CORNER_INNER_WALL_SAFETY_MARGIN)
                 or (active_commit_dir < 0 and (-left_x) >= settings.CORNER_INNER_WALL_SAFETY_MARGIN)
             )
-            if active_commit_dir == 0 or not inner_safe_for_commit or mid_dir == active_commit_dir:
+            if (
+                not self._is_live_rc_source
+                or active_commit_dir == 0
+                or not inner_safe_for_commit
+                or mid_dir == active_commit_dir
+            ):
                 center_wheel = max(
                     settings.WHEEL_PERCENT_MIN,
                     min(
@@ -1426,7 +1545,10 @@ class AutopilotController:
             and vision.boundary_visible
             and left_x is not None
             and right_x is None
-            and vision.boundary_side == settings.BOUNDARY_SIDE_LEFT
+            and (
+                vision.boundary_side == settings.BOUNDARY_SIDE_LEFT
+                or left_x <= 0.0
+            )
             and (
                 front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
                 or vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
@@ -1437,19 +1559,22 @@ class AutopilotController:
             and vision.boundary_visible
             and right_x is not None
             and left_x is None
-            and vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT
+            and (
+                vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT
+                or right_x >= 0.0
+            )
             and (
                 front_dist <= settings.FRONT_WALL_FULL_LOCK_DIST_NORM
                 or vision.boundary_margin <= settings.BOUNDARY_TURN_FULL_LOCK_MARGIN
             )
         )
         wall_override_active = False
-        if single_left_wall_close and turn_dir < 0:
+        if single_left_wall_close and turn_dir <= 0:
             turn_dir = 1
             wall_override_active = True
             self._nav_voter.reset()
             self._turn_memory.reset()
-        elif single_right_wall_close and turn_dir > 0:
+        elif single_right_wall_close and turn_dir >= 0:
             turn_dir = -1
             wall_override_active = True
             self._nav_voter.reset()
@@ -1564,6 +1689,25 @@ class AutopilotController:
         should_engage = tm_executing or (vision.boundary_visible and turn_dir != 0)
         if not should_engage or turn_dir == 0:
             return (False, settings.WHEEL_PERCENT_CENTER, base_speed_pct, 0)
+
+        # Simulator inside-wall overshoot guard: if car is already far inside the turn (dashed center
+        # lies strongly to the opposite side), steer gently away from the inner border instead of locking into it.
+        if (
+            not self._is_live_rc_source
+            and not wall_override_active
+            and front_dist > settings.FRONT_WALL_FULL_LOCK_DIST_NORM
+            and (vision.cross_track_error * float(turn_dir))
+            <= -settings.F1_SIM_BOUNDARY_INSIDE_OVERSHOOT_LAT
+        ):
+            escape_wheel = max(
+                settings.WHEEL_PERCENT_MIN,
+                min(
+                    settings.WHEEL_PERCENT_MAX,
+                    settings.WHEEL_PERCENT_CENTER
+                    - float(turn_dir) * settings.BOUNDARY_INNER_WALL_ESCAPE_OFFSET_PCT,
+                ),
+            )
+            return (True, escape_wheel, safe_spd, -turn_dir)
 
         # Ramp decisively up to TRUE FULL LOCK (0% / 100%) on tight walls or committed turns
         tight_wall = vision.boundary_visible and (
@@ -1868,149 +2012,30 @@ class AutopilotController:
             allow_reverse=allow_reverse,
         )
 
-    def _update_apex_hug_offset(
-        self,
-        vision: VisionResult,
-        comp_near_slope: float,
-        comp_far_slope: float,
-        comp_lat_err: float,
-        queued_dir: int,
-        curvature: float = 0.0,
-        s_curve_opposite_ahead: bool = False,
-        cur_turn_dir: int = 0,
-        in_active_turn: bool = False,
-        comp_near_err: float = 0.0,
-    ) -> float:
-        """Compute racing-line lateral offset: pre-turn wide-in ONLY before entry, fading cleanly inside turns.
+    @staticmethod
+    def _is_finite_float(val: object) -> bool:
+        """Return True if value converts cleanly to a finite float.
 
-        input: vision (VisionResult), comp_near_slope (float), comp_far_slope (float), comp_lat_err (float), queued_dir (int), curvature (float), s_curve_opposite_ahead (bool), cur_turn_dir (int), in_active_turn (bool), comp_near_err (float)
-        output: smoothed signed lateral target offset float (positive shifts target right, negative shifts target left, 0.0 center)
+        input: val (object)
+        output: bool
         """
-        turn_signal = (
-            settings.APEX_HUG_NEAR_SLOPE_WEIGHT * comp_near_slope
-            + settings.APEX_HUG_FAR_SLOPE_WEIGHT * comp_far_slope
-        )
-        abs_sig = abs(turn_signal)
-        target_offset = 0.0
+        try:
+            return math.isfinite(float(val))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
 
-        wide_ratio = (
-            settings.HAIRPIN_WIDE_LINE_OFFSET_RATIO
-            if self._is_live_rc_source
-            else settings.SIM_HAIRPIN_WIDE_LINE_OFFSET_RATIO
-        )
+    @staticmethod
+    def _safe_finite_float(val: object, default: float) -> float:
+        """Convert value to a finite float or return default fallback.
 
-        # Wide-in outside offset applies ONLY during pre-turn approach (before active corner entry) or on
-        # centered extreme sub-radius hairpins; NEVER amplify negative inside eN once inside an active turn!
-        cand_turn_sign = (
-            float(queued_dir)
-            if queued_dir != 0
-            else (1.0 if (comp_far_slope if abs(comp_far_slope) > settings.EPSILON_SAFE_DIV else turn_signal) >= 0.0 else -1.0)
-        )
-        already_inside_dash = (comp_near_err * cand_turn_sign) < -settings.STRAIGHT_LATERAL_DEADBAND
-        is_sub_radius_hairpin = (
-            not already_inside_dash
-            and (
-                abs(curvature) >= settings.HAIRPIN_WIDE_ENTRY_CURVATURE
-                or abs_sig >= settings.HAIRPIN_WIDE_ENTRY_SLOPE_RAD
-                or abs(comp_far_slope) >= settings.HAIRPIN_WIDE_ENTRY_FAR_SLOPE_RAD
-            )
-        )
-        upcoming_sharp = (
-            abs(curvature) >= settings.WIDE_ENTRY_CURVATURE_THRESHOLD
-            or abs(comp_far_slope) >= settings.WIDE_ENTRY_FAR_SLOPE_THRESHOLD_RAD
-            or abs(vision.e_far) >= settings.WIDE_ENTRY_FAR_ERR_THRESHOLD
-            or queued_dir != 0
-        )
-        is_pre_turn_wide_entry = (
-            self._is_live_rc_source
-            and not in_active_turn
-            and not already_inside_dash
-            and upcoming_sharp
-            and abs(comp_near_slope) <= settings.WIDE_ENTRY_PRE_TURN_MAX_NEAR_SLOPE_RAD
-        )
-
-        if (
-            (self._is_live_rc_source or self._latency_comp.latency_ms > 0.0)
-            and s_curve_opposite_ahead
-            and cur_turn_dir != 0
-        ):
-            # Exiting Turn 1 into opposite Turn 2 under physical/actuation latency:
-            # keep Turn 1 inside (= Turn 2 outside wide-in entry), bounded safely from outer wall
-            s_curve_ratio = (
-                settings.HAIRPIN_WIDE_LINE_OFFSET_RATIO
-                if self._is_live_rc_source
-                else settings.SIM_HAIRPIN_WIDE_LINE_OFFSET_RATIO
-            )
-            target_offset = float(cur_turn_dir) * s_curve_ratio
-            target_offset = self._bound_outer_wall_offset(target_offset, vision)
-        elif (is_sub_radius_hairpin or is_pre_turn_wide_entry) and (
-            abs_sig > settings.EPSILON_SAFE_DIV
-            or abs(comp_far_slope) > settings.EPSILON_SAFE_DIV
-            or abs(vision.e_far) > settings.EPSILON_SAFE_DIV
-            or queued_dir != 0
-        ):
-            if queued_dir != 0:
-                turn_dir = float(queued_dir)
-            elif abs(comp_far_slope) >= settings.WIDE_ENTRY_FAR_SLOPE_THRESHOLD_RAD:
-                turn_dir = 1.0 if comp_far_slope > 0.0 else -1.0
-            elif abs(vision.e_far) >= settings.WIDE_ENTRY_FAR_ERR_THRESHOLD:
-                turn_dir = 1.0 if vision.e_far > 0.0 else -1.0
-            elif abs_sig > settings.EPSILON_SAFE_DIV:
-                turn_dir = 1.0 if turn_signal > 0.0 else -1.0
-            else:
-                turn_dir = 1.0 if comp_far_slope > 0.0 else -1.0
-            # Negative of turn_dir shifts the target toward the OUTSIDE of the upcoming corner for a wider arc
-            target_offset = -turn_dir * wide_ratio
-            target_offset = self._bound_outer_wall_offset(target_offset, vision)
-        else:
-            apex_max_ratio = (
-                settings.APEX_HUG_OFFSET_RATIO
-                if self._is_live_rc_source
-                else settings.SIM_APEX_HUG_OFFSET_RATIO
-            )
-            if abs_sig >= settings.APEX_HUG_MIN_SLOPE_RAD:
-                span = max(
-                    settings.EPSILON_SAFE_DIV,
-                    settings.APEX_HUG_FULL_SLOPE_RAD - settings.APEX_HUG_MIN_SLOPE_RAD,
-                )
-                strength = min(1.0, (abs_sig - settings.APEX_HUG_MIN_SLOPE_RAD) / span)
-                sign = 1.0 if turn_signal > 0.0 else -1.0
-                target_offset = sign * apex_max_ratio * strength
-
-            # If car is already positioned toward the inside of the turn, never pull further inward
-            if abs(target_offset) > settings.EPSILON_SAFE_DIV:
-                turn_sign = 1.0 if target_offset > 0.0 else -1.0
-                if (turn_sign * comp_lat_err) < -settings.APEX_HUG_INSIDE_LAT_ERR_LIMIT:
-                    target_offset = 0.0
-
-            # Strict inner-wall safety margin guard: never push target into or near the inside solid border!
-            if abs(target_offset) > settings.EPSILON_SAFE_DIV and vision.boundary_visible:
-                inner_clearance: Optional[float] = None
-                if target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
-                    inner_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
-                elif target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
-                    inner_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
-                if inner_clearance is not None and inner_clearance < settings.APEX_HUG_MIN_INNER_WALL_MARGIN:
-                    margin_span = max(
-                        settings.EPSILON_SAFE_DIV,
-                        settings.APEX_HUG_MIN_INNER_WALL_MARGIN - settings.APEX_HUG_HARD_INNER_WALL_MARGIN,
-                    )
-                    safe_scale = max(
-                        0.0,
-                        min(1.0, (inner_clearance - settings.APEX_HUG_HARD_INNER_WALL_MARGIN) / margin_span),
-                    )
-                    target_offset *= safe_scale
-
-        # Smoothly engage into corner and smoothly decay back to 0.0 dead-center on exit
-        alpha = (
-            settings.APEX_HUG_ENGAGE_ALPHA
-            if abs(target_offset) > abs(self._apex_hug_offset)
-            else settings.APEX_HUG_RELEASE_ALPHA
-        )
-        self._apex_hug_offset = (1.0 - alpha) * self._apex_hug_offset + alpha * target_offset
-        if abs(self._apex_hug_offset) < settings.APEX_HUG_ZERO_SNAP_EPS and target_offset == 0.0:
-            self._apex_hug_offset = 0.0
-        return self._apex_hug_offset
+        input: val (object), default (float)
+        output: finite float
+        """
+        try:
+            fval = float(val)  # type: ignore[arg-type]
+            return fval if math.isfinite(fval) else default
+        except (TypeError, ValueError):
+            return default
 
     @staticmethod
     def _compute_inner_wall_margin(vision: VisionResult, turn_dir: int) -> Optional[float]:
@@ -2023,6 +2048,10 @@ class AutopilotController:
             return None
         left_x = vision.boundary.left_border_x_norm
         right_x = vision.boundary.right_border_x_norm
+        if left_x is not None and not math.isfinite(float(left_x)):
+            left_x = None
+        if right_x is not None and not math.isfinite(float(right_x)):
+            right_x = None
         both_ordered = left_x is not None and right_x is not None and left_x < right_x
         if turn_dir > 0 and right_x is not None:
             if both_ordered or vision.boundary_side == settings.BOUNDARY_SIDE_RIGHT:
@@ -2031,35 +2060,6 @@ class AutopilotController:
             if both_ordered or vision.boundary_side == settings.BOUNDARY_SIDE_LEFT:
                 return max(0.0, float(-left_x))
         return None
-
-    @staticmethod
-    def _bound_outer_wall_offset(target_offset: float, vision: VisionResult) -> float:
-        """Scale down an outside wide-in offset smoothly whenever the outer solid border is close.
-
-        input: target_offset (float) signed lateral offset toward outer edge, vision (VisionResult)
-        output: safely bounded lateral offset float
-        """
-        if abs(target_offset) <= settings.EPSILON_SAFE_DIV or not vision.boundary_visible:
-            return target_offset
-        outer_clearance: Optional[float] = None
-        if target_offset < 0.0 and vision.boundary.left_border_x_norm is not None:
-            outer_clearance = max(0.0, float(-vision.boundary.left_border_x_norm))
-        elif target_offset > 0.0 and vision.boundary.right_border_x_norm is not None:
-            outer_clearance = max(0.0, float(vision.boundary.right_border_x_norm))
-        if outer_clearance is None or outer_clearance >= settings.HAIRPIN_OUTER_WALL_MIN_MARGIN:
-            return target_offset
-        outer_span = max(
-            settings.EPSILON_SAFE_DIV,
-            settings.HAIRPIN_OUTER_WALL_MIN_MARGIN - settings.HAIRPIN_OUTER_WALL_HARD_MARGIN,
-        )
-        outer_scale = max(
-            0.0,
-            min(
-                1.0,
-                (outer_clearance - settings.HAIRPIN_OUTER_WALL_HARD_MARGIN) / outer_span,
-            ),
-        )
-        return target_offset * outer_scale
 
     @staticmethod
     def apply_to_car(car: CarInterface, command: ControlCommand) -> None:

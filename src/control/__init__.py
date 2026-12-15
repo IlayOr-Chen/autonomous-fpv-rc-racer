@@ -17,6 +17,7 @@ from src.control.latency_compensator import LatencyCompensator, PredictedPose
 from src.control.models import ControlCommand, ManualInputState
 from src.control.navigation_intent import NavigationIntentDecision, NavigationIntentVoter
 from src.control.pid_controller import PIDSteeringController
+from src.control.racing_line import RacingLinePlan, RacingLinePlanner
 from src.control.speed_controller import AdaptiveSpeedController
 from src.control.state_machine import DrivingStateMachine, StateMachineOutput
 from src.control.turn_memory import BufferedTurn, TurnMemoryDecision, TurnMemoryPlanner
@@ -37,6 +38,8 @@ __all__ = [
     "NavigationIntentVoter",
     "PIDSteeringController",
     "PredictedPose",
+    "RacingLinePlan",
+    "RacingLinePlanner",
     "StateMachineOutput",
     "TurnMemoryDecision",
     "TurnMemoryPlanner",

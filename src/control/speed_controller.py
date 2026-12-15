@@ -14,7 +14,7 @@ Description:
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 from src.config import TunableProfile, settings
 
@@ -318,6 +318,127 @@ class AdaptiveSpeedController:
         )
         return (clamped_speed, phase)
 
+    @staticmethod
+    def estimate_physical_curvature(
+        curvature: float,
+        bend_metric: float,
+        near_slope: float,
+        far_slope: float,
+        ground_points: Optional[Sequence[Tuple[float, float]]] = None,
+        is_live_rc: bool = False,
+    ) -> float:
+        """Estimate physical road curvature magnitude |kappa| in 1/m from multi-zone vision and ground geometry.
+
+        input: curvature (float), bend_metric (float), near_slope (float), far_slope (float), ground_points (Optional[Sequence[Tuple[float, float]]]), is_live_rc (bool)
+        output: non-negative physical curvature magnitude kappa in 1/m
+        """
+        curv_mag = 1.0 if not math.isfinite(curvature) else min(1.0, abs(float(curvature)))
+        bend_mag = 1.0 if not math.isfinite(bend_metric) else max(0.0, min(1.0, float(bend_metric)))
+        abs_near = 0.0 if not math.isfinite(near_slope) else abs(float(near_slope))
+        abs_far = 0.0 if not math.isfinite(far_slope) else abs(float(far_slope))
+
+        slope_blend = max(
+            settings.F1_KAPPA_NEAR_SLOPE_WEIGHT * abs_near
+            + settings.F1_KAPPA_FAR_SLOPE_WEIGHT * abs_far,
+            abs_far,
+        ) / max(settings.EPSILON_SAFE_DIV, settings.F1_KAPPA_SLOPE_NORM_RAD)
+        slope_norm = min(1.0, slope_blend)
+        norm_signal = max(
+            settings.F1_KAPPA_CURVATURE_WEIGHT * curv_mag
+            + settings.F1_KAPPA_BEND_WEIGHT * bend_mag,
+            slope_norm,
+        )
+        kappa_scale = (
+            settings.F1_REAL_CURVATURE_TO_KAPPA_SCALE
+            if is_live_rc
+            else settings.F1_SIM_CURVATURE_TO_KAPPA_SCALE
+        )
+        vision_kappa = norm_signal * kappa_scale
+
+        # Optional 3-point Menger curvature from metric ground-plane dash coordinates (z_fwd, y_lat)
+        if ground_points is not None and len(ground_points) >= settings.F1_GROUND_FIT_MIN_POINTS:
+            valid_pts = [
+                (float(pt[0]), float(pt[1]))
+                for pt in ground_points
+                if len(pt) >= 2 and math.isfinite(float(pt[0])) and math.isfinite(float(pt[1]))
+            ]
+            if len(valid_pts) >= settings.F1_GROUND_FIT_MIN_POINTS:
+                p0 = valid_pts[0]
+                p1 = valid_pts[len(valid_pts) // 2]
+                p2 = valid_pts[-1]
+                a = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                b = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                c = math.hypot(p2[0] - p0[0], p2[1] - p0[1])
+                if c >= settings.F1_GROUND_FIT_MIN_SPAN_M and (a * b * c) > settings.EPSILON_SAFE_DIV:
+                    twice_area = abs(
+                        (p1[0] - p0[0]) * (p2[1] - p0[1])
+                        - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                    )
+                    menger_kappa = (2.0 * twice_area) / (a * b * c)
+                    max_k = (
+                        settings.F1_GROUND_FIT_MAX_KAPPA_REAL
+                        if is_live_rc
+                        else settings.F1_GROUND_FIT_MAX_KAPPA_SIM
+                    )
+                    clamped_menger = min(max_k, menger_kappa)
+                    w_g = settings.F1_GROUND_FIT_BLEND_WEIGHT
+                    return max(0.0, (1.0 - w_g) * vision_kappa + w_g * clamped_menger)
+        return max(0.0, vision_kappa)
+
+    @staticmethod
+    def compute_curvature_speed_limit_mps(
+        kappa_inv_m: float,
+        is_live_rc: bool = False,
+    ) -> float:
+        """Compute F1 lateral-grip speed ceiling v_max(kappa) = sqrt(a_lat_max / max(kappa_min, |kappa|)).
+
+        input: kappa_inv_m (float) road curvature magnitude in 1/m, is_live_rc (bool)
+        output: curvature-limited speed ceiling in m/s clamped to active chassis top speed
+        """
+        chassis = settings.REAL_CHASSIS_PROFILE if is_live_rc else settings.SIM_CHASSIS_PROFILE
+        a_lat_max = settings.F1_REAL_A_LAT_MAX_MPS2 if is_live_rc else settings.F1_SIM_A_LAT_MAX_MPS2
+        raw_k = abs(float(kappa_inv_m)) if math.isfinite(kappa_inv_m) else settings.F1_GROUND_FIT_MAX_KAPPA_SIM
+        eff_k = max(settings.F1_MIN_KAPPA_INV_M, raw_k)
+        v_limit = math.sqrt(max(0.0, a_lat_max) / eff_k)
+        return max(0.0, min(chassis.max_speed_mps, v_limit))
+
+    @staticmethod
+    def compute_braking_distance_m(
+        current_speed_mps: float,
+        target_corner_speed_mps: float,
+        latency_ms: float = 0.0,
+        is_live_rc: bool = False,
+    ) -> float:
+        """Compute kinematic braking distance d_brake = max(0, v^2 - v_corner^2)/(2*a_brake) + v*tau_latency.
+
+        input: current_speed_mps (float), target_corner_speed_mps (float), latency_ms (float), is_live_rc (bool)
+        output: required braking + reaction lookahead distance in meters
+        """
+        v_now = max(0.0, float(current_speed_mps)) if math.isfinite(current_speed_mps) else 0.0
+        v_tgt = max(0.0, float(target_corner_speed_mps)) if math.isfinite(target_corner_speed_mps) else 0.0
+        tau_sec = max(0.0, float(latency_ms) if math.isfinite(latency_ms) else 0.0) * settings.F1_LATENCY_MS_TO_SEC
+        a_brake = settings.F1_REAL_A_BRAKE_MPS2 if is_live_rc else settings.F1_SIM_A_BRAKE_MPS2
+        kinematic_d = max(0.0, (v_now * v_now) - (v_tgt * v_tgt)) / max(
+            settings.EPSILON_SAFE_DIV, 2.0 * a_brake
+        )
+        reaction_d = v_now * tau_sec
+        return kinematic_d + reaction_d
+
+    @staticmethod
+    def compute_friction_circle_scale(
+        steering_ratio: float,
+        is_live_rc: bool = False,
+    ) -> float:
+        """Compute remaining longitudinal traction budget (1 - |steer|^p) clamped to safe floor.
+
+        input: steering_ratio (float) normalized steering magnitude in [0, 1], is_live_rc (bool)
+        output: friction-circle longitudinal throttle multiplier in [min_grip, 1.0]
+        """
+        steer_mag = max(0.0, min(1.0, abs(float(steering_ratio)) if math.isfinite(steering_ratio) else 1.0))
+        exponent = settings.F1_FRICTION_EXPONENT_REAL if is_live_rc else settings.F1_FRICTION_EXPONENT_SIM
+        min_grip = settings.F1_FRICTION_MIN_GRIP_REAL if is_live_rc else settings.F1_FRICTION_MIN_GRIP_SIM
+        return max(min_grip, min(1.0, 1.0 - (steer_mag ** exponent)))
+
     def compute_preview_speed(
         self,
         near_error: float,
@@ -340,10 +461,14 @@ class AdaptiveSpeedController:
         turn_executing: bool = False,
         s_curve_ahead: bool = False,
         nav_committed: bool = False,
+        current_speed_mps: Optional[float] = None,
+        latency_ms: float = 0.0,
+        ground_points: Optional[Sequence[Tuple[float, float]]] = None,
+        corner_type: str = settings.CORNER_TYPE_STRAIGHT,
     ) -> Tuple[float, str, str]:
-        """Compute preview-governed target speed with early high-speed braking, back-to-back corner hold, and S-curve suppression.
+        """Compute F1 curvature-limited, braking-point-scheduled, friction-circle-coupled target speed.
 
-        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool), num_dashes (int), turn_queued (bool), turn_executing (bool), s_curve_ahead (bool), nav_committed (bool)
+        input: near_error (float), far_error (float), bend_metric (float), steering_ratio (float), confidence (float), dt (float), curvature (float), lane_detected (bool), using_turn_memory (bool), slope_rate (float), near_slope (float), far_slope (float), curvature_delta (float), missed_time_sec (float), in_recovery (bool), num_dashes (int), turn_queued (bool), turn_executing (bool), s_curve_ahead (bool), nav_committed (bool), current_speed_mps (Optional[float]), latency_ms (float), ground_points (Optional[Sequence[Tuple[float, float]]]), corner_type (str)
         output: tuple of (commanded_speed_pct, corner_phase, speed_state)
         """
         safe_dt = max(
@@ -492,7 +617,68 @@ class AdaptiveSpeedController:
             if self._speed_state == settings.SPEED_STATE_RECOVERY and lane_detected:
                 self._speed_state = settings.SPEED_STATE_APPROACHING_TURN
 
-        # 3. Preview demand from bend anticipation, near error, and steering demand magnitude
+        # 3. F1 Continuous Curvature-Limited Speed Law + Kinematic Braking Window + Friction Circle
+        chassis = settings.REAL_CHASSIS_PROFILE if self._is_live_rc else settings.SIM_CHASSIS_PROFILE
+        kappa_inv_m = self.estimate_physical_curvature(
+            curvature=self._filt_curvature,
+            bend_metric=bend_mag,
+            near_slope=abs_near,
+            far_slope=abs_far,
+            ground_points=ground_points,
+            is_live_rc=self._is_live_rc,
+        )
+        v_curv_mps = self.compute_curvature_speed_limit_mps(kappa_inv_m, is_live_rc=self._is_live_rc)
+        v_curv_ratio = v_curv_mps / max(settings.EPSILON_SAFE_DIV, chassis.max_speed_mps)
+        v_curv_pct = max(
+            effective_min_spd,
+            min(effective_max_spd, effective_max_spd * v_curv_ratio),
+        )
+        friction_scale = self.compute_friction_circle_scale(steer_mag, is_live_rc=self._is_live_rc)
+        v_friction_pct = effective_min_spd + (effective_max_spd - effective_min_spd) * friction_scale
+
+        # Kinematic braking-point check: hold straightaway speed until d_corner <= d_brake + margin
+        v_curr_mps = (
+            max(0.0, float(current_speed_mps))
+            if (current_speed_mps is not None and math.isfinite(current_speed_mps))
+            else chassis.speed_pct_to_mps(
+                self._last_commanded_speed
+                if self._last_commanded_speed is not None
+                else effective_cruise_spd
+            )
+        )
+        d_brake_m = self.compute_braking_distance_m(
+            current_speed_mps=v_curr_mps,
+            target_corner_speed_mps=v_curv_mps,
+            latency_ms=latency_ms,
+            is_live_rc=self._is_live_rc,
+        )
+        preview_dist_m = (
+            settings.F1_REAL_FAR_PREVIEW_DIST_M
+            if self._is_live_rc
+            else settings.F1_SIM_FAR_PREVIEW_DIST_M
+        )
+        brake_margin_m = (
+            settings.F1_REAL_BRAKE_MARGIN_M
+            if self._is_live_rc
+            else settings.F1_SIM_BRAKE_MARGIN_M
+        )
+        abs_delta = abs(float(curvature_delta)) if math.isfinite(curvature_delta) else 0.0
+        urgency = max(
+            bend_mag,
+            e_far_mag,
+            min(1.0, abs_far / max(settings.EPSILON_SAFE_DIV, settings.F1_KAPPA_SLOPE_NORM_RAD)),
+            min(1.0, abs_delta / max(settings.EPSILON_SAFE_DIV, settings.BRAKE_ENTRY_MAX_DELTA_RAD)),
+        )
+        est_corner_dist_m = preview_dist_m * max(
+            settings.F1_BRAKE_URGENCY_DIST_MIN_RATIO,
+            1.0 - (1.0 - settings.F1_BRAKE_URGENCY_DIST_MIN_RATIO) * urgency,
+        )
+        in_braking_window = (
+            (d_brake_m + brake_margin_m) >= est_corner_dist_m
+            or abs_delta >= settings.BRAKE_ENTRY_CURV_DELTA_RAD
+        )
+
+        # Preview demand from bend anticipation, near error, and steering demand magnitude
         preview_demand = min(
             1.0,
             settings.SPEED_BEND_WEIGHT * bend_mag
@@ -503,19 +689,42 @@ class AdaptiveSpeedController:
             effective_max_spd - effective_min_spd
         )
 
+        # Sharp corner hard cap applies strictly to Live RC, queued/executing turns, S-curves, or extreme hairpins
+        is_hard_sharp_cap = (
+            self._is_live_rc
+            or turn_queued
+            or turn_executing
+            or s_curve_ahead
+            or (
+                bend_mag >= settings.F1_SHARP_CAP_BEND
+                and steer_mag >= settings.F1_SHARP_CAP_STEER_RATIO
+            )
+        )
+
         if self._speed_state == settings.SPEED_STATE_STRAIGHT:
             target_speed = max(base_speed, preview_target)
+            if not self._is_live_rc:
+                target_speed = min(effective_max_spd, max(target_speed, min(v_curv_pct, v_friction_pct)))
             if num_dashes < settings.STRAIGHT_HIGH_SPEED_MIN_DASHES:
                 target_speed = min(target_speed, effective_cruise_spd)
         elif self._speed_state == settings.SPEED_STATE_APPROACHING_TURN:
-            approach_cap = effective_min_spd + settings.SPEED_APPROACH_CAP_FRACTION * (
-                effective_max_spd - effective_min_spd
-            )
-            target_speed = min(base_speed, preview_target, approach_cap, safe_corner_cap)
+            if is_hard_sharp_cap:
+                approach_cap = effective_min_spd + settings.SPEED_APPROACH_CAP_FRACTION * (
+                    effective_max_spd - effective_min_spd
+                )
+                target_speed = min(base_speed, preview_target, approach_cap, safe_corner_cap)
+            elif in_braking_window:
+                target_speed = min(base_speed, v_curv_pct, v_friction_pct)
+            else:
+                # Outside kinematic braking window on approach -> stay fast up to curvature ceiling
+                target_speed = min(effective_max_spd, v_curv_pct, v_friction_pct)
             if phase == settings.CORNER_PHASE_STRAIGHT:
                 phase = settings.CORNER_PHASE_BRAKE_ENTRY
         elif self._speed_state == settings.SPEED_STATE_TURNING:
-            target_speed = min(base_speed, preview_target, safe_corner_cap)
+            if is_hard_sharp_cap:
+                target_speed = min(base_speed, preview_target, safe_corner_cap)
+            else:
+                target_speed = min(v_curv_pct, v_friction_pct)
         else:
             target_speed = settings.LOST_LANE_SPEED_PCT
 
@@ -590,13 +799,13 @@ class AdaptiveSpeedController:
                 accel_rate = (
                     settings.CORNER_EXIT_ACCEL_PCT_PER_SEC
                     if self._is_live_rc
-                    else settings.SIM_CORNER_EXIT_ACCEL_PCT_PER_SEC
+                    else settings.F1_SIM_CORNER_EXIT_ACCEL_PCT_PER_SEC
                 )
             else:
                 accel_rate = (
                     settings.REAL_SPEED_MAX_ACCEL_PCT_PER_SEC
                     if self._is_live_rc
-                    else settings.SPEED_MAX_ACCEL_PCT_PER_SEC
+                    else settings.F1_SIM_ACCEL_PCT_PER_SEC
                 )
             max_rise = accel_rate * safe_dt
             slewed_speed = min(target_speed, self._last_commanded_speed + max_rise)

@@ -312,17 +312,53 @@ class HybridStanleyPurePursuitController:
             wheelbase_eff = self._chassis.wheelbase_m * k_pp
             pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
 
-        # 2. Unified Image-Space Normalized PD + Feedforward Core:
-        #    u = G_steer * (Kp * e_primary + Kd * d(e_near)/dt + Kf(v) * e_far + K_slp * psi_err)
+        # 2. Unified Image-Space Normalized PD + Feedforward Core with High-Speed Gain Scheduling:
+        #    u = G_steer * (Kp(v) * e_primary + Kd(v) * d(e_near)/dt + Kf(v) * e_far + K_slp(v) * psi_err)
+        is_sim_chassis = self._chassis.wheelbase_m >= settings.SIM_CAR_WHEELBASE_M * 0.5
+        if is_sim_chassis and v_mps > settings.F1_SIM_STEER_SCHED_REF_MPS:
+            v_excess = v_mps - settings.F1_SIM_STEER_SCHED_REF_MPS
+            kp_v_scale = max(
+                settings.F1_SIM_STEER_SCHED_MIN_GAIN,
+                1.0 / (1.0 + settings.F1_SIM_STEER_KP_SCHED_SLOPE * v_excess),
+            )
+            kd_v_scale = 1.0 + settings.F1_SIM_STEER_KD_SCHED_SLOPE * v_excess
+        else:
+            kp_v_scale = 1.0
+            kd_v_scale = 1.0
+
         e_primary = (
             settings.CORE_PD_LAT_ERR_WEIGHT * lat_eff_used
             + settings.CORE_PD_NEAR_ERR_WEIGHT * near_err_used
         )
+        # Anti-inside-cut guard on simulator: when already inside centerline during a long sweeper,
+        # progressively taper inward far-lookahead pull so the car never cuts across the inner border.
+        far_inside_scale = 1.0
+        if is_sim_chassis and corner_dir != 0:
+            inside_lat = max(0.0, -(lat_eff * float(corner_dir)))
+            if inside_lat > settings.F1_SIM_INSIDE_FAR_ATTEN_START_LAT:
+                span = max(
+                    settings.EPSILON_SAFE_DIV,
+                    settings.F1_SIM_INSIDE_FAR_ATTEN_END_LAT
+                    - settings.F1_SIM_INSIDE_FAR_ATTEN_START_LAT,
+                )
+                frac = min(1.0, (inside_lat - settings.F1_SIM_INSIDE_FAR_ATTEN_START_LAT) / span)
+                far_inside_scale = 1.0 - frac * (1.0 - settings.F1_SIM_INSIDE_FAR_ATTEN_MIN_SCALE)
+
+        # On simulator sustained high-speed corners (|near_slope| >= APEX_HUG_MIN_SLOPE_RAD), keep Kp
+        # centering crisp while matching far feedforward to physical Ackermann curvature (preserving full
+        # speed-adaptive far-preview anticipation on straight approaches!).
+        in_sim_fast_curve = (
+            is_sim_chassis
+            and v_mps > settings.F1_SIM_STEER_SCHED_REF_MPS
+            and abs(near_eff) >= settings.APEX_HUG_MIN_SLOPE_RAD
+        )
+        sim_far_scale = settings.F1_SIM_FF_FAR_SCALE if in_sim_fast_curve else 1.0
+        sim_slope_scale = settings.F1_SIM_FF_SLOPE_SCALE if in_sim_fast_curve else 1.0
         u_pd_ff = settings.CORE_PD_STEER_GAIN * (
             (settings.CORE_PD_KP * kp_scale) * e_primary
-            + (settings.CORE_PD_KD * kd_scale) * deriv_used
-            + (settings.CORE_PD_KF * ff_scale * kf_speed_scale) * far_lat_eff
-            + (settings.CORE_PD_SLOPE_GAIN * ff_scale) * psi_err
+            + (settings.CORE_PD_KD * kd_scale * kd_v_scale) * deriv_used
+            + (settings.CORE_PD_KF * ff_scale * kf_speed_scale * sim_far_scale * far_inside_scale) * far_lat_eff
+            + (settings.CORE_PD_SLOPE_GAIN * ff_scale * sim_slope_scale) * psi_err
         )
 
         # Blend light geometric Pure Pursuit assist ONLY when curving
