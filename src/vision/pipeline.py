@@ -213,7 +213,13 @@ class ColorAgnosticVisionPipeline:
             lane_width_ratio=self._dynamic_lane_width_ratio,
             extract_rejected_contours=build_debug_mask,
         )
-        # 3. Dynamically adapt local lane width EMA when both borders or dash+border are visible
+        # 3. Dynamically adapt local lane width EMA and lock verified track surface fingerprint
+        if (
+            raw_tracking.near_dashed_valid
+            and not raw_tracking.reconstructed_from_borders
+            and len(raw_tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
+        ):
+            self._preprocessor.confirm_track_surface()
         self._update_dynamic_lane_width(
             boundary=boundary,
             tracking=raw_tracking,

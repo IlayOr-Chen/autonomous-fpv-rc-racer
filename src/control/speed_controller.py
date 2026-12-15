@@ -54,6 +54,7 @@ class AdaptiveSpeedController:
         self._prev_turn_queued: bool = False
         self._is_live_rc: bool = False
         self._corner_exit_timer_sec: float = 0.0
+        self._filt_curvature: float = 0.0
 
     @property
     def is_live_rc(self) -> bool:
@@ -120,6 +121,7 @@ class AdaptiveSpeedController:
         self._brake_pulse_frames = 0
         self._prev_turn_queued = False
         self._corner_exit_timer_sec = 0.0
+        self._filt_curvature = 0.0
 
     @property
     def last_corner_phase(self) -> str:
@@ -390,10 +392,15 @@ class AdaptiveSpeedController:
             self._brake_pulse_frames = settings.PRE_TURN_BRAKE_PULSE_FRAMES
         self._prev_turn_queued = turn_active_now
 
-        # 1. Evaluate base Slow-In/Fast-Out speed & phase
+        # Smooth curvature continuously to prevent frame-to-frame corner speed bouncing
+        raw_curv_val = float(curvature) if math.isfinite(curvature) else 0.0
+        c_alpha = settings.SPEED_CURVATURE_EMA_ALPHA
+        self._filt_curvature = (1.0 - c_alpha) * self._filt_curvature + c_alpha * raw_curv_val
+
+        # 1. Evaluate base Slow-In/Fast-Out speed & phase using smoothed curvature
         base_speed, phase = self.compute_with_phase(
             lateral_error=near_error,
-            curvature=curvature,
+            curvature=self._filt_curvature,
             lane_detected=lane_detected,
             using_turn_memory=using_turn_memory,
             slope_rate=slope_rate,
@@ -443,6 +450,11 @@ class AdaptiveSpeedController:
             if self._is_live_rc
             else settings.SPEED_STRAIGHT_HYSTERESIS_FRAMES
         )
+        max_straight_steer_ratio = min(
+            settings.SPEED_STRAIGHT_MAX_STEER_RATIO,
+            settings.STRAIGHT_ACCEL_MAX_STEER_DEV_PCT
+            / max(settings.EPSILON_SAFE_DIV, settings.WHEEL_PERCENT_CENTER),
+        )
         is_calm_straight = (
             lane_detected
             and not in_recovery
@@ -455,7 +467,7 @@ class AdaptiveSpeedController:
             and bend_mag <= max_straight_bend
             and e_near_mag <= max_straight_near
             and e_far_mag <= max_straight_far
-            and steer_mag <= settings.SPEED_STRAIGHT_MAX_STEER_RATIO
+            and steer_mag <= max_straight_steer_ratio
             and conf_val >= settings.SPEED_STRAIGHT_MIN_CONFIDENCE
         )
 

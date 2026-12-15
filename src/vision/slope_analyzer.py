@@ -253,6 +253,73 @@ class SlopeAnalyzer:
         )
         return float(np.clip((x_px - cal_center_x) / expected_half_w, -1.0, 1.0))
 
+    @staticmethod
+    def _evaluate_curve_x_at_y(
+        points: List[Tuple[int, int]],
+        target_y: float,
+        frame_width: int,
+        roi_y_start: int,
+        frame_height: int,
+    ) -> Tuple[float, float]:
+        """Evaluate continuous horizontal center x(y) at a fixed vertical reference row along fitted dashes.
+
+        input: points (List[Tuple[int, int]]), target_y (float), frame_width (int), roi_y_start (int), frame_height (int)
+        output: tuple of (evaluated_x_px, clamped_eval_y_px) continuous across bottom dash exits
+        """
+        sorted_pts = sorted(points, key=lambda pt: pt[1])
+        ys = np.array([float(pt[1]) for pt in sorted_pts], dtype=np.float64)
+        xs = np.array([float(pt[0]) for pt in sorted_pts], dtype=np.float64)
+        y_top = float(ys[0])
+        y_bot = float(ys[-1])
+        roi_h = float(max(1, frame_height - roi_y_start))
+        max_extrap = roi_h * settings.FIXED_ROW_MAX_EXTRAPOLATION_RATIO
+        eval_y = float(
+            np.clip(
+                target_y,
+                max(float(roi_y_start), y_top - max_extrap),
+                min(float(frame_height - 1), y_bot + max_extrap),
+            )
+        )
+        y_span = y_bot - y_top
+        if y_span < settings.FIXED_ROW_MIN_Y_SPAN_PX:
+            return (float(np.mean(xs)), eval_y)
+
+        # Inside [y_top, y_bot]: exact piecewise-linear interpolation (C0-continuous, zero quadratic overshoot).
+        # Outside [y_top, y_bot]: bounded-slope local tangent extrapolation so bottom dash exits never blow up.
+        if y_top <= eval_y <= y_bot:
+            eval_x = float(np.interp(eval_y, ys, xs))
+        elif eval_y > y_bot:
+            # Extrapolate downward using local tangent of the bottom-most vertically distinct pair
+            ref_idx = len(sorted_pts) - 2
+            while ref_idx > 0 and abs(float(ys[-1] - ys[ref_idx])) < settings.FIXED_ROW_MIN_Y_SPAN_PX:
+                ref_idx -= 1
+            dy = max(1.0, float(ys[-1] - ys[ref_idx]))
+            slope_dx_dy = float(
+                np.clip(
+                    (float(xs[-1]) - float(xs[ref_idx])) / dy,
+                    -settings.FIXED_ROW_MAX_EXTRAP_SLOPE_PX,
+                    settings.FIXED_ROW_MAX_EXTRAP_SLOPE_PX,
+                )
+            )
+            eval_x = float(xs[-1]) + slope_dx_dy * (eval_y - y_bot)
+        else:
+            # Extrapolate upward using local tangent of the top-most vertically distinct pair
+            ref_idx = 1
+            while ref_idx < len(sorted_pts) - 1 and abs(float(ys[ref_idx] - ys[0])) < settings.FIXED_ROW_MIN_Y_SPAN_PX:
+                ref_idx += 1
+            dy = max(1.0, float(ys[ref_idx] - ys[0]))
+            slope_dx_dy = float(
+                np.clip(
+                    (float(xs[ref_idx]) - float(xs[0])) / dy,
+                    -settings.FIXED_ROW_MAX_EXTRAP_SLOPE_PX,
+                    settings.FIXED_ROW_MAX_EXTRAP_SLOPE_PX,
+                )
+            )
+            eval_x = float(xs[0]) + slope_dx_dy * (eval_y - y_top)
+
+        clamped_x = float(np.clip(eval_x, 0.0, float(max(1, frame_width - 1))))
+        return (clamped_x, eval_y)
+
     @classmethod
     def _sample_multi_zone_errors(
         cls,
@@ -273,47 +340,55 @@ class SlopeAnalyzer:
         Tuple[int, int],
         Tuple[int, int],
     ]:
-        """Sample perspective-normalized lateral errors across Near, Mid, and Far Preview bands.
+        """Sample continuous perspective-normalized lateral errors at fixed Near, Mid, and Far reference rows.
 
         input: points (List[Tuple[int, int]]), cal_center_x (float), frame_width (int), frame_height (int), roi_y_start (int), far_zone_y (int), near_zone_y (int), lane_width_ratio (Optional[float])
         output: tuple of (e_near, e_mid, e_far, near_detected, far_detected, near_target, far_target)
         """
         near_pts = [pt for pt in points if pt[1] >= near_zone_y]
-        mid_pts = [pt for pt in points if far_zone_y <= pt[1] < near_zone_y]
         far_pts = [pt for pt in points if pt[1] < far_zone_y]
 
         near_detected = len(near_pts) > 0
-        far_detected = len(far_pts) > 0 or (len(points) >= settings.MIN_POINTS_FOR_SLOPE and points[-1][1] < near_zone_y)
+        far_detected = len(far_pts) > 0 or (
+            len(points) >= settings.MIN_POINTS_FOR_SLOPE and points[-1][1] < near_zone_y
+        )
 
-        # Near zone target: closest anchor points (bottom-most)
-        near_src = near_pts[:2] if near_pts else points[: min(2, len(points))]
-        near_x = float(np.mean([pt[0] for pt in near_src]))
-        near_y = float(np.mean([pt[1] for pt in near_src]))
+        roi_h = float(max(1, frame_height - roi_y_start))
+        near_ref_y = float(roi_y_start) + roi_h * settings.FIXED_NEAR_REF_ROW_RATIO
+        mid_ref_y = float(roi_y_start) + roi_h * settings.FIXED_MID_REF_ROW_RATIO
+        far_ref_y = float(roi_y_start) + roi_h * settings.FIXED_FAR_REF_ROW_RATIO
+
+        # Evaluate fitted continuous dash curve at fixed rows so bottom dash exits never jump e_near
+        near_x, near_y = cls._evaluate_curve_x_at_y(
+            points=points,
+            target_y=near_ref_y,
+            frame_width=frame_width,
+            roi_y_start=roi_y_start,
+            frame_height=frame_height,
+        )
         near_target = (int(round(near_x)), int(round(near_y)))
         e_near = cls._perspective_normalize_x(
             near_x, near_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio
         )
 
-        # Mid zone target
-        if mid_pts:
-            mid_x = float(np.mean([pt[0] for pt in mid_pts]))
-            mid_y = float(np.mean([pt[1] for pt in mid_pts]))
-        else:
-            mid_idx = len(points) // 2
-            mid_x = float(points[mid_idx][0])
-            mid_y = float(points[mid_idx][1])
+        mid_x, mid_y = cls._evaluate_curve_x_at_y(
+            points=points,
+            target_y=mid_ref_y,
+            frame_width=frame_width,
+            roi_y_start=roi_y_start,
+            frame_height=frame_height,
+        )
         e_mid = cls._perspective_normalize_x(
             mid_x, mid_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio
         )
 
-        # Far preview target: upper-ROI preview points (or top-most chained points)
-        if far_pts:
-            far_src = far_pts[-2:] if len(far_pts) >= 2 else far_pts
-            far_x = float(np.mean([pt[0] for pt in far_src]))
-            far_y = float(np.mean([pt[1] for pt in far_src]))
-        else:
-            far_x = float(points[-1][0])
-            far_y = float(points[-1][1])
+        far_x, far_y = cls._evaluate_curve_x_at_y(
+            points=points,
+            target_y=far_ref_y,
+            frame_width=frame_width,
+            roi_y_start=roi_y_start,
+            frame_height=frame_height,
+        )
         far_target = (int(round(far_x)), int(round(far_y)))
         e_far = cls._perspective_normalize_x(
             far_x, far_y, cal_center_x, frame_width, frame_height, roi_y_start, lane_width_ratio

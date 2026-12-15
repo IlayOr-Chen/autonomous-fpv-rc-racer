@@ -8,7 +8,7 @@ Description:
     markings via symmetric adaptive thresholding fused with Sobel/Canny edges.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -51,6 +51,15 @@ class ColorAgnosticPreprocessor:
         )
         self._last_polarity: Optional[str] = None
         self._roi_top_override: Optional[float] = None
+        self._locked_surface_frames: int = 0
+        self._locked_luma: Optional[float] = None
+        self._locked_val: Optional[float] = None
+        self._locked_sat: Optional[float] = None
+        self._locked_hue: Optional[float] = None
+        self._locked_polarity: Optional[str] = None
+        self._last_sample: Optional[
+            Tuple[float, Optional[float], Optional[float], Optional[float], str]
+        ] = None
         self._open_kernel: np.ndarray = cv2.getStructuringElement(
             cv2.MORPH_RECT,
             (settings.MORPH_OPEN_KERNEL_SIZE, settings.MORPH_OPEN_KERNEL_SIZE),
@@ -108,19 +117,95 @@ class ColorAgnosticPreprocessor:
         self._profile = profile
 
     def reset(self) -> None:
-        """Clear temporal polarity hysteresis memory.
+        """Clear temporal polarity hysteresis and locked track surface fingerprint memory.
 
-        Description:
-            Called when switching video source or simulator track theme so
-            automatic polarity re-evaluates immediately without lag.
-
-        Args:
-            None.
-
-        Returns:
-            None.
+        input: none
+        output: None
         """
         self._last_polarity = None
+        self._locked_surface_frames = 0
+        self._locked_luma = None
+        self._locked_val = None
+        self._locked_sat = None
+        self._locked_hue = None
+        self._locked_polarity = None
+        self._last_sample = None
+
+    def confirm_track_surface(self) -> None:
+        """Update the color-agnostic locked track surface fingerprint from the latest verified on-track frame.
+
+        input: none
+        output: None
+        """
+        if self._last_sample is None:
+            return
+        road_luma, road_hue, road_sat, road_val, polarity = self._last_sample
+        alpha = settings.TRACK_SURFACE_EMA_ALPHA
+        if self._locked_luma is None:
+            self._locked_luma = float(road_luma)
+            self._locked_val = float(road_val) if road_val is not None else float(road_luma)
+            self._locked_sat = float(road_sat) if road_sat is not None else 0.0
+            self._locked_hue = float(road_hue) if road_hue is not None else None
+        else:
+            self._locked_luma = (1.0 - alpha) * self._locked_luma + alpha * float(road_luma)
+            if road_val is not None:
+                prev_v = self._locked_val if self._locked_val is not None else float(road_val)
+                self._locked_val = (1.0 - alpha) * prev_v + alpha * float(road_val)
+            if road_sat is not None:
+                prev_s = self._locked_sat if self._locked_sat is not None else float(road_sat)
+                self._locked_sat = (1.0 - alpha) * prev_s + alpha * float(road_sat)
+            if road_hue is not None:
+                if self._locked_hue is None:
+                    self._locked_hue = float(road_hue)
+                else:
+                    period = float(settings.ROAD_SURFACE_HUE_PERIOD)
+                    delta = ((float(road_hue) - self._locked_hue + period * 0.5) % period) - period * 0.5
+                    self._locked_hue = (self._locked_hue + alpha * delta) % period
+        self._locked_polarity = polarity
+        self._locked_surface_frames += 1
+
+    def _is_patch_off_locked_mat(
+        self,
+        road_luma: float,
+        road_hue: Optional[float],
+        road_sat: Optional[float],
+    ) -> bool:
+        """Return True when the bottom-center patch diverges strongly from the locked track mat appearance.
+
+        input: road_luma (float), road_hue (Optional[float]), road_sat (Optional[float])
+        output: bool True if car bottom-center patch is on a foreign off-mat floor surface
+        """
+        if (
+            self._locked_surface_frames < settings.TRACK_SURFACE_LOCK_MIN_FRAMES
+            or self._locked_luma is None
+            or self._locked_sat is None
+        ):
+            return False
+
+        if self._locked_sat > settings.ROAD_SURFACE_NEUTRAL_SAT_MAX:
+            if road_sat is None:
+                return False
+            if road_sat < (self._locked_sat - settings.TRACK_OFF_MAT_SAT_DROP):
+                return True
+            if road_hue is not None and self._locked_hue is not None:
+                period = float(settings.ROAD_SURFACE_HUE_PERIOD)
+                raw_dh = abs(float(road_hue) - self._locked_hue)
+                circ_dh = min(raw_dh, period - raw_dh)
+                if circ_dh > settings.TRACK_OFF_MAT_HUE_TOL:
+                    return True
+            return False
+
+        # Neutral/achromatic locked mat (white/gray/dark asphalt)
+        luma_diff = abs(float(road_luma) - self._locked_luma)
+        sat_jump = (
+            float(road_sat) - self._locked_sat
+            if road_sat is not None
+            else 0.0
+        )
+        return (
+            luma_diff > settings.TRACK_OFF_MAT_NEUTRAL_LUMA_DIFF
+            and sat_jump > settings.TRACK_OFF_MAT_NEUTRAL_SAT_JUMP
+        )
 
     def process(self, frame_bgr: np.ndarray, compute_edges: bool = True) -> PreprocessOutput:
         """Run full color-agnostic ROI preprocessing on a single BGR frame.
@@ -177,32 +262,59 @@ class ColorAgnosticPreprocessor:
         roi_clahe = roi_gray
 
         road_luma, road_mad, dark_tail, bright_tail = self._sample_road_statistics(roi_gray)
-        road_hue, road_sat, road_sat_mad = self._sample_road_color_stats(
+        road_hue, road_sat, road_sat_mad, road_val = self._sample_road_color_stats(
             roi_hsv=roi_hsv,
             road_luma=road_luma,
         )
+        off_locked_mat = self._is_patch_off_locked_mat(
+            road_luma=road_luma,
+            road_hue=road_hue,
+            road_sat=road_sat,
+        )
+        eff_luma = (
+            float(self._locked_luma)
+            if (off_locked_mat and self._locked_luma is not None)
+            else road_luma
+        )
+        eff_hue = self._locked_hue if off_locked_mat else road_hue
+        eff_sat = self._locked_sat if off_locked_mat else road_sat
+        eff_val = self._locked_val if off_locked_mat else road_val
+
         led_glare_mask = self._compute_bottom_purple_led_mask(
             roi_hsv=roi_hsv,
             roi_h=work_h,
             roi_w=work_w,
         )
-        polarity = self._resolve_polarity(road_luma, dark_tail, bright_tail)
+        polarity = self._resolve_polarity(
+            road_luma=eff_luma,
+            dark_tail=dark_tail,
+            bright_tail=bright_tail,
+            road_val=eff_val,
+            road_sat=eff_sat,
+            off_locked_mat=off_locked_mat,
+        )
+        if not off_locked_mat:
+            self._last_sample = (road_luma, road_hue, road_sat, road_val, polarity)
+        else:
+            self._last_sample = None
+
         road_mask = self._isolate_road_surface(
             roi_gray=roi_gray,
-            road_luma=road_luma,
+            road_luma=eff_luma,
             road_mad=road_mad,
             polarity=polarity,
             roi_hsv=roi_hsv,
-            road_hue=road_hue,
-            road_sat=road_sat,
+            road_hue=eff_hue,
+            road_sat=eff_sat,
             road_sat_mad=road_sat_mad,
             led_glare_mask=led_glare_mask,
+            off_locked_mat=off_locked_mat,
         )
         sat_mask = self._compute_saturation_deviation_mask(
             roi_hsv=roi_hsv,
             roi_gray=roi_gray,
-            road_luma=road_luma,
-            road_sat=road_sat,
+            road_luma=eff_luma,
+            road_sat=eff_sat,
         )
         edge_mask = (
             self._compute_edge_mask(roi_gray)
@@ -211,7 +323,7 @@ class ColorAgnosticPreprocessor:
         )
         marking_mask, border_marking_mask = self._extract_markings(
             roi_gray=roi_gray,
-            road_luma=road_luma,
+            road_luma=eff_luma,
             polarity=polarity,
             road_mask=road_mask,
             sat_mask=sat_mask,
@@ -293,14 +405,14 @@ class ColorAgnosticPreprocessor:
         self,
         roi_hsv: Optional[np.ndarray],
         road_luma: float,
-    ) -> tuple[Optional[float], Optional[float], float]:
-        """Estimate circular median Hue, median Saturation, and Saturation MAD of the road surface ahead.
+    ) -> tuple[Optional[float], Optional[float], float, Optional[float]]:
+        """Estimate circular median Hue, median Saturation, Saturation MAD, and median Value of the road surface ahead.
 
         input: roi_hsv (Optional[np.ndarray]) HSV ROI image, road_luma (float) median road luminance
-        output: tuple of (circular_hue_or_None, median_saturation_or_None, saturation_mad)
+        output: tuple of (circular_hue_or_None, median_saturation_or_None, saturation_mad, median_value_or_None)
         """
         if roi_hsv is None or roi_hsv.ndim != settings.BGR_CHANNEL_COUNT:
-            return (None, None, 0.0)
+            return (None, None, 0.0, None)
         sh, sw = roi_hsv.shape[:2]
         y0 = int(sh * settings.ROAD_PATCH_Y_START_RATIO)
         y1 = max(y0 + 1, int(sh * settings.ROAD_PATCH_Y_END_RATIO))
@@ -340,17 +452,20 @@ class ColorAgnosticPreprocessor:
         mean_sin = float(np.mean(np.sin(angles)))
         mean_cos = float(np.mean(np.cos(angles)))
         circ_hue = (float(np.arctan2(mean_sin, mean_cos)) * (period / (2.0 * float(np.pi)))) % period
-        return (circ_hue, med_sat, sat_mad)
+        return (circ_hue, med_sat, sat_mad, med_v)
 
     def _resolve_polarity(
         self,
         road_luma: float,
         dark_tail: float = 0.0,
         bright_tail: float = 0.0,
+        road_val: Optional[float] = None,
+        road_sat: Optional[float] = None,
+        off_locked_mat: bool = False,
     ) -> str:
-        """Determine whether lane markings are darker or brighter than the road surface.
+        """Determine whether lane markings are darker or brighter than the road surface using perceptual brightness.
 
-        input: road_luma (float), dark_tail (float), bright_tail (float)
+        input: road_luma (float), dark_tail (float), bright_tail (float), road_val (Optional[float]), road_sat (Optional[float]), off_locked_mat (bool)
         output: resolved polarity mode constant string from settings
         """
         configured = self._profile.polarity_mode
@@ -361,11 +476,27 @@ class ColorAgnosticPreprocessor:
             self._last_polarity = configured
             return configured
 
-        # Unambiguous dark asphalt or bright white mat regimes resolve directly
-        if road_luma < settings.POLARITY_DARK_ASPHALT_MAX_LUMA:
+        # Hold verified track polarity while nose is temporarily off-mat on a foreign floor
+        if off_locked_mat and self._locked_polarity is not None:
+            self._last_polarity = self._locked_polarity
+            return self._locked_polarity
+
+        # On saturated colored mats (e.g. pink/red/blue), green-weighted grayscale underestimates true brightness;
+        # use max(road_luma, road_val) so bright colored mats never falsely invert to LIGHT_ON_DARK under glare
+        is_saturated_mat = (
+            road_sat is not None and road_sat > settings.ROAD_SURFACE_NEUTRAL_SAT_MAX
+        )
+        surface_brightness = (
+            max(road_luma, float(road_val))
+            if (is_saturated_mat and road_val is not None)
+            else road_luma
+        )
+
+        # Unambiguous dark asphalt or bright light/colored mat regimes resolve directly
+        if surface_brightness < settings.POLARITY_DARK_ASPHALT_MAX_LUMA:
             self._last_polarity = settings.POLARITY_LIGHT_ON_DARK
             return self._last_polarity
-        if road_luma > settings.POLARITY_LIGHT_MAT_MIN_LUMA:
+        if surface_brightness > settings.POLARITY_LIGHT_MAT_MIN_LUMA:
             self._last_polarity = settings.POLARITY_DARK_ON_LIGHT
             return self._last_polarity
 
@@ -377,7 +508,7 @@ class ColorAgnosticPreprocessor:
             return self._last_polarity
         if (
             bright_tail > (dark_tail + margin)
-            and road_luma < settings.POLARITY_MID_DARK_MAX_LUMA
+            and surface_brightness < settings.POLARITY_MID_DARK_MAX_LUMA
             and (
                 self._last_polarity != settings.POLARITY_DARK_ON_LIGHT
                 or bright_tail >= settings.POLARITY_BARE_FLOOR_BRIGHT_MIN_TAIL
@@ -392,19 +523,19 @@ class ColorAgnosticPreprocessor:
         if self._last_polarity == settings.POLARITY_DARK_ON_LIGHT:
             polarity = (
                 settings.POLARITY_LIGHT_ON_DARK
-                if road_luma < (threshold - hysteresis)
+                if surface_brightness < (threshold - hysteresis)
                 else settings.POLARITY_DARK_ON_LIGHT
             )
         elif self._last_polarity == settings.POLARITY_LIGHT_ON_DARK:
             polarity = (
                 settings.POLARITY_DARK_ON_LIGHT
-                if road_luma > (threshold + hysteresis)
+                if surface_brightness > (threshold + hysteresis)
                 else settings.POLARITY_LIGHT_ON_DARK
             )
         else:
             polarity = (
                 settings.POLARITY_DARK_ON_LIGHT
-                if road_luma >= threshold
+                if surface_brightness >= threshold
                 else settings.POLARITY_LIGHT_ON_DARK
             )
 
@@ -458,10 +589,11 @@ class ColorAgnosticPreprocessor:
         road_sat: Optional[float] = None,
         road_sat_mad: float = 0.0,
         led_glare_mask: Optional[np.ndarray] = None,
+        off_locked_mat: bool = False,
     ) -> np.ndarray:
         """Isolate the connected track mat region via background-color-agnostic (H, S, V) reference similarity.
 
-        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_hue (Optional[float]), road_sat (Optional[float]), road_sat_mad (float), led_glare_mask (Optional[np.ndarray])
+        input: roi_gray (np.ndarray), road_luma (float), road_mad (float), polarity (str), roi_hsv (Optional[np.ndarray]), road_hue (Optional[float]), road_sat (Optional[float]), road_sat_mad (float), led_glare_mask (Optional[np.ndarray]), off_locked_mat (bool)
         output: binary uint8 road mask (0 or 255) matching ROI shape, failing closed when off-mat
         """
         roi_h, roi_w = roi_gray.shape[:2]
@@ -529,11 +661,22 @@ class ColorAgnosticPreprocessor:
                 circ_dh = np.minimum(raw_dh, settings.ROAD_SURFACE_HUE_PERIOD - raw_dh)
                 colored_sat_tol = max(sat_tol, settings.ROAD_SURFACE_COLORED_SAT_TOL)
                 sat_diff = cv2.absdiff(small_sat, int(round(road_sat)))
-                in_surface = (
+                colored_match = (
                     in_surface
                     & (circ_dh <= settings.ROAD_SURFACE_COLORED_HUE_TOL)
                     & (sat_diff <= int(round(colored_sat_tol)))
                 )
+                if not off_locked_mat:
+                    # Keep bright overhead specular light reflections inside glossy colored mats
+                    # without admitting darker/same-luma neutral gray floor tiles
+                    glare_min_luma = min(
+                        max_mask_val,
+                        int(round(road_luma + settings.ROAD_SURFACE_GLARE_LUMA_BOOST)),
+                    )
+                    bright_glare = (small_gray >= glare_min_luma) & (small_sat <= int(round(road_sat)))
+                    in_surface = colored_match | bright_glare
+                else:
+                    in_surface = colored_match
 
         surface_candidates = in_surface.astype(np.uint8) * settings.BINARY_MASK_MAX_VAL
 

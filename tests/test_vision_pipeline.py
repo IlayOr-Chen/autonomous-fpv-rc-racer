@@ -1373,3 +1373,66 @@ class TestTeslaOverlayRenderer:
         # Neither the mat-edge glare fragment (x~363) nor the extreme left edge artifact (x~30) may be tracked!
         assert len(vis.tracking.dashed_points) == 0
         assert vis.near_dashed_valid is False
+
+    def test_colored_mat_perceptual_brightness_polarity_and_off_mat_surface_fingerprint(self) -> None:
+        """Verify shaded pink mat keeps DARK_ON_LIGHT polarity under glare and rejects gray off-mat floor smudges.
+
+        input: none
+        output: None
+        """
+        # Shaded pink mat (HSV ~ (168, 144, 175), grayscale luma ~ 112 < 116) with bright ceiling glare & black dashes
+        pink_frame = np.full((360, 640, 3), (120, 72, 175), dtype=np.uint8)
+        # Overhead bright white ceiling-light reflection patch inside the pink mat
+        cv2.ellipse(pink_frame, (500, 290), (55, 22), 0, 0, 360, (238, 232, 245), -1)
+        # Clean vertical center dashed line
+        for y0, y1 in ((345, 312), (288, 260), (242, 222)):
+            cv2.line(pink_frame, (320, y0), (320, y1), (18, 14, 24), 10)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.configure_source_roi(is_live_rc=True)
+
+        # Feed >= TRACK_SURFACE_LOCK_MIN_FRAMES frames to lock the track surface fingerprint
+        vis = None
+        for _ in range(settings.TRACK_SURFACE_LOCK_MIN_FRAMES + 2):
+            vis = pipeline.process(pink_frame, dt=settings.SIM_DT_SEC)
+            assert vis.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+            assert vis.near_dashed_valid is True
+            assert len(vis.tracking.dashed_points) >= 2
+            assert vis.road_surface_ratio > 0.50
+
+        # Now feed a bare gray classroom floor frame with a dark dirt smudge (mimics f=2391 off-mat)
+        floor_frame = np.full((360, 640, 3), (78, 86, 89), dtype=np.uint8)
+        cv2.circle(floor_frame, (310, 305), 14, (28, 30, 32), -1)
+        off_vis = pipeline.process(floor_frame, dt=settings.SIM_DT_SEC)
+        assert off_vis.detected_polarity == settings.POLARITY_DARK_ON_LIGHT
+        assert off_vis.road_surface_ratio < settings.ROAD_SURFACE_MIN_RECOVERY_RATIO
+        assert off_vis.near_dashed_valid is False
+        assert len(off_vis.tracking.dashed_points) == 0
+
+        # After reset(), switching to a dark asphalt track with white lines resolves LIGHT_ON_DARK cleanly
+        pipeline.reset()
+        dark_frame = np.full((360, 640, 3), (42, 42, 42), dtype=np.uint8)
+        for y0, y1 in ((345, 312), (288, 260), (242, 222)):
+            cv2.line(dark_frame, (320, y0), (320, y1), (240, 240, 240), 10)
+        dark_vis = pipeline.process(dark_frame, dt=settings.SIM_DT_SEC)
+        assert dark_vis.detected_polarity == settings.POLARITY_LIGHT_ON_DARK
+
+    def test_curved_corner_dashes_40_to_55_deg_chain_into_multi_dash_lock(self) -> None:
+        """Verify curved corner dashes angled ~45 deg chain bottom-up into >= 2 verified dashes.
+
+        input: none
+        output: None
+        """
+        frame = np.full((360, 640, 3), (138, 108, 200), dtype=np.uint8)
+        # Three center dashes curving left at ~45 deg from bottom-center upward (mimics f=1260 / f=5020)
+        cv2.line(frame, (345, 345), (312, 312), (16, 12, 22), 11)
+        cv2.line(frame, (282, 282), (255, 256), (16, 12, 22), 9)
+        cv2.line(frame, (226, 234), (204, 218), (16, 12, 22), 7)
+
+        pipeline = ColorAgnosticVisionPipeline()
+        pipeline.configure_source_roi(is_live_rc=True)
+        vis = pipeline.process(frame, dt=settings.SIM_DT_SEC)
+        assert vis.near_dashed_valid is True
+        assert len(vis.tracking.dashed_points) >= 2
+        assert vis.near_slope < -0.25
+        assert vis.far_slope < -0.45

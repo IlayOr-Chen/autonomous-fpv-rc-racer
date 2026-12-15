@@ -130,10 +130,12 @@ class HybridStanleyPurePursuitController:
         latency_ms: float = 0.0,
         dt: float = settings.SIM_DT_SEC,
         near_lateral_error: Optional[float] = None,
+        active_turn_dir: int = 0,
+        inner_wall_margin: Optional[float] = None,
     ) -> HybridSteeringOutput:
-        """Compute unified image-space normalized PD + speed-adaptive feedforward steering with inner-edge protection.
+        """Compute corridor-aware image-space PD+FF steering with counter-turn eN attenuation and derivative damping.
 
-        input: near_slope (float), far_slope (float), curvature_delta (float), cross_track_error_m (float), speed_mps (float), ground_points (Optional[List[Tuple[float, float]]]), pid_trim_pct (float), lateral_error (Optional[float]), far_lateral_error (float), latency_ms (float), dt (float), near_lateral_error (Optional[float])
+        input: near_slope (float), far_slope (float), curvature_delta (float), cross_track_error_m (float), speed_mps (float), ground_points (Optional[List[Tuple[float, float]]]), pid_trim_pct (float), lateral_error (Optional[float]), far_lateral_error (float), latency_ms (float), dt (float), near_lateral_error (Optional[float]), active_turn_dir (int), inner_wall_margin (Optional[float])
         output: HybridSteeringOutput containing clamped wheel_pct and diagnostic terms
         """
         _ = latency_ms  # Kinematic latency compensation already applied upstream; never double-attenuate gains
@@ -169,7 +171,7 @@ class HybridStanleyPurePursuitController:
         far_lat_eff = self._apply_soft_deadband(raw_far_lat, settings.STRAIGHT_LATERAL_DEADBAND)
         cte_eff_m = 0.0 if lat_eff == 0.0 else cte_m
 
-        # dt-aware filtered derivative of normalized near lateral error
+        # dt-aware low-pass filtered derivative of normalized near lateral error (suppresses dash-pop kicks)
         if self._prev_e_near is None:
             raw_d_e = 0.0
         else:
@@ -178,10 +180,63 @@ class HybridStanleyPurePursuitController:
                 min(settings.CORE_PD_DERIVATIVE_CLAMP, (near_err_eff - self._prev_e_near) / safe_dt),
             )
         self._prev_e_near = near_err_eff
-        d_alpha = 1.0 - math.exp(
+        dt_alpha = 1.0 - math.exp(
             -safe_dt / max(settings.EPSILON_SAFE_DIV, settings.PID_DERIVATIVE_TAU_SEC)
         )
+        d_alpha = min(settings.DERIV_EMA_ALPHA, dt_alpha)
         self._filt_d_e_near = (1.0 - d_alpha) * self._filt_d_e_near + d_alpha * raw_d_e
+
+        # Corridor-based cornering: resolve active corner direction ONLY when far preview shows a real curve
+        if active_turn_dir != 0:
+            active_sign = 1 if active_turn_dir > 0 else -1
+            far_curving_active = (
+                (raw_far_lat * float(active_sign)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+            )
+            corner_dir = active_sign if far_curving_active else 0
+        elif abs(raw_far_lat) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD:
+            corner_dir = 1 if raw_far_lat > 0.0 else -1
+        else:
+            corner_dir = 0
+
+        # Smooth inside-corridor attenuation: full suppression up to CORNER_INSIDE_RAMP_START_EN (0.38),
+        # ramping smoothly to 1.0 by CORNER_INSIDE_SAFE_EN_MAX (0.62) to avoid step whiplash or inner-border cuts.
+        wall_clearance_safe = (
+            inner_wall_margin is None
+            or float(inner_wall_margin) > settings.CORNER_INNER_WALL_SAFETY_MARGIN
+        )
+        inside_en_mag = max(0.0, -(near_err_eff * float(corner_dir))) if corner_dir != 0 else 0.0
+        inside_corridor_safe = corner_dir == 0 or inside_en_mag < settings.CORNER_INSIDE_SAFE_EN_MAX
+        inner_wall_safe = wall_clearance_safe and inside_corridor_safe
+
+        # Inside an active turn with safe inner-border margin, heavily attenuate opposite-sign eN
+        # so slight inside-of-dash offset NEVER fights Kf*eF or straightens/counter-steers mid-turn!
+        lat_eff_used = lat_eff
+        near_err_used = near_err_eff
+        cte_eff_m_used = cte_eff_m
+        deriv_used = self._filt_d_e_near
+        if corner_dir != 0 and inner_wall_safe:
+            if inside_en_mag <= settings.CORNER_INSIDE_RAMP_START_EN:
+                en_scale = settings.CORNER_INSIDE_EN_SCALE
+            else:
+                ramp_span = max(
+                    settings.EPSILON_SAFE_DIV,
+                    settings.CORNER_INSIDE_SAFE_EN_MAX - settings.CORNER_INSIDE_RAMP_START_EN,
+                )
+                ramp_t = min(1.0, (inside_en_mag - settings.CORNER_INSIDE_RAMP_START_EN) / ramp_span)
+                en_scale = settings.CORNER_INSIDE_EN_SCALE + (
+                    1.0 - settings.CORNER_INSIDE_EN_SCALE
+                ) * ramp_t
+            if (lat_eff_used * float(corner_dir)) < 0.0:
+                lat_eff_used *= en_scale
+                cte_eff_m_used *= en_scale
+            if (near_err_used * float(corner_dir)) < 0.0:
+                near_err_used *= en_scale
+            # Clamp counter-turn derivative kicks caused by bottom dashes scrolling out of FOV
+            if (deriv_used * float(corner_dir)) < 0.0:
+                max_counter_d = settings.CORNER_DERIV_MAX_COUNTER_NORM / max(
+                    settings.EPSILON_SAFE_DIV, settings.CORE_PD_KD
+                )
+                deriv_used = max(-max_counter_d, min(max_counter_d, deriv_used))
 
         # Speed-adaptive lookahead scaling normalized against active chassis top speed
         speed_frac = max(
@@ -221,7 +276,7 @@ class HybridStanleyPurePursuitController:
             settings.STANLEY_NEAR_SLOPE_WEIGHT * near_eff
             + settings.STANLEY_FAR_SLOPE_WEIGHT * far_eff
         )
-        cte_term = math.atan2(k_e * cte_eff_m, v_mps + settings.STANLEY_SOFTENING_MPS)
+        cte_term = math.atan2(k_e * cte_eff_m_used, v_mps + settings.STANLEY_SOFTENING_MPS)
         stanley_rad = k_psi * psi_err + cte_term
 
         chassis_scale = self._chassis.wheelbase_m / max(
@@ -241,7 +296,7 @@ class HybridStanleyPurePursuitController:
             z_la, y_la = self._select_lookahead_point(
                 ground_points=ground_points,
                 lookahead_m=lookahead_m,
-                fallback_cte_m=cte_eff_m,
+                fallback_cte_m=cte_eff_m_used,
                 fallback_heading_rad=psi_err,
             )
             eff_dist = max(min_dist, math.hypot(z_la, y_la))
@@ -250,14 +305,14 @@ class HybridStanleyPurePursuitController:
             pure_pursuit_rad = math.atan((2.0 * wheelbase_eff * math.sin(alpha)) / eff_dist)
 
         # 2. Unified Image-Space Normalized PD + Feedforward Core:
-        #    u = G_steer * (Kp * e_near + Kd * d(e_near)/dt + Kf(v) * e_far + K_slp * psi_err)
+        #    u = G_steer * (Kp * e_primary + Kd * d(e_near)/dt + Kf(v) * e_far + K_slp * psi_err)
         e_primary = (
-            settings.CORE_PD_LAT_ERR_WEIGHT * lat_eff
-            + settings.CORE_PD_NEAR_ERR_WEIGHT * near_err_eff
+            settings.CORE_PD_LAT_ERR_WEIGHT * lat_eff_used
+            + settings.CORE_PD_NEAR_ERR_WEIGHT * near_err_used
         )
         u_pd_ff = settings.CORE_PD_STEER_GAIN * (
             (settings.CORE_PD_KP * kp_scale) * e_primary
-            + (settings.CORE_PD_KD * kd_scale) * self._filt_d_e_near
+            + (settings.CORE_PD_KD * kd_scale) * deriv_used
             + (settings.CORE_PD_KF * ff_scale * kf_speed_scale) * far_lat_eff
             + (settings.CORE_PD_SLOPE_GAIN * ff_scale) * psi_err
         )
@@ -283,19 +338,20 @@ class HybridStanleyPurePursuitController:
         if near_eff != 0.0 and (near_eff * d_psi) > 0.0:
             steer_norm += (settings.STANLEY_CURVATURE_DELTA_GAIN * d_psi) / max_steer
 
-        # 3. Corner Inner-Edge Protection: anti-swing-out hold before turns & inner-apex cap
+        # 3. Corner Inner-Edge Protection: anti-swing-out hold & inner-wall-gated apex cap
         if abs(far_lat_eff) >= settings.INNER_EDGE_PRE_TURN_FAR_THRESHOLD:
             turn_sign = 1.0 if far_lat_eff > 0.0 else -1.0
             hugging_inside = (
-                min(lat_eff * turn_sign, near_err_eff * turn_sign)
+                not inner_wall_safe
+                and min(lat_eff * turn_sign, near_err_eff * turn_sign)
                 <= -settings.INNER_EDGE_APEX_ERROR_THRESHOLD
             )
             if hugging_inside:
-                # Inner-apex protection: cap extra inward pull while allowing full recovery to center
+                # Inner-apex protection ONLY when inner solid border is actually close
                 if (steer_norm * turn_sign) > settings.INNER_EDGE_APEX_OUTER_CAP_NORM:
                     steer_norm = turn_sign * settings.INNER_EDGE_APEX_OUTER_CAP_NORM
             elif (steer_norm * turn_sign) < -settings.INNER_EDGE_SWING_HOLD_MAX_OPPOSITE_NORM:
-                # Anti-swing-out: suppress opposite counter-swing only when approaching near center
+                # Anti-swing-out: suppress opposite counter-swing when turning
                 steer_norm = -turn_sign * settings.INNER_EDGE_SWING_HOLD_MAX_OPPOSITE_NORM
 
         blended_rad = steer_norm * max_steer
@@ -309,12 +365,14 @@ class HybridStanleyPurePursuitController:
             boosted = knee + (1.0 - knee) * (excess ** settings.NONLINEAR_CORNER_BOOST_EXP)
             steer_norm = math.copysign(boosted, steer_norm)
 
-        # Keep pure zero inside deadband even if light PID integral/derivative trim is tiny
+        # Keep pure zero inside deadband; suppress counter-turn PID derivative trim kicks mid-corner
         applied_trim = (
             0.0
             if (near_eff == 0.0 and far_eff == 0.0 and lat_eff == 0.0 and far_lat_eff == 0.0)
             else settings.HYBRID_PID_TRIM_SCALE * trim_pct
         )
+        if corner_dir != 0 and inner_wall_safe and (applied_trim * float(corner_dir)) < 0.0:
+            applied_trim = 0.0
         raw_offset = steer_norm * settings.WHEEL_PERCENT_CENTER + applied_trim
         # Smooth micro-correction ramp near center prevents straight-line actuator chatter
         ramp = settings.STEERING_DEADZONE_RAMP_PCT

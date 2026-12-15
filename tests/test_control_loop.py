@@ -3108,3 +3108,476 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         assert last_out.speed_pct == pytest.approx(settings.SPEED_PERCENT_MIN)
         assert last_out.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_CENTER)
         assert last_out.allow_reverse is False
+
+    def test_stabilize_exits_on_urgent_front_wall_and_single_wall_overrides_stale_lock(self) -> None:
+        """Verify STABILIZE yields immediately to urgent full-lock corners and single close wall overrides stale lock.
+
+        input: none
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        # 1. DrivingStateMachine must never choke an urgent bypass_slew=True full-lock corner inside STABILIZE
+        fsm = DrivingStateMachine(auto_recovery_enabled=True)
+        stab_out = fsm.step(
+            raw_wheel_pct=70.0,
+            raw_speed_pct=25.0,
+            lateral_error=0.95,
+            lane_detected=True,
+            using_turn_memory=False,
+            bypass_slew=False,
+        )
+        assert stab_out.drive_state == settings.DRIVE_STATE_STABILIZE
+
+        urgent_out = fsm.step(
+            raw_wheel_pct=settings.WHEEL_PERCENT_MAX,
+            raw_speed_pct=18.0,
+            lateral_error=0.97,
+            lane_detected=False,
+            using_turn_memory=True,
+            bypass_slew=True,
+            boundary_visible=True,
+            is_live_rc=True,
+        )
+        assert urgent_out.drive_state == settings.DRIVE_STATE_NORMAL
+        assert urgent_out.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+
+        # 2. Stale LOCK LEFT must NOT drive LEFT straight through a close single LEFT outer solid wall (f=4016)
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        # First commit LOCK LEFT on verified left-curving dashes
+        left_turn_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(310, 340), (255, 290), (195, 250)],
+                dashed_points=[(310, 340), (255, 290), (195, 250)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((310, 340), (255, 290), -1.10, 48.0)],
+                near_slope=-0.55,
+                far_slope=-0.72,
+                curvature=-0.35,
+                lateral_error=-0.18,
+                target_point=(255, 290),
+                near_lateral_error=-0.18,
+                far_lateral_error=-0.55,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                right_border_x_norm=0.65,
+                front_wall_distance_norm=0.80,
+            ),
+        )
+        for _ in range(5):
+            auto.compute_command(left_turn_vis, dt=settings.SIM_DT_SEC)
+
+        # Now dashes vanish and a close single LEFT outer wall appears directly ahead (d=0.15)
+        left_wall_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+                near_dashed_valid=False,
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=0.0,
+                target_point=None,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.45,
+                right_border_x_norm=None,
+                boundary_margin=0.45,
+                front_wall_distance_norm=0.15,
+            ),
+        )
+        cmd = auto.compute_command(left_wall_vis, dt=settings.SIM_DT_SEC)
+        assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
+        assert cmd.wheel_pct == pytest.approx(settings.WHEEL_PERCENT_MAX)
+
+    def test_corridor_right_turn_suppresses_inside_en_tug_of_war(self) -> None:
+        """Verify negative inside eN does not fight positive eF during a committed RIGHT turn.
+
+        input: self
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        # Commit LOCK RIGHT with slight inside-of-dash offset (eN=-0.35) and strong right lookahead (eF=+0.65)
+        right_turn_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(210, 340), (350, 290), (528, 235)],
+                dashed_points=[(210, 340), (350, 290), (528, 235)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((210, 340), (350, 290), 0.35, 50.0)],
+                near_slope=0.35,
+                far_slope=0.68,
+                curvature=0.45,
+                lateral_error=-0.35,
+                target_point=(350, 290),
+                near_lateral_error=-0.35,
+                far_lateral_error=0.65,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_RIGHT,
+                left_border_x_norm=-0.75,
+                right_border_x_norm=0.65,
+                front_wall_distance_norm=0.80,
+            ),
+        )
+        wheels = []
+        for _ in range(8):
+            cmd = auto.compute_command(right_turn_vis, dt=settings.SIM_DT_SEC)
+            wheels.append(cmd.wheel_pct)
+
+        assert min(wheels) > settings.WHEEL_PERCENT_CENTER
+        assert wheels[-1] > 70.0
+
+    def test_corridor_left_turn_mirrored_suppresses_inside_en_tug_of_war(self) -> None:
+        """Verify positive inside eN does not fight negative eF during a committed LEFT turn.
+
+        input: self
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        left_turn_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(400, 340), (290, 290), (144, 235)],
+                dashed_points=[(400, 340), (290, 290), (144, 235)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((400, 340), (290, 290), -0.35, 50.0)],
+                near_slope=-0.35,
+                far_slope=-0.65,
+                curvature=-0.45,
+                lateral_error=0.25,
+                target_point=(290, 290),
+                near_lateral_error=0.25,
+                far_lateral_error=-0.55,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.65,
+                right_border_x_norm=0.75,
+                front_wall_distance_norm=0.80,
+            ),
+        )
+        wheels = []
+        for _ in range(8):
+            cmd = auto.compute_command(left_turn_vis, dt=settings.SIM_DT_SEC)
+            wheels.append(cmd.wheel_pct)
+
+        assert max(wheels) < settings.WHEEL_PERCENT_CENTER
+        assert wheels[-1] < 30.0
+
+    def test_boundary_guided_turn_right_never_drops_below_center(self) -> None:
+        """Verify BOUNDARY_GUIDED_TURN (RIGHT) stays monotonically right when inner border is safe.
+
+        input: self
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        # First commit LOCK RIGHT on genuine right-curving dashes
+        commit_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=True,
+                using_turn_memory=False,
+                confidence=0.90,
+                center_points=[(310, 340), (390, 290), (490, 240)],
+                dashed_points=[(310, 340), (390, 290), (490, 240)],
+                near_dashed_valid=True,
+            ),
+            slope=SlopeAnalysis(
+                segments=[LaneSegment((310, 340), (390, 290), 0.55, 50.0)],
+                near_slope=0.55,
+                far_slope=0.72,
+                curvature=0.50,
+                lateral_error=0.10,
+                target_point=(390, 290),
+                near_lateral_error=0.10,
+                far_lateral_error=0.60,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.50,
+                right_border_x_norm=0.70,
+                front_wall_distance_norm=0.75,
+            ),
+        )
+        for _ in range(5):
+            auto.compute_command(commit_vis, dt=settings.SIM_DT_SEC)
+
+        # Near dashes leave FOV while safe inner wall remains; moderate negative eN must NOT drop wheel < 50%
+        boundary_vis = VisionResult(
+            frame_width=640,
+            frame_height=360,
+            roi_y_start=180,
+            detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+            polarity_setting=settings.POLARITY_AUTO,
+            road_luminance=165.0,
+            tracking=LaneTrackingResult(
+                detected=False,
+                using_turn_memory=False,
+                confidence=0.0,
+                center_points=[],
+                dashed_points=[],
+                near_dashed_valid=False,
+            ),
+            slope=SlopeAnalysis(
+                segments=[],
+                near_slope=0.0,
+                far_slope=0.0,
+                curvature=0.0,
+                lateral_error=-0.35,
+                target_point=None,
+                near_lateral_error=-0.35,
+                far_lateral_error=0.50,
+            ),
+            debug_mask=dummy_mask,
+            processing_ms=4.0,
+            boundary=RoadBoundaryObservation(
+                boundary_visible=True,
+                boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                left_border_x_norm=-0.45,
+                right_border_x_norm=0.62,
+                boundary_margin=0.45,
+                front_wall_distance_norm=0.60,
+            ),
+        )
+        for _ in range(5):
+            cmd = auto.compute_command(boundary_vis, dt=settings.SIM_DT_SEC)
+            assert cmd.control_tier == settings.CONTROL_TIER_BOUNDARY_TURN
+            assert cmd.wheel_pct >= settings.WHEEL_PERCENT_CENTER + settings.BOUNDARY_TURN_MIN_OFFSET_PCT
+
+    def test_back_to_back_180_double_right_and_scurve_continuous_without_stabilize(self) -> None:
+        """Verify 180-deg double-right and right-to-left S-curve transition smoothly without STABILIZE.
+
+        input: self
+        output: None
+        """
+        import numpy as np
+        from src.vision import RoadBoundaryObservation
+
+        profile = TunableProfile()
+        auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
+        auto.configure_source_latency(is_live_rc=True)
+        dummy_mask = np.zeros((20, 20), dtype=np.uint8)
+
+        def _make_vis(
+            near_s: float,
+            far_s: float,
+            e_n: float,
+            e_f: float,
+            curv: float,
+        ) -> VisionResult:
+            """Build a synthetic VisionResult for back-to-back cornering tests.
+
+            input: near_s (float), far_s (float), e_n (float), e_f (float), curv (float)
+            output: VisionResult
+            """
+            return VisionResult(
+                frame_width=640,
+                frame_height=360,
+                roi_y_start=180,
+                detected_polarity=settings.POLARITY_DARK_ON_LIGHT,
+                polarity_setting=settings.POLARITY_AUTO,
+                road_luminance=165.0,
+                tracking=LaneTrackingResult(
+                    detected=True,
+                    using_turn_memory=False,
+                    confidence=0.90,
+                    center_points=[(320, 340), (350, 290), (420, 240)],
+                    dashed_points=[(320, 340), (350, 290), (420, 240)],
+                    near_dashed_valid=True,
+                ),
+                slope=SlopeAnalysis(
+                    segments=[LaneSegment((320, 340), (350, 290), near_s, 50.0)],
+                    near_slope=near_s,
+                    far_slope=far_s,
+                    curvature=curv,
+                    lateral_error=e_n,
+                    target_point=(350, 290),
+                    near_lateral_error=e_n,
+                    far_lateral_error=e_f,
+                ),
+                debug_mask=dummy_mask,
+                processing_ms=4.0,
+                boundary=RoadBoundaryObservation(
+                    boundary_visible=True,
+                    boundary_side=settings.BOUNDARY_SIDE_LEFT,
+                    left_border_x_norm=-0.70,
+                    right_border_x_norm=0.70,
+                    front_wall_distance_norm=0.80,
+                ),
+            )
+
+        # 1. Enter first 90-deg RIGHT corner
+        first_right = _make_vis(near_s=0.52, far_s=0.72, e_n=0.10, e_f=0.62, curv=0.55)
+        for _ in range(5):
+            cmd = auto.compute_command(first_right, dt=settings.SIM_DT_SEC)
+            assert cmd.drive_state != settings.DRIVE_STATE_STABILIZE
+
+        # 2. Brief near_slope dip between back-to-back 90+90=180-deg RIGHT corners -> stay right, no STABILIZE
+        mid_180 = _make_vis(near_s=0.12, far_s=0.66, e_n=-0.30, e_f=0.62, curv=0.52)
+        for _ in range(4):
+            cmd = auto.compute_command(mid_180, dt=settings.SIM_DT_SEC)
+            assert cmd.drive_state != settings.DRIVE_STATE_STABILIZE
+            assert cmd.wheel_pct > 65.0
+
+        # 3. Immediate S-curve flip to opposite LEFT turn -> smooth transition, no STABILIZE, no straight speed spike
+        scurve_left = _make_vis(near_s=-0.42, far_s=-0.68, e_n=-0.25, e_f=-0.62, curv=-0.55)
+        for _ in range(6):
+            cmd = auto.compute_command(scurve_left, dt=settings.SIM_DT_SEC)
+            assert cmd.drive_state != settings.DRIVE_STATE_STABILIZE
+        assert cmd.wheel_pct < 38.0
+        assert cmd.speed_pct < profile.real_max_straight_speed_pct
+
+    def test_fixed_row_dash_pop_stability_and_full_sim_lap_steering_smoothness(self) -> None:
+        """Verify fixed-row sampling prevents dash-pop spikes and full sim lap has low steering jitter.
+
+        input: self
+        output: None
+        """
+        from src.config import ProfileManager
+        from src.simulation import SimCarInterface
+        from src.vision import SlopeAnalyzer
+
+        # 1. Fixed-row polynomial sampling must stay smooth when the bottom-most dash exits the ROI
+        analyzer = SlopeAnalyzer()
+        full_chain = [(320, 445), (345, 395), (390, 345), (455, 295)]
+        popped_chain = [(345, 395), (390, 345), (455, 295)]
+        full_tracking = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.92,
+            center_points=full_chain,
+            dashed_points=full_chain,
+            near_dashed_valid=True,
+        )
+        popped_tracking = LaneTrackingResult(
+            detected=True,
+            using_turn_memory=False,
+            confidence=0.92,
+            center_points=popped_chain,
+            dashed_points=popped_chain,
+            near_dashed_valid=True,
+        )
+        before = analyzer.analyze(full_tracking, frame_width=640, frame_height=480, roi_y_start=200)
+        after = analyzer.analyze(popped_tracking, frame_width=640, frame_height=480, roi_y_start=200)
+        assert abs(after.near_lateral_error - before.near_lateral_error) < 0.08
+
+        # 2. Full simulated lap must achieve >=1 lap, 0 off-track, fast time, and low mean |delta_wheel|
+        profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
+        sim = SimCarInterface()
+        pipeline = ColorAgnosticVisionPipeline(profile=profile)
+        auto = AutopilotController(
+            profile=profile,
+            initial_mode=settings.MODE_AUTONOMOUS,
+            auto_recovery_enabled=True,
+        )
+        wheels: List[float] = []
+        with sim:
+            snap = sim.reset()
+            for _ in range(int(round(settings.RACE_DURATION_SEC / settings.SIM_DT_SEC))):
+                vision = pipeline.process(snap.fpv_frame)
+                cmd = auto.compute_command(
+                    vision=vision,
+                    dt=settings.SIM_DT_SEC,
+                    is_off_track=snap.state.is_off_track,
+                    off_track_side=snap.state.cross_track_error_m,
+                )
+                wheels.append(cmd.wheel_pct)
+                auto.apply_to_car(sim, cmd)
+                snap = sim.step(dt=settings.SIM_DT_SEC)
+                if snap.state.laps_completed >= 1:
+                    break
+
+        deltas = [abs(wheels[i] - wheels[i - 1]) for i in range(1, len(wheels))]
+        mean_delta_wheel = sum(deltas) / max(1, len(deltas))
+        assert snap.state.laps_completed >= 1
+        assert snap.state.off_track_violations == 0
+        assert snap.state.elapsed_time_sec < 22.0
+        assert mean_delta_wheel < 6.0

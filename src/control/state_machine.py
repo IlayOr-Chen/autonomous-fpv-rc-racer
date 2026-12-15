@@ -237,10 +237,11 @@ class DrivingStateMachine:
         active_turn_dir: int = 0,
         road_surface_visible: bool = True,
         is_live_rc: bool = False,
+        in_committed_turn: bool = False,
     ) -> StateMachineOutput:
         """Evaluate stability, K-turn counter-steer recovery, anti-loop escalation, and off-mat SAFE_STOP.
 
-        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int), bypass_slew (bool), boundary_visible (bool), dt (float), active_turn_dir (int), road_surface_visible (bool), is_live_rc (bool)
+        input: raw_wheel_pct (float), raw_speed_pct (float), lateral_error (float), lane_detected (bool), using_turn_memory (bool), near_border_proximity (float), last_known_lane_side (float), is_off_track (bool), off_track_side (float), near_slope (float), far_slope (float), curvature (float), num_dashes (int), bypass_slew (bool), boundary_visible (bool), dt (float), active_turn_dir (int), road_surface_visible (bool), is_live_rc (bool), in_committed_turn (bool)
         output: StateMachineOutput containing safe filtered steering, speed, allow_reverse, and active state
         """
         safe_dt = self._clamp(dt, settings.PID_MIN_DT_SEC, settings.PID_MAX_DT_SEC)
@@ -391,6 +392,12 @@ class DrivingStateMachine:
                 is_live_rc=is_live_rc,
             )
 
+        # Never let STABILIZE interrupt or dampen an active committed turn or urgent full-lock corner
+        turn_protected = bypass_slew or in_committed_turn
+        if self._state == settings.DRIVE_STATE_STABILIZE and turn_protected and not is_off_track:
+            self._state = settings.DRIVE_STATE_NORMAL
+            self._steady_frames = 0
+
         if self._state == settings.DRIVE_STATE_STABILIZE:
             return self._step_stabilize(
                 raw_wheel_pct=clamped_raw_wheel,
@@ -402,8 +409,8 @@ class DrivingStateMachine:
                 is_off_track=is_off_track,
             )
 
-        # NORMAL_DRIVE: never trap active turn-queue full-lock execution inside STABILIZE crawl
-        if (oscillating or border_critical) and not bypass_slew:
+        # NORMAL_DRIVE: never interrupt active committed turns or turn-queue execution with STABILIZE crawl
+        if (oscillating or border_critical) and not turn_protected:
             self._state = settings.DRIVE_STATE_STABILIZE
             self._steady_frames = 0
             return self._step_stabilize(

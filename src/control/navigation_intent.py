@@ -295,9 +295,16 @@ class NavigationIntentVoter:
             return
 
         self._blind_hold_frames = 0
-        # If car has heavily over-rotated past the inside apex (center line far on outside),
-        # release the turn lock immediately so closed-loop centering can unwind cleanly without clipping the inner wall.
-        if (vision.e_near * float(self._active_dir)) <= -settings.NAV_COMMIT_HEAVY_OVERSHOOT_ERR:
+        # Release on heavy inside-apex overshoot ONLY when far dashes are no longer curving strongly in active_dir
+        # (prevents premature lock drop mid-turn when slightly inside the dashes while the corner continues ahead)
+        far_still_curving_in_dir = (
+            (vision.e_far * float(self._active_dir)) >= settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+            or (far_slope * float(self._active_dir)) >= settings.CORNER_ACTIVE_SLOPE_THRESHOLD_RAD
+        )
+        if (
+            not far_still_curving_in_dir
+            and (vision.e_near * float(self._active_dir)) <= -settings.NAV_COMMIT_HEAVY_OVERSHOOT_ERR
+        ):
             self._active_dir = 0
             self._committed = False
             self._exit_straight_streak = 0
@@ -359,7 +366,11 @@ class NavigationIntentVoter:
             and not vision.tracking.reconstructed_from_borders
             and len(vision.tracking.dashed_points) >= settings.MIN_POINTS_FOR_SLOPE
         )
-        if has_clear_dashes and (vision.e_near * float(decision.direction)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR:
+        if (
+            has_clear_dashes
+            and (vision.e_far * float(decision.direction)) < settings.CORNER_ACTIVE_FAR_ERR_THRESHOLD
+            and (vision.e_near * float(decision.direction)) <= -settings.BOUNDARY_OVERSHOOT_RELEASE_ERR
+        ):
             return wheel_pct
         left_x = vision.boundary.left_border_x_norm
         right_x = vision.boundary.right_border_x_norm
