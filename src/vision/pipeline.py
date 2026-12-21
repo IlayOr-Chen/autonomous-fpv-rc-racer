@@ -7,6 +7,7 @@ Description:
 """
 
 from dataclasses import replace
+import math
 import time
 from typing import Optional, Tuple
 
@@ -186,12 +187,39 @@ class ColorAgnosticVisionPipeline:
         input: frame_bgr (np.ndarray), dt (Optional[float]) elapsed seconds, build_debug_mask (bool) whether to build BGR debug visualization
         output: VisionResult with filtered multi-zone geometry, confidence, and optional debug mask
         """
-        if frame_bgr is None or frame_bgr.size == 0:
-            raise ValueError("Input frame must be a non-empty NumPy image array.")
+        if (
+            frame_bgr is None
+            or not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.size == 0
+            or frame_bgr.ndim not in (2, 3)
+            or frame_bgr.shape[0] <= 0
+            or frame_bgr.shape[1] <= 0
+        ):
+            raise ValueError("Input frame must be a non-empty 2D or 3D NumPy image array.")
+
+        if frame_bgr.dtype != np.uint8:
+            clean_frame = np.nan_to_num(
+                frame_bgr,
+                nan=0.0,
+                posinf=float(settings.BINARY_MASK_MAX_VAL),
+                neginf=0.0,
+            )
+            frame_bgr = np.clip(
+                clean_frame,
+                0.0,
+                float(settings.BINARY_MASK_MAX_VAL),
+            ).astype(np.uint8)
+        if frame_bgr.ndim == 2:
+            frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+        elif frame_bgr.shape[2] > settings.BGR_CHANNEL_COUNT:
+            frame_bgr = frame_bgr[:, :, : settings.BGR_CHANNEL_COUNT]
 
         t0 = time.perf_counter()
         height, width = frame_bgr.shape[:2]
-        step_dt = float(dt) if dt is not None else settings.SIM_DT_SEC
+        if dt is not None and math.isfinite(float(dt)) and float(dt) > 0.0:
+            step_dt = float(dt)
+        else:
+            step_dt = settings.SIM_DT_SEC
 
         pre = self._preprocessor.process(frame_bgr, compute_edges=build_debug_mask)
         # 1. Detect solid outer road borders FIRST with temporal smoothing & build opaque-wall occlusion mask

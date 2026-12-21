@@ -67,9 +67,46 @@ class TeslaOverlayRenderer:
         input: frame_bgr (np.ndarray), vision (VisionResult), wheel_pct (float), speed_pct (float), fps (float), mode (str), show_horizon (bool), show_debug_mask (bool), drive_state (str), corner_phase (str), speed_state (str), upcoming_turn_label (str), turn_memory_active (bool), control_tier (str), frame_age_ms (Optional[float]), nav_intent (str), nav_committed (bool), nav_confidence (float)
         output: annotated BGR image array with 3D checkpoint spheres, top navigation arrow, guardrail AR, and HUD
         """
+        if (
+            not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.size == 0
+            or frame_bgr.ndim not in (2, 3)
+            or frame_bgr.shape[0] <= 0
+            or frame_bgr.shape[1] <= 0
+        ):
+            raise ValueError("Input frame_bgr must be a non-empty 2D or 3D NumPy image array.")
+
         self._tick += 1
-        canvas = frame_bgr.copy()
+        canvas = self._normalize_canvas(frame_bgr)
         height, width = canvas.shape[:2]
+
+        safe_wheel = self._sanitize_metric(
+            wheel_pct,
+            default=settings.WHEEL_PERCENT_CENTER,
+            min_val=settings.WHEEL_PERCENT_MIN,
+            max_val=settings.WHEEL_PERCENT_MAX,
+        )
+        safe_speed = self._sanitize_metric(
+            speed_pct,
+            default=settings.SPEED_PERCENT_MIN,
+            min_val=settings.SPEED_PERCENT_MIN,
+            max_val=settings.SPEED_PERCENT_MAX,
+        )
+        safe_fps = self._sanitize_metric(fps, default=0.0, min_val=0.0)
+        safe_nav_conf = self._sanitize_metric(
+            nav_confidence,
+            default=0.0,
+            min_val=0.0,
+            max_val=1.0,
+        )
+        safe_age_ms: Optional[float] = None
+        if frame_age_ms is not None:
+            try:
+                parsed_age = float(frame_age_ms)
+                if math.isfinite(parsed_age):
+                    safe_age_ms = max(0.0, parsed_age)
+            except (TypeError, ValueError):
+                safe_age_ms = None
 
         if show_horizon:
             self._draw_horizon_line(canvas, vision.roi_y_start, width)
@@ -119,15 +156,15 @@ class TeslaOverlayRenderer:
             canvas=canvas,
             nav_intent=nav_intent,
             nav_committed=nav_committed,
-            nav_confidence=nav_confidence,
+            nav_confidence=safe_nav_conf,
             upcoming_turn_label=upcoming_turn_label,
         )
         self._draw_hud_panel(
             canvas=canvas,
             vision=vision,
-            wheel_pct=wheel_pct,
-            speed_pct=speed_pct,
-            fps=fps,
+            wheel_pct=safe_wheel,
+            speed_pct=safe_speed,
+            fps=safe_fps,
             mode=mode,
             drive_state=drive_state,
             corner_phase=corner_phase,
@@ -135,9 +172,55 @@ class TeslaOverlayRenderer:
             upcoming_turn_label=upcoming_turn_label,
             turn_memory_active=turn_memory_active,
             control_tier=control_tier,
-            frame_age_ms=frame_age_ms,
+            frame_age_ms=safe_age_ms,
         )
         return canvas
+
+    @staticmethod
+    def _sanitize_metric(
+        value: float,
+        default: float,
+        min_val: Optional[float] = None,
+        max_val: Optional[float] = None,
+    ) -> float:
+        """Sanitize numeric HUD metrics against NaN/Inf and enforce optional bounds.
+
+        input: value (float), default (float), min_val (Optional[float]), max_val (Optional[float])
+        output: finite clamped float metric suitable for HUD rendering
+        """
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        if not math.isfinite(numeric):
+            numeric = float(default)
+        if min_val is not None:
+            numeric = max(float(min_val), numeric)
+        if max_val is not None:
+            numeric = min(float(max_val), numeric)
+        return numeric
+
+    @staticmethod
+    def _normalize_canvas(frame_bgr: np.ndarray) -> np.ndarray:
+        """Convert a valid 2D/3D frame into a writable 3-channel uint8 BGR canvas.
+
+        input: frame_bgr (np.ndarray) source frame
+        output: writable 3-channel uint8 BGR copy
+        """
+        src = frame_bgr
+        if src.dtype != np.uint8:
+            clean = np.nan_to_num(
+                src,
+                nan=0.0,
+                posinf=float(settings.BINARY_MASK_MAX_VAL),
+                neginf=0.0,
+            )
+            src = np.clip(clean, 0.0, float(settings.BINARY_MASK_MAX_VAL)).astype(np.uint8)
+        if src.ndim == 2:
+            return cv2.cvtColor(src, cv2.COLOR_GRAY2BGR)
+        if src.shape[2] > settings.BGR_CHANNEL_COUNT:
+            return src[:, :, : settings.BGR_CHANNEL_COUNT].copy()
+        return src.copy()
 
     @staticmethod
     def _draw_boundary_guardrails(
@@ -951,6 +1034,13 @@ class TeslaOverlayRenderer:
         f_pri = settings.HUD_PRIMARY_FONT_SCALE * font_ratio
         f_sec = settings.HUD_SECONDARY_FONT_SCALE * font_ratio
 
+        safe_lat_ms = TeslaOverlayRenderer._sanitize_metric(vision.processing_ms, default=0.0, min_val=0.0)
+        safe_conf = TeslaOverlayRenderer._sanitize_metric(vision.confidence, default=0.0, min_val=0.0, max_val=1.0)
+        safe_bend = TeslaOverlayRenderer._sanitize_metric(vision.bend_metric, default=0.0, min_val=0.0)
+        safe_en = TeslaOverlayRenderer._sanitize_metric(vision.e_near, default=0.0)
+        safe_ef = TeslaOverlayRenderer._sanitize_metric(vision.e_far, default=0.0)
+        safe_ns = TeslaOverlayRenderer._sanitize_metric(vision.near_slope, default=0.0)
+
         lines = [
             (
                 f"Wheel: {wheel_pct:5.1f}%  Speed: {speed_pct:5.1f}%",
@@ -958,7 +1048,7 @@ class TeslaOverlayRenderer:
                 f_pri,
             ),
             (
-                f"FPS:{fps:4.1f} Lat:{vision.processing_ms:3.1f}ms{age_part}",
+                f"FPS:{fps:4.1f} Lat:{safe_lat_ms:3.1f}ms{age_part}",
                 settings.COLOR_HUD_TEXT_BGR,
                 f_sec,
             ),
@@ -968,12 +1058,12 @@ class TeslaOverlayRenderer:
                 f_sec,
             ),
             (
-                f"{mode}  Conf:{vision.confidence:.2f} ({lock_status})",
+                f"{mode}  Conf:{safe_conf:.2f} ({lock_status})",
                 settings.COLOR_HUD_TEXT_BGR,
                 f_sec,
             ),
             (
-                f"B:{vision.bend_metric:.2f} eN:{vision.e_near:+.2f} eF:{vision.e_far:+.2f} N:{vision.near_slope:+.2f}",
+                f"B:{safe_bend:.2f} eN:{safe_en:+.2f} eF:{safe_ef:+.2f} N:{safe_ns:+.2f}",
                 settings.COLOR_SLOPE_VECTOR_BGR,
                 f_sec,
             ),

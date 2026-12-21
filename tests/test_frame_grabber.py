@@ -7,15 +7,28 @@ Description:
     behavior on ``VideoFilePlayer``.
 """
 
+import io
 from pathlib import Path
+import subprocess
+import threading
 import time
 from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
+from scripts.track_setup import TrackSetupWizard
 from src.config import settings
-from src.hardware import LatestFrameGrabber, VideoFilePlayer
+from src.hardware import (
+    DirectFFmpegStreamGrabber,
+    FFmpegPipeZeroLagStream,
+    FramePacket,
+    IsolatedStreamGrabber,
+    LatestFrameGrabber,
+    VideoFilePlayer,
+    build_ffmpeg_pipe_command,
+    resolve_rtsp_backend,
+)
 
 
 class MockFastCapture:
@@ -419,7 +432,6 @@ class TestLatestFrameGrabber:
         input: none
         output: None
         """
-        import threading
 
         grab_entered = threading.Event()
         release_grab = threading.Event()
@@ -495,7 +507,6 @@ class TestLatestFrameGrabber:
         input: none
         output: None
         """
-        from src.hardware import IsolatedStreamGrabber
 
         # 1. Freshness gate drops stale frame exceeding max_age_ms
         mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
@@ -544,7 +555,6 @@ class TestLatestFrameGrabber:
         input: tmp_path (Path) pytest temporary directory fixture
         output: None
         """
-        from src.hardware import IsolatedStreamGrabber
 
         video_path = tmp_path / "shm_test.mp4"
         writer = cv2.VideoWriter(
@@ -589,12 +599,6 @@ class TestLatestFrameGrabber:
         input: none
         output: None
         """
-        from scripts.track_setup import TrackSetupWizard
-        from src.hardware import (
-            IsolatedStreamGrabber,
-            build_ffmpeg_pipe_command,
-            resolve_rtsp_backend,
-        )
 
         # 1. Explicit opencv and local-file sources resolve cleanly to opencv
         assert resolve_rtsp_backend("opencv", "rtsp://172.16.11.1/live/ch00_1") == ("opencv", "CV")
@@ -631,8 +635,6 @@ class TestLatestFrameGrabber:
         assert "pipe:1" in cmd
 
         # 3b. Verify FFmpegPipeZeroLagStream zero-allocation readinto + YUV420p -> BGR conversion + Y-plane view
-        import io
-        from src.hardware.rtsp_backends import FFmpegPipeZeroLagStream
 
         w_t, h_t = 32, 24
         src_bgr = np.full((h_t, w_t, 3), (60, 120, 210), dtype=np.uint8)
@@ -782,7 +784,6 @@ class TestVideoFilePlayer:
         input: none
         output: None
         """
-        from src.hardware import IsolatedStreamGrabber
 
         assert abs(settings.MAX_FRESH_FRAME_AGE_MS - 150.0) < 1e-6
         mock_cap = MockFastCapture(opened=True, frame_delay_sec=0.002)
@@ -819,14 +820,6 @@ class TestVideoFilePlayer:
         input: monkeypatch (object) pytest monkeypatch fixture
         output: None
         """
-        import subprocess
-        from scripts.track_setup import TrackSetupWizard
-        from src.hardware import (
-            DirectFFmpegStreamGrabber,
-            FFmpegPipeZeroLagStream,
-            FramePacket,
-            build_ffmpeg_pipe_command,
-        )
 
         # 1. _read_exact handles fragmented/partial Windows pipe chunks cleanly across multiple frames
         class _FragmentedPipe:

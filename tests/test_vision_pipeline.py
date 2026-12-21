@@ -7,14 +7,29 @@ Description:
     hairpin fallback, blind turn memory, and bright yellow AR rendering.
 """
 
+from pathlib import Path
+import time
 from typing import Callable
 
 import cv2
 import numpy as np
 import pytest
 
-from src.config import TunableProfile, settings
-from src.vision import ColorAgnosticVisionPipeline, TeslaOverlayRenderer
+from scripts.track_setup import estimate_horizon_cutoff_from_frames
+from src.config import ProfileManager, TunableProfile, settings
+from src.control import AutopilotController
+from src.vision import (
+    ColorAgnosticVisionPipeline,
+    GroundPlaneProjector,
+    LaneTrackingResult,
+    RoadBoundaryObserver,
+    SlopeAnalysis,
+    SlopeAnalyzer,
+    TemporalLaneFilter,
+    TeslaOverlayRenderer,
+)
+from src.vision.lane_tracker import BottomUpLaneTracker
+from src.vision.preprocessor import ColorAgnosticPreprocessor
 
 
 class TestColorAgnosticVisionPipeline:
@@ -253,7 +268,6 @@ class TestColorAgnosticVisionPipeline:
         Returns:
             None.
         """
-        import cv2
 
         frame = frame_factory(road_luma=215, line_luma=20, curve_shift_px=0.0)
         h, w = frame.shape[:2]
@@ -307,7 +321,6 @@ class TestColorAgnosticVisionPipeline:
         Returns:
             None.
         """
-        import cv2
 
         def _make_mat_frame(shift_px: float) -> np.ndarray:
             """Render a synthetic mat frame with off-track floor outside both borders.
@@ -405,7 +418,6 @@ class TestColorAgnosticVisionPipeline:
         Returns:
             None.
         """
-        import cv2
 
         frame = frame_factory(road_luma=road_luma, line_luma=line_luma, curve_shift_px=0.0)
         # Add a bold horizontal mat edge across the upper ROI
@@ -453,7 +465,6 @@ class TestColorAgnosticVisionPipeline:
         input: none
         output: None
         """
-        from src.vision import LaneTrackingResult, SlopeAnalysis, SlopeAnalyzer, TemporalLaneFilter
 
         # Straight near zone (x=320) with sharp upcoming right bend in far preview zone (x=470)
         pts_bend = [(320, 455), (322, 415), (345, 365), (410, 315), (475, 280)]
@@ -592,7 +603,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        from src.vision import GroundPlaneProjector
 
         proj = GroundPlaneProjector(frame_width=640, frame_height=480, roi_y_start=264)
         assert proj.homography_matrix.shape == (3, 3)
@@ -716,7 +726,6 @@ class TestTeslaOverlayRenderer:
         input: white_mat_straight_frame (np.ndarray)
         output: None
         """
-        from scripts.track_setup import estimate_horizon_cutoff_from_frames
 
         res = estimate_horizon_cutoff_from_frames([white_mat_straight_frame, white_mat_straight_frame])
         assert res.frames_analyzed == 2
@@ -761,7 +770,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        from src.control import AutopilotController
 
         frame = np.full((480, 640, 3), (228, 228, 228), dtype=np.uint8)
         frame[:250, :] = (115, 112, 108)
@@ -790,7 +798,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        import time
 
         frame = np.full((360, 640, 3), (225, 225, 225), dtype=np.uint8)
         frame[:185, :] = (110, 108, 106)
@@ -907,7 +914,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        from src.vision.preprocessor import ColorAgnosticPreprocessor
 
         pre = ColorAgnosticPreprocessor()
         # 1. Fail-closed surface isolation when bottom anchor is disjoint from road luminance
@@ -939,7 +945,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        from src.vision.lane_tracker import BottomUpLaneTracker
 
         # Neutral white mat HSV (H=95, S=8, V=175) -> valid DARK_ON_LIGHT
         white_hsv = np.full((180, 640, 3), (95, 8, 175), dtype=np.uint8)
@@ -1003,7 +1008,6 @@ class TestTeslaOverlayRenderer:
         assert vis.tracking.center_points[0][0] > 340
 
         # 2. Non-straightening fallback holds committed center points unchanged across blind frames
-        from src.vision.lane_tracker import BottomUpLaneTracker
 
         tracker = BottomUpLaneTracker()
         tracker._last_center_points = [(480, 440), (540, 360), (590, 290)]
@@ -1086,7 +1090,6 @@ class TestTeslaOverlayRenderer:
         input: none
         output: None
         """
-        import time
 
         frame = np.full((480, 640, 3), (225, 225, 225), dtype=np.uint8)
         frame[:240, :] = (115, 112, 110)
@@ -1122,7 +1125,6 @@ class TestTeslaOverlayRenderer:
         assert vis.boundary.left_border_x_norm < vis.boundary.right_border_x_norm
 
         # Erratic crumpled zig-zag stroke must be rejected by smoothness geometry gate
-        from src.vision import RoadBoundaryObserver
 
         zigzag_pts = [(100.0, 140.0), (145.0, 120.0), (95.0, 100.0), (150.0, 80.0), (105.0, 60.0)]
         dummy_road = np.full((160, 320), True, dtype=bool)
@@ -1227,8 +1229,6 @@ class TestTeslaOverlayRenderer:
         input: tmp_path (object) pytest temporary directory fixture
         output: None
         """
-        from pathlib import Path
-        from src.config import ProfileManager
 
         profile = TunableProfile(sim_roi_top_ratio=0.52, real_roi_top_ratio=0.62, real_car_roi_top_ratio=0.62)
         saved_path = Path(str(tmp_path)) / "profile.json"
@@ -1507,4 +1507,61 @@ class TestTeslaOverlayRenderer:
         clear_bottom = max(120, vis.roi_y_start - 20)
         assert clear_bottom > 115
         assert np.array_equal(out[115:clear_bottom, 5:230], frame[115:clear_bottom, 5:230])
+
+    def test_pipeline_and_renderer_handle_malformed_nan_and_invalid_inputs_gracefully(self) -> None:
+        """Verify vision pipeline and HUD renderer sanitize NaN/float/OOB inputs and reject invalid shapes.
+
+        input: none
+        output: None
+        """
+        pipeline = ColorAgnosticVisionPipeline()
+        renderer = TeslaOverlayRenderer()
+
+        # 1D invalid shape and None must raise explicit ValueError
+        with pytest.raises(ValueError):
+            pipeline.process(np.zeros((64,), dtype=np.uint8))
+        with pytest.raises(ValueError):
+            pipeline.process(None)  # type: ignore[arg-type]
+
+        # Float32 frame containing NaN and Inf must be sanitized without crashing
+        noisy_float = np.full((240, 320, 3), 180.0, dtype=np.float32)
+        noisy_float[10, 10, 0] = float("nan")
+        noisy_float[20, 20, 1] = float("inf")
+        vis_float = pipeline.process(noisy_float, dt=float("nan"))
+        assert vis_float is not None
+
+        # Grayscale 2D and 4-channel BGRA frames must also process cleanly
+        vis_gray = pipeline.process(np.full((240, 320), 200, dtype=np.uint8))
+        assert vis_gray is not None
+        vis_bgra = pipeline.process(np.full((240, 320, 4), 200, dtype=np.uint8))
+        assert vis_bgra is not None
+
+        # Renderer must reject None/empty frames explicitly
+        with pytest.raises(ValueError):
+            renderer.render(None, vis_float)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            renderer.render(np.array([], dtype=np.uint8), vis_float)
+
+        # Renderer must sanitize NaN, Inf, OOB wheel, and negative speed cleanly
+        base_frame = np.full((240, 320, 3), 150, dtype=np.uint8)
+        rendered = renderer.render(
+            base_frame,
+            vis_float,
+            wheel_pct=float("nan"),
+            speed_pct=-42.0,
+            fps=float("inf"),
+            frame_age_ms=float("nan"),
+            nav_confidence=float("nan"),
+        )
+        assert rendered.shape == base_frame.shape
+        assert rendered.dtype == np.uint8
+
+        rendered_oob = renderer.render(
+            base_frame,
+            vis_float,
+            wheel_pct=999.0,
+            speed_pct=250.0,
+            fps=-10.0,
+        )
+        assert rendered_oob.shape == base_frame.shape
 

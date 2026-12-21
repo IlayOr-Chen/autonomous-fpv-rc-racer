@@ -7,14 +7,17 @@ Description:
     polarity detection) across ALL 3 simulator track color themes.
 """
 
+import numpy as np
 import pytest
 
 from src.config import ProfileManager, TunableProfile, settings
 from src.control import AutopilotController
 from src.gui.widgets import compute_master_scaled_speeds
+from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 from src.hardware import CarInterface
 from src.simulation import (
     CarKinematics,
+    FPVSimulatorRenderer,
     RacingTrack,
     SimCarInterface,
     get_theme,
@@ -502,7 +505,6 @@ class TestSimCarInterfaceAndAutonomousLaps:
         input: none
         output: None
         """
-        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 
         profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
         c, mx, mn, cap = compute_real_master_scaled_speeds(45.0)
@@ -556,8 +558,6 @@ class TestSimCarInterfaceAndAutonomousLaps:
         input: self
         output: None
         """
-        from src.simulation import FPVSimulatorRenderer
-        import numpy as np
 
         profile = ProfileManager.load(settings.DEFAULT_PROFILE_PATH)
         sim = SimCarInterface(theme_name=settings.SIM_THEME_F1_GRAND_PRIX)

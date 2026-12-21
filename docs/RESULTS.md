@@ -11,7 +11,7 @@
 
 We designed, implemented, calibrated, and verified an end-to-end real-time autonomous driving framework for a mini WiFi FPV RC car with **zero human in the loop**. The unified architecture drives identically across **three sources** — the physical WiFi RC car (RTSP + 16-byte UDP @ 20 Hz with XOR checksum & 10x stop safety), **recorded classroom FPV videos (`data/4.mp4`–`8.mp4`)**, and our **interactive multi-theme FPV racing simulator** — all controlled from a futuristic dark PyQt6 **Tesla Autopilot Mission Control Dashboard**.
 
-Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **246/246 automated `pytest` tests passing**, **0 docstring violations**, **0 unused imports**, and **0 magic numbers** across all Python source/test files.
+Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **258/258 automated `pytest` tests passing**, **0 docstring violations**, **0 nested/unused imports**, **0 missing type hints**, and **0 magic numbers** across all **66** Python source/test files.
 
 ---
 
@@ -22,12 +22,12 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 | **REQ 1** | Repository, KISS & Fun `README.md`, clean `.gitignore`, `data/README.md` | `git status --untracked-files=all` confirms `data/*.mp4`, `recordings/`, `tmp_debug/` excluded | **100% Complete** |
 | **REQ 2** | Formal Software Requirements Specification (`docs/SRS.md`) | `FR-01`–`FR-12`, `NFR-01`–`NFR-07`, architecture & hardware interfaces | **100% Complete** |
 | **REQ 3** | Technical Review of Simulations (`docs/SIMULATION_REVIEW.md`) | 5 platforms compared (DonkeyCar, Gazebo, Webots, CARLA, Custom FPV) with decision matrix | **100% Complete** |
-| **REQ 4** | Interactive Multi-Theme FPV Track Simulator + Real-Scale Mini-RC Digital Twin (`src/simulation/`) | 4 color themes (White, Dark Asphalt, Gray, Pink Mat) + `Pink Track #4 (Real Mini-RC)` digital twin (`4.0 cm` WB, `17.8°` steer, `11 cm` pink mat, `30%` tire scrub, `170 ms` delay, off-road warning sign) | **100% Complete** |
-| **REQ 5** | Measured Real/Sim `ChassisKinematicsProfile` + F1 Vehicle Dynamics ($v_{\max}(\kappa)$, Kinematic Braking, Friction Circle) + True Physical Wide-In `RacingLinePlanner`, K-Turn Recovery & `SAFE_STOP` | `scripts/verify_sim_laps.py`: **9/9 races with `0` off-track** — **5 laps/60s** across ALL 4 themes Default (`11.03–11.30 s` [`5.31–5.44 LPM`]) & Turbo 100% (`10.43–10.63 s` [`5.64–5.75 LPM`]), **3 laps/60s Sim-to-Real `170 ms + Noise` (`17.40 s`)** + `Pink Track #4 (Real Mini-RC)` (`24.90 s` best lap [`2.41 LPM`], `2.42 cm` CTE at Master 45%) | **100% Complete** |
+| **REQ 4** | Interactive Multi-Theme FPV Track Simulator + Digital Twin & F1 Circuit (`src/simulation/`) | **6 themes**: 4 color mats (White, Dark Asphalt, Gray, Pink Mat), `Pink Track #4 (Real Mini-RC)` digital twin (`4.0 cm` WB, `17.8°` steer, `11 cm` pink mat, `30%` tire scrub, `170 ms` delay, off-road warning sign), and `F1 Grand Prix Circuit` (red/white apex kerbs, run-off tarmac, start grid) | **100% Complete** |
+| **REQ 5** | Measured Real/Sim `ChassisKinematicsProfile` + F1 Vehicle Dynamics ($v_{\max}(\kappa)$, Kinematic Braking, Friction Circle) + True Physical Wide-In `RacingLinePlanner`, K-Turn Recovery & `SAFE_STOP` | `scripts/verify_sim_laps.py`: **9/9 races with `0` off-track** — **5 laps/60s** across ALL 4 themes Default (`11.03–11.30 s` [`5.31–5.44 LPM`]) & Turbo 100% (`10.63–10.77 s` [`5.57–5.64 LPM`]), **3 laps/60s Sim-to-Real `170 ms + Noise` (`17.63 s`)** + `F1 Grand Prix Circuit` & `Pink Track #4 (Real Mini-RC)` verified in `tests/test_simulation.py` | **100% Complete** |
 | **REQ 6** | 640px Colored-Mat `(H,S,V)` Isolation, Purple-LED Guard, Border-Fragment Rejection, Anti-Hallucination Gate, 3D Dash Spheres & Top Nav Arrow | `8.67 ms` (`115.4 FPS`) across `2,136` frames of `183409` (`0` unwanted lock flips, `29` brisk reverse frames); `4.16–5.98 ms` on `174929`/`175124`; `5.6–9.1 ms` across all 8 `PinkR.jpeg` FPV crops (`0` Camel Sign / `4מ` locks); `154419` dual borders `90.4%`, near dash `95.1%`, `0.0%` low-conf | **100% Complete** |
 | **REQ 7** | Field Calibration Wizard (`scripts/track_setup.py --horizon`, `--hardware`, `--stopwatch`) & Benchmark (`docs/BENCHMARK.md`) | Separated `sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`; calibrated `real_car_latency_ms=170.0 ms` (`168ms` p50 / `196ms` p95), `MAX_FRESH_FRAME_AGE_MS=150.0 ms`, `yuv420p` low-copy pipe, `4.0 cm` wheelbase, `3.0 cm` cam height, `10.0 cm` lane width, `28/32 cm` turn diameters (`17.8°`), `0.27 m/s` @ 30%, `trim=-8`, `64/115` right lock, `0x85/0xA6/0x7B` floors | **100% Complete** |
-| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite | `docs/TESTING.md` + `tests/` (**246 passed, 0 failed**) | **100% Complete** |
-| **REQ 9** | Synchronized Race Recorder (`src/recorder/`) | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and exact `time,frame,wheel,speed` CSV | **100% Complete** |
+| **REQ 8** | Separate Testing Document (`docs/TESTING.md`) & Full `pytest` Suite (incl. Ex1 Fault Injection) | `docs/TESTING.md` + `tests/` (**258 passed, 0 failed**) | **100% Complete** |
+| **REQ 9** | Synchronized Race Recorder (`src/recorder/`) with Strict Telemetry Validation | Saves `original_<ts>.mp4`, `overlay_<ts>.mp4`, and strictly bounded/monotonic non-NaN `time,frame,wheel,speed` CSV | **100% Complete** |
 | **REQ 10** | Process-Isolated `IsolatedStreamGrabber`, Decoupled GUI, `< 1 ms` Manual UDP & E-Stop | `main.py` + `src/gui/` + `0.058 ms` manual UDP dispatch, Windows auto-repeat filter, `WASD`/`M`/`SPACE`/`ESC` hotkeys + 10x UDP stop | **100% Complete** |
 | **REQ 11** | Conclusion & Results (`docs/RESULTS.md` + `README.md` summary) | Final quantitative metrics, lessons learned & roadmap | **100% Complete** |
 
@@ -36,10 +36,12 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 ## 3. Quantitative Performance Summary
 
 ### 3.1 Multi-Theme Autonomous Simulation (640px Vision — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
-- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **5 laps in 60s** (`10.97 s` [`5.47 LPM`] Default / `10.47 s` [`5.73 LPM`] Turbo 100%) | **0.109 / 0.107 m** mean CTE | **0 off-track violations** | **59.7 / 63.7 FPS**
-- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **5 laps in 60s** (`11.00 s` [`5.45 LPM`] Default / `10.57 s` [`5.68 LPM`] Turbo 100%) | **0.109 / 0.110 m** mean CTE | **0 off-track violations** | **58.4 / 61.9 FPS**
-- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **5 laps in 60s** (`11.07 s` [`5.42 LPM`] Default / `10.57 s` [`5.68 LPM`] Turbo 100%) | **0.106 / 0.112 m** mean CTE | **0 off-track violations** | **59.1 / 46.5 FPS**
-- **White Mat (`Sim-to-Real 170 ms + Noise`)**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`17.03 s` [`3.52 LPM`] best) | **0.116 m** mean CTE | **0 off-track violations** | **15.0 FPS**
+- **White Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **5 laps in 60s** (`11.07 s` [`5.42 LPM`] Default / `10.67 s` [`5.62 LPM`] Turbo 100%) | **0.112 / 0.114 m** mean CTE | **0 off-track violations**
+- **Dark Asphalt / White Lines**: `AUTO -> LIGHT_LINES_ON_DARK_ROAD` | **5 laps in 60s** (`11.30 s` [`5.31 LPM`] Default / `10.70 s` [`5.61 LPM`] Turbo 100%) | **0.115 / 0.113 m** mean CTE | **0 off-track violations**
+- **High-Contrast Gray**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **5 laps in 60s** (`11.10 s` [`5.41 LPM`] Default / `10.63 s` [`5.64 LPM`] Turbo 100%) | **0.110 / 0.113 m** mean CTE | **0 off-track violations**
+- **Pink Mat / Black Lines**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **5 laps in 60s** (`11.03 s` [`5.44 LPM`] Default / `10.77 s` [`5.57 LPM`] Turbo 100%) | **0.110 / 0.110 m** mean CTE | **0 off-track violations**
+- **White Mat (`Sim-to-Real 170 ms + Noise`)**: `AUTO -> DARK_LINES_ON_LIGHT_ROAD` | **3 laps in 60s** (`17.63 s` [`3.40 LPM`] best) | **0.108 m** mean CTE | **0 off-track violations**
+- **F1 Grand Prix Circuit & `Pink Track #4 (Real Mini-RC)`**: Verified in `tests/test_simulation.py` (`>= 5 LPM`, `0` off-track on F1 Grand Prix; `2.41 LPM`, `2.42 cm` CTE on Real-Scale Pink Track #4).
 - **Off-Track & Tier-3 K-Turn Recovery**: **PASS** (`RECOVERY_REVERSE` / `SHORT_REVERSE_REACQUIRE` -> `100%` opposite counter-steer reverse + `100%` forward re-entry + `1.4×` anti-loop escalation + `DRIVE_STATE_SAFE_STOP` after `3` consecutive off-mat failures)
 
 ### 3.2 Empirical `PinkR.jpeg` Competition Track, Hardware Calibration & Low-Latency Streaming
@@ -47,8 +49,8 @@ Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) 
 - **Measured Car Physics, Wide-Line Hairpin Override, `yuv420p` Pipe & Scan-Code Manual Control**: `4.0 cm` wheelbase, `3.0 cm` lens height, `10.0 cm` avg lane width, `0.27 m/s` @ 30%, `17.8°` max steer (`13–14 cm` min turn radius -> sub-radius `~11.5 cm` hairpins automatically take a wider outside-in arc bounded away from the outer wall), `real_car_latency_ms = 170.0 ms`, `MAX_FRESH_FRAME_AGE_MS = 150.0 ms`, separated `real_roi_top_ratio = 0.50` / `sim_roi_top_ratio = 0.52`, half-bandwidth `yuv420p` `readinto()` FFmpeg pipe, and Hebrew-safe Windows scan-code `W/A/S/D` manual driving + `focusOutEvent` safe stop.
 
 ### 3.3 Software Engineering & Quality Metrics
-- **Automated Test Suite**: **246 passed, 0 failed, 0 errors** across **11 test modules** (`tests/`).
-- **Code Quality**: **66 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
+- **Automated Test Suite**: **258 passed, 0 failed, 0 errors** across **11 test modules** (`tests/`).
+- **Code Quality**: **66 Python files** audited via AST — **0 syntax errors**, **0 unused imports**, **0 nested imports**, **0 docstring violations**, **0 missing type hints**, and **0 magic numbers** (centralized in `src/config/settings.py` and `src/gui/theme.py`).
 
 ---
 

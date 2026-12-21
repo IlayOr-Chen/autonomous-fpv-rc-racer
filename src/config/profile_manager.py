@@ -8,10 +8,14 @@ Description:
 
 from dataclasses import asdict, dataclass
 import json
+import logging
+import math
 from pathlib import Path
 from typing import Any, Dict
 
 from src.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -196,8 +200,8 @@ class TunableProfile:
             ("stanley_cte_gain", self.stanley_cte_gain),
             ("pure_pursuit_gain", self.pure_pursuit_gain),
         ):
-            if value < 0.0:
-                raise ValueError(f"{name} must be non-negative, got {value}.")
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be a finite non-negative number, got {value}.")
 
         if not (
             settings.MIN_TARGET_CRUISE_SPEED_PCT
@@ -435,24 +439,24 @@ class ProfileManager:
 
     @staticmethod
     def load(path: Path = settings.DEFAULT_PROFILE_PATH) -> TunableProfile:
-        """Load and validate a TunableProfile from a JSON file.
+        """Load and validate a TunableProfile from a JSON file with graceful corruption fallback.
 
-        Description:
-            Reads a JSON configuration file and parses it into a validated
-            TunableProfile instance. Falls back to default settings if the
-            target file does not yet exist.
-
-        Args:
-            path (Path): Source JSON file path.
-
-        Returns:
-            TunableProfile: Loaded (or default) validated profile.
+        input: path (Path) source JSON file path
+        output: loaded validated TunableProfile, or default TunableProfile if missing/corrupted JSON
         """
         target = Path(path)
         if not target.exists():
             return TunableProfile()
-        with target.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        try:
+            with target.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning(
+                "Malformed or unreadable profile JSON in %s (%s); falling back to defaults.",
+                target,
+                exc,
+            )
+            return TunableProfile()
         if not isinstance(data, dict):
             raise ValueError(f"Profile JSON in {target} must be an object.")
         return TunableProfile.from_dict(data)

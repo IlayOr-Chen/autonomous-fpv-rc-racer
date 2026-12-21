@@ -13,7 +13,7 @@ Description:
 import csv
 from pathlib import Path
 import time
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -250,7 +250,7 @@ class TestEndToEndIntegration:
 
     def test_live_grabber_to_udp_driver_and_emergency_stop_pipeline(
         self,
-        frame_factory,
+        frame_factory: Callable[..., np.ndarray],
     ) -> None:
         """Verify live-stack flow from LatestFrameGrabber through Vision/PID to UDP packets.
 

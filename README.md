@@ -23,7 +23,7 @@ And if you don't have the physical car on your desk right now? No problem! You c
   - **Background-Color-Agnostic `(H, S, V)` Reference-Patch Isolation (`ColorAgnosticPreprocessor`)**: Segments neutral mats (White/Dark/Gray) AND saturated colored mats (e.g., Pink Track #4 with circular `179 ↔ 0` hue wraparound, skipping saturation-deviation glare artifacts on colored mats) while failing closed off-mat and rejecting warm wood/beige floors (`H ∈ [10, 55]`).
   - **Curved Hairpin Polyline Tracking, Glare-Sealed Collinear Bridging & Opaque Wall Occlusion (`RoadBoundaryObserver`)**: Replaces straight-line rejection with row-by-row curved polyline `x(y)` tracing + 2nd-order quadratic smoothness validation so 90°/180° hairpins never drop out; bridges specular glare gaps across off-center borders and erases everything beyond solid borders (`#2`, corner numbers `20`, off-road camel warning signs) strictly BEFORE dash extraction.
   - **Strict Corridor-Gated Bottom-Up Dash Chaining & Bounded Dual-Border Lane Width (`BottomUpLaneTracker`)**: Rejects any candidate blob outside tracked left/right solid borders or beyond lateral corridor limits, preserves curved-chain slope hints across brief 1-frame inter-dash blinks, and updates dynamic lane-width EMA strictly within `[0.65×, 1.50×]` only when BOTH solid borders are simultaneously visible.
-- **Real-Car vs. Simulator `ChassisKinematicsProfile` Separation & Smooth Asymmetric Knee Calibration**: Strictly separates physical mini-car dimensions (`REAL_CHASSIS_PROFILE`: `4.4 cm` wheelbase, `18.7°` max steer, `3.2 cm` lens height, `5 cm` lane width, piecewise nonlinear `speed_pct -> m/s` curve, grip-safe `30% / 28% / 16% / 24%` default speeds) from simulator scale (`SIM_CHASSIS_PROFILE`), reduces `STEERING_HARDWARE_DEADZONE_JUMP` from `12 -> 2` with a smooth `3.0%` center deadband, and calibrates balanced asymmetric knee steering (`steering_normal_left = 64`, `steering_normal_right = 61`, expanding to `127 / 96` past `90%`) + traction throttle (`0x8E..0xA6`).
+- **Real-Car vs. Simulator `ChassisKinematicsProfile` Separation & Smooth Asymmetric Knee Calibration**: Strictly separates measured physical mini-car dimensions (`REAL_CHASSIS_PROFILE`: `4.0 cm` wheelbase, `17.8°` max steer from `28 cm` left / `32 cm` right turning diameters, `3.0 cm` lens height, `10.0 cm` average lane width with dynamic EMA adaptation, piecewise nonlinear speed curve anchored at `0.27 m/s @ 30%`, and grip-safe `48% / 35% / 20% / 28%` default speeds) from simulator scale (`SIM_CHASSIS_PROFILE`), reduces `STEERING_HARDWARE_DEADZONE_JUMP` to `±2` with a smooth `3.0%` center deadband, and calibrates balanced asymmetric knee steering (`steering_trim = -8`, `steering_normal_left = 64`, `steering_normal_right = 64`, expanding to `127 / 115` past `90%`) + measured traction throttle (`0x85..0xA6` fwd, `0x7B` rev floor).
 - **Unified Image-Space PD+FF Core, Corner Inner-Edge Protection & Hardened 3-Tier Control**:
   1. **Priority 1 — `DASHED_TRACK` (`near_dashed_valid == True`)**: Single unified Image-Space Normalized PD + speed-adaptive Feedforward core with Corner Inner-Edge Protection (anti-swing-out hold + inner-apex cap), single-layer kinematic `170 ms` latency compensation (no double gain damping), 3-frame trusted (`conf >= 0.50`) temporal relock with velocity decay on reject, derivative reset on every state/tier transition, and trusted-only anti-stall floor.
   2. **Priority 2 — `BOUNDARY_GUIDED_TURN` (`near_dashed_valid == False` & `boundary_visible == True`)**: Dual-border corridor centering or hairpin wall-follow with proportional inside-overshoot recovery and **TRUE `0.0%`/`100.0%` full lock**.
@@ -131,7 +131,7 @@ Make sure your `.venv` is activated before running any command below.
 ```bash
 python main.py
 ```
-Starts directly in the **Interactive Multi-Theme FPV Simulator** (`White Mat / Black Lines`, `Dark Asphalt / White Lines`, `High-Contrast Gray`) with a responsive 72%/28% layout, live Tesla-style AR overlay, **Control** tab (2D mini-map, steering/speed gauges, Master `DRIVE SPEED` slider + 4 presets), **Advanced Tuning** tab (hover-tooltip PID & vision sliders), and one-click Race Recording.
+Starts directly in the **Interactive Multi-Theme FPV Simulator** (`White Mat / Black Lines`, `Dark Asphalt / White Lines`, `High-Contrast Gray`, `Pink Mat / Black Lines`, `Pink Track #4 (Real Mini-RC)` digital twin, and `F1 Grand Prix Circuit`) with a responsive 72%/28% layout, live Tesla-style AR overlay, **Control** tab (2D mini-map, steering/speed gauges, Master `DRIVE SPEED` slider + 4 presets), **Advanced Tuning** tab (hover-tooltip PID & vision sliders), and one-click Race Recording.
 
 ### 2. Live RC Car Mode (Physical Mini WiFi FPV Car)
 Before driving the physical car, follow this 3-step pre-flight checklist:
@@ -163,7 +163,7 @@ python scripts/evaluate_video.py --samples 4
 ```
 
 ### 5. Autonomous Simulation Benchmark (Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
-Runs full 60-second headless autonomous races on `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray` at **Default** and **Turbo (100%)** speeds, plus a **Sim-to-Real (`170 ms` actuation latency + glare + noise + vibration)** race (verifying `>= 1` full lap `< 60s` with `0` off-track violations across all 7 races), and an automated off-track reverse recovery check, saving snapshots to `tmp_debug/sim/`:
+Runs full 60-second headless autonomous races on all **4 standard color themes** (`White Mat / Black Lines`, `Dark Asphalt / White Lines`, `High-Contrast Gray`, and `Pink Mat / Black Lines`) at **Default** and **Turbo (100%)** speeds, plus a **Sim-to-Real (`170 ms` actuation latency + glare + noise + vibration)** race (verifying `>= 1` full lap `< 60s` with `0` off-track violations across all **9 races**), and an automated off-track reverse recovery check, saving snapshots to `tmp_debug/sim/`:
 ```bash
 python scripts/verify_sim_laps.py
 ```
@@ -182,7 +182,7 @@ python scripts/track_setup.py --stopwatch
 ```
 
 ### 7. Automated Test Suite (`pytest`)
-Runs all **204** unit, pluggable zero-buffer RTSP (`pyav`/`yuv420p` `ffmpeg_pipe`/`opencv` + SharedMemory double-buffer + `150 ms` freshness gate), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`), decoupled driving engine, 640px colored-mat (`PinkR.jpeg` + Camel Sign occlusion + bottom purple-LED glare protection + HSV-V color sampling + top-flank/guardrail-endpoint border-fragment rejection) / anti-hallucination dual-border gating / curved-hairpin border / 3D dash sphere & top-center navigation arrow HUD, multi-frame `NavigationIntentVoter` consensus (`>= 2` dashes required to vote/change direction + dual-border-verified inner-wall escape), blind-stop brisk auto-reverse (`SHORT_REVERSE_REACQUIRE`), sub-minimum-radius wide-line hairpin override, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` simulation, async recorder, layout-independent scan-code & focus-loss offscreen GUI, and integration tests across 10 test modules:
+Runs all **258** unit, Ex1 fault-injection/data-validation (`RaceRecorder` OOB/NaN/negative-speed/monotonicity sanitization, `TeslaOverlayRenderer` & `ColorAgnosticVisionPipeline` malformed/NaN frame resilience, `ProfileManager` corrupted-JSON fallback), pluggable zero-buffer RTSP (`pyav`/`yuv420p` `ffmpeg_pipe`/`opencv` + SharedMemory double-buffer + `150 ms` freshness gate), real-vs-sim `ChassisKinematicsProfile` & horizon separation (`sim_roi_top_ratio=0.52` vs `real_roi_top_ratio=0.50`), decoupled driving engine, 640px colored-mat / curved-hairpin / F1 4-phase racing-line cornering, smooth deadzone asymmetric knee UDP protocol, Sim-to-Real `170 ms + Noise` & `F1 Grand Prix Circuit` simulation, async recorder, offscreen GUI, and integration tests across **11** test modules:
 ```bash
 pytest -v
 ```
@@ -194,8 +194,8 @@ pytest -v
 - **Live Video**: `rtsp://172.16.11.1/live/ch00_1` (process-isolated `IsolatedStreamGrabber` with zero-copy SharedMemory double-buffer seqlock, pluggable single-threaded `pyav` / `ffmpeg_pipe` / hardened `opencv` RTSP backends (`rtsp_backend: "auto"`), and `350 ms` freshness gate)
 - **UDP Control Target**: `172.16.11.1:23458`
 - **16-Byte Base Packet**: `ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99`
-  - **Byte 9 (Steering)**: Asymmetric two-stage **knee curve** around `0x80 + steering_trim` with smooth `±2`-byte deadzone offset outside `±3.0%` center deadband (eliminating harsh straightaway center-step zig-zags): normal range `64` Left / `61` Right up to `90%` deflection (`steering_knee_threshold = 0.90`), sharply expanding to `127` Left (`0x01`) / `96` Right (`0xE0`) in the final `10%` for tight hairpins (safely clamped `[0, 255]`, optional `invert_steering`).
-  - **Byte 10 (Throttle)**: `0x80` = instant neutral braking/stop (`0%`), traction-calibrated `[0x8E, 0xA6]` = forward `(0%, 100%]` (no corner stall, no wheel slip), `[0x75, 0x5C]` = brisk reverse `[-1%, -100%]`.
+  - **Byte 9 (Steering)**: Asymmetric two-stage **knee curve** around `0x80 + steering_trim` (`trim = -8`, center `120`) with smooth `±2`-byte deadzone offset outside `±3.0%` center deadband (eliminating harsh straightaway center-step zig-zags): balanced normal range `64` Left / `64` Right up to `90%` deflection (`steering_knee_threshold = 0.90`), sharply expanding to `127` Left / `115` Right (`120 + 115 = 235 <= 255`) in the final `10%` for tight hairpins (safely clamped `[0, 255]`, optional `invert_steering`).
+  - **Byte 10 (Throttle)**: `0x80` = instant neutral braking/stop (`0%`), measured traction-calibrated `[0x85, 0xA6]` = forward `(0%, 100%]` (`0x85 = 133` breakaway floor, `0xA6 = 166` ceiling), `[0x7B, 0x5C]` = brisk reverse `[-1%, -100%]`.
   - **Byte 14 (Checksum)**: `packet[9] ^ packet[10] ^ packet[11]`.
 - **Heartbeat & Deduplication**: Dedicated 20 Hz (`0.05 s`) UDP heartbeat thread maintains steady state while immediate dispatch fires `< 1 ms` ONLY on packet changes (eliminating UDP flooding).
 - **Safety Shutdown**: Sends 10 consecutive stop+center packets on exit, error, or emergency stop.
@@ -237,28 +237,31 @@ autonomous-fpv-rc-racer/
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | Parameter calibration workflow & quantitative benchmark metrics |
 | [docs/TESTING.md](docs/TESTING.md) | Formal testing strategy, automated coverage matrix & manual demo checklist |
 | [docs/RESULTS.md](docs/RESULTS.md) | Final race performance, lap statistics & lessons learned |
+| [docs/CAR_MASTER_SPEC_AND_FEATURES.md](docs/CAR_MASTER_SPEC_AND_FEATURES.md) | Complete end-to-end car tuning specification & feature reference |
 
 ---
 
 ## Verified Performance & Results Summary
 
-All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**242/242 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 magic numbers** across **66** Python files).
+All **11 Ex4 assignment requirements** are implemented, documented, and programmatically verified (**258/258 `pytest` tests passing**, **0 docstring errors**, **0 unused imports**, **0 nested imports**, **0 missing type hints**, and **0 magic numbers** across **66** Python files).
 
 ### Multi-Theme Autonomous Simulation (60-Second Races — Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
-*(Theoretical flat-out physics lower bound: `22.90 m / 2.40 m/s = 9.54 s/lap` = `6.29 laps/min`. Our F1 curvature-limited + kinematic-braking + friction-circle controller achieves **5.42–5.73 laps/min — up to 91.1% of flat-out physics — with `0` off-track violations** across every theme and speed preset!)*
+*(Theoretical flat-out physics lower bound: `22.90 m / 2.40 m/s = 9.54 s/lap` = `6.29 laps/min`. Our F1 curvature-limited + kinematic-braking + friction-circle controller achieves **5.31–5.64 laps/min** with strictly **`0` off-track violations** across all 9 benchmark races!)*
 
 | Track Theme (Profile) | Auto Polarity | Laps in 60s | Best Lap (LPM) | Mean CTE | Off-Track | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.97 s (`5.47 LPM`)** | **0.109 m** | **0** | **59.7** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.00 s (`5.45 LPM`)** | **0.109 m** | **0** | **58.4** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.07 s (`5.42 LPM`)** | **0.106 m** | **0** | **59.1** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.47 s (`5.73 LPM`)** | **0.107 m** | **0** | **63.7** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.57 s (`5.68 LPM`)** | **0.110 m** | **0** | **61.9** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.57 s (`5.68 LPM`)** | **0.112 m** | **0** | **46.5** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.03 s (`3.52 LPM`)** | **0.116 m** | **0** | **15.0** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.07 s (`5.42 LPM`)** | **0.112 m** | **0** | **32.6** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.30 s (`5.31 LPM`)** | **0.115 m** | **0** | **33.9** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.10 s (`5.41 LPM`)** | **0.110 m** | **0** | **37.6** |
+| `Pink Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.03 s (`5.44 LPM`)** | **0.110 m** | **0** | **41.9** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.67 s (`5.62 LPM`)** | **0.114 m** | **0** | **42.3** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.70 s (`5.61 LPM`)** | **0.113 m** | **0** | **42.1** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.63 s (`5.64 LPM`)** | **0.113 m** | **0** | **41.9** |
+| `Pink Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.77 s (`5.57 LPM`)** | **0.110 m** | **0** | **42.2** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.63 s (`3.40 LPM`)** | **0.108 m** | **0** | **12.2** |
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS** (verified in `scripts/verify_sim_laps.py`, `tests/test_control_loop.py`, and `tests/test_simulation.py`).
-- **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races).
+- **Sim-to-Real Fidelity (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all **9** races, plus `F1 Grand Prix Circuit` & `Pink Track #4 (Real Mini-RC)` verified in `tests/test_simulation.py`).
 
 ### 640px Vision, Curved Borders, Colored Mats & Zero-Lag RTSP Benchmarks
 | Metric | Before Overhaul | After Unified Curved-Border, Colored-Mat & Zero-Lag Upgrade |

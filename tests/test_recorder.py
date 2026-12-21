@@ -8,6 +8,7 @@ Description:
 """
 
 import csv
+import math
 from pathlib import Path
 
 import cv2
@@ -263,3 +264,70 @@ class TestRaceRecorder:
         assert float(rows[1][3]) == pytest.approx(0.48, abs=1e-3)
         assert float(rows[1][4]) == pytest.approx(0.41, abs=1e-3)
         assert float(rows[1][5]) == pytest.approx(0.91, abs=1e-3)
+
+    def test_sanitizes_oob_negative_nan_nonmonotonic_and_skips_invalid_frames(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify RaceRecorder clamps OOB/negative/NaN telemetry, enforces monotonic time, and skips bad frames.
+
+        input: tmp_path (Path) temporary directory fixture
+        output: None
+        """
+        rec = RaceRecorder(output_dir=tmp_path)
+        valid_frame = np.full((120, 160, 3), 130, dtype=np.uint8)
+        paths = rec.start(frame_width=160, frame_height=120, fps=30.0, timestamp_tag="sanitize01")
+
+        # Invalid/empty frames must be rejected gracefully without crashing
+        assert rec.write_frame(None, valid_frame, 50.0, 50.0) is False  # type: ignore[arg-type]
+        assert rec.write_frame(valid_frame, np.array([], dtype=np.uint8), 50.0, 50.0) is False
+        assert rec.rejected_frames == 2
+
+        # Out-of-bounds wheel (180%), negative speed (-35%), NaN/Inf, and non-monotonic timestamps
+        assert rec.write_frame(valid_frame, valid_frame, 180.0, -35.0, elapsed_time_sec=0.100) is True
+        assert (
+            rec.write_frame(
+                valid_frame,
+                valid_frame,
+                float("nan"),
+                float("inf"),
+                elapsed_time_sec=0.020,
+                e_near=float("nan"),
+                confidence=float("inf"),
+            )
+            is True
+        )
+        assert rec.write_frame(valid_frame, valid_frame, -25.0, 145.0, elapsed_time_sec=float("nan")) is True
+        rec.stop()
+
+        assert _count_video_frames(paths.raw_video_path) == 3
+        assert _count_video_frames(paths.overlay_video_path) == 3
+
+        with paths.telemetry_csv_path.open("r", encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+
+        assert tuple(rows[0]) == ("time", "frame", "wheel", "speed")
+        assert len(rows) == 4
+
+        prev_t = -1.0
+        for row_idx, row in enumerate(rows[1:]):
+            t_val = float(row[0])
+            frame_idx = int(row[1])
+            wheel_val = float(row[2])
+            speed_val = float(row[3])
+            assert math.isfinite(t_val) and t_val >= prev_t
+            assert frame_idx == row_idx
+            assert math.isfinite(wheel_val) and 0.0 <= wheel_val <= 100.0
+            assert math.isfinite(speed_val) and 0.0 <= speed_val <= 100.0
+            prev_t = t_val
+
+        # Exact expected sanitized values
+        assert float(rows[1][2]) == pytest.approx(100.0)
+        assert float(rows[1][3]) == pytest.approx(0.0)
+        assert float(rows[2][2]) == pytest.approx(50.0)
+        assert float(rows[2][3]) == pytest.approx(0.0)
+        assert float(rows[3][2]) == pytest.approx(0.0)
+        assert float(rows[3][3]) == pytest.approx(100.0)
+
+        with pytest.raises(ValueError):
+            rec.save_screenshot(np.array([], dtype=np.uint8))

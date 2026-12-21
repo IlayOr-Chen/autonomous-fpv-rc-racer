@@ -7,26 +7,38 @@ Description:
     and emergency stop dispatch to ``CarInterface``.
 """
 
-from typing import List, Tuple
+from typing import Callable, List, Tuple
 
+import cv2
+import numpy as np
 import pytest
+import time
 
-from src.config import TunableProfile, settings
+from src.config import ProfileManager, TunableProfile, settings
 from src.control import (
     AdaptiveSpeedController,
+    AutonomousEngineLoop,
     AutopilotController,
     DrivingStateMachine,
     HybridStanleyPurePursuitController,
+    LatencyCompensator,
     ManualInputState,
+    NavigationIntentVoter,
     PIDSteeringController,
+    TurnMemoryPlanner,
 )
 from src.gui.widgets import compute_master_scaled_speeds
-from src.hardware import CarInterface, UDPProtocol
+from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
+from src.hardware import CarInterface, FramePacket, UDPProtocol
+from src.simulation import SimCarInterface
 from src.vision import (
     ColorAgnosticVisionPipeline,
     LaneSegment,
     LaneTrackingResult,
+    RoadBoundaryObservation,
     SlopeAnalysis,
+    SlopeAnalyzer,
+    TemporalLaneFilter,
     VisionResult,
 )
 
@@ -494,7 +506,7 @@ class TestAutopilotController:
 
     def test_autonomous_mode_steers_correctly_from_vision_result(
         self,
-        frame_factory,
+        frame_factory: Callable[..., np.ndarray],
     ) -> None:
         """Verify AUTONOMOUS mode turns right on a right-curving frame with valid speed.
 
@@ -863,7 +875,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         Returns:
             None.
         """
-        import numpy as np
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1116,7 +1127,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.control import TurnMemoryPlanner
 
         planner = TurnMemoryPlanner()
         # 1. Feed approaching right-turn dashes for confirm frames -> buffers RIGHT turn
@@ -1178,7 +1188,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.control import LatencyCompensator
 
         # 0 ms latency is exact identity pass-through
         comp_zero = LatencyCompensator(latency_ms=0.0)
@@ -1257,7 +1266,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: turn_dir (int -1 for left, +1 for right)
         output: None
         """
-        import numpy as np
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1338,7 +1346,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1476,8 +1483,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: turn_dir (int -1 for left, +1 for right)
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1569,8 +1574,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: reacquire_via (str 'solid_border' or 'dashes')
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1662,7 +1665,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1733,8 +1735,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: open_side (str 'open_right' or 'open_left')
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1796,7 +1796,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.control import TurnMemoryPlanner
 
         planner = TurnMemoryPlanner()
         # 1. Queue and engage a LEFT turn lock
@@ -1850,8 +1849,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         autopilot = AutopilotController(initial_mode=settings.MODE_AUTONOMOUS)
         dummy_mask = np.zeros((10, 10, 3), dtype=np.uint8)
@@ -1930,12 +1927,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import time
-        import cv2
-        import numpy as np
-        from src.control import AutonomousEngineLoop
-        from src.hardware import FramePacket
-        from src.vision import ColorAgnosticVisionPipeline
 
         frame = np.full((360, 640, 3), (225, 225, 225), dtype=np.uint8)
         frame[:185, :] = (110, 108, 106)
@@ -2043,7 +2034,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.control import LatencyCompensator
 
         sim_comp = LatencyCompensator(latency_ms=170.0, chassis_profile=settings.SIM_CHASSIS_PROFILE)
         real_comp = LatencyCompensator(latency_ms=170.0, chassis_profile=settings.REAL_CHASSIS_PROFILE)
@@ -2080,8 +2070,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.vision.lane_filter import TemporalLaneFilter
-        from src.vision.models import LaneTrackingResult, SlopeAnalysis
 
         filt = TemporalLaneFilter()
         track_ok = LaneTrackingResult(detected=True, using_turn_memory=False, confidence=0.9)
@@ -2149,7 +2137,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.control import AdaptiveSpeedController, HybridStanleyPurePursuitController
 
         ctrl = HybridStanleyPurePursuitController()
         # 1. No double latency gain attenuation when latency_ms > 0
@@ -2283,7 +2270,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 
         cruise_35, max_35, min_35, corner_35 = compute_real_master_scaled_speeds(35.0)
         cruise_65, max_65, min_65, corner_65 = compute_real_master_scaled_speeds(65.0)
@@ -2338,8 +2324,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        from src.vision.models import RoadBoundaryObservation
-        import numpy as np
 
         profile = TunableProfile()
         auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
@@ -2455,8 +2439,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         dummy_mask = np.zeros((40, 40), dtype=np.uint8)
         profile = TunableProfile()
@@ -2540,9 +2522,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.control import NavigationIntentVoter
-        from src.vision import RoadBoundaryObservation
 
         voter = NavigationIntentVoter()
         dummy_mask = np.zeros((20, 20), dtype=np.uint8)
@@ -2619,9 +2598,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.control import NavigationIntentVoter
-        from src.vision import RoadBoundaryObservation
 
         voter = NavigationIntentVoter()
         dummy_mask = np.zeros((20, 20), dtype=np.uint8)
@@ -2763,8 +2739,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)
@@ -2881,8 +2855,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)
@@ -3115,8 +3087,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: none
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         # 1. DrivingStateMachine must never choke an urgent bypass_slew=True full-lock corner inside STABILIZE
         fsm = DrivingStateMachine(auto_recovery_enabled=True)
@@ -3231,8 +3201,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)
@@ -3288,8 +3256,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)
@@ -3344,8 +3310,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)
@@ -3438,8 +3402,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         profile = TunableProfile()
         auto = AutopilotController(profile=profile, initial_mode=settings.MODE_AUTONOMOUS)
@@ -3521,9 +3483,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        from src.config import ProfileManager
-        from src.simulation import SimCarInterface
-        from src.vision import SlopeAnalyzer
 
         # 1. Fixed-row polynomial sampling must stay smooth when the bottom-most dash exits the ROI
         analyzer = SlopeAnalyzer()
@@ -3588,8 +3547,6 @@ class TestHybridStanleyPurePursuitAndRacingSpeed:
         input: self
         output: None
         """
-        import numpy as np
-        from src.vision import RoadBoundaryObservation
 
         auto = AutopilotController(profile=TunableProfile(), initial_mode=settings.MODE_AUTONOMOUS)
         auto.configure_source_latency(is_live_rc=True)

@@ -18,8 +18,8 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ### Stage 2 — Measured Real-Car Physics Separation, Unified PD+FF Steering & Smooth Hardware Calibration
 1. **Measured Physical Mini-Car vs. Simulator `ChassisKinematicsProfile` Separation**:
-   - Strictly decouples measured physical mini-car geometry (`REAL_CHASSIS_PROFILE`: `wheelbase=0.040 m` [4.0 cm], `camera_height=0.030 m` [3.0 cm], `lane_width=0.100 m` [10.0 cm average with dynamic EMA adaptation], `max_steer=17.8°` [`~0.311 rad` from measured `28 cm` left / `32 cm` right turning diameters at 84% deflection], piecewise speed curve anchored at measured **`0.27 m/s` @ 30%** [`1.0 m / 3.7 s`]: `((0,0),(5,0),(30,0.27),(60,0.50),(100,0.68))`, and grip-safe real-car default speeds `30% / 28% / 16% / 24%`) from simulator geometry (`SIM_CHASSIS_PROFILE`).
-   - Calibrates end-to-end `real_car_latency_ms = 110.0 ms` (`44.5 ms` measured RTSP probe at `26–28 FPS` with `6–12 ms` frame age + `~65.5 ms` actuator/UDP margin).
+   - Strictly decouples measured physical mini-car geometry (`REAL_CHASSIS_PROFILE`: `wheelbase=0.040 m` [4.0 cm], `camera_height=0.030 m` [3.0 cm], `lane_width=0.100 m` [10.0 cm average with dynamic EMA adaptation], `max_steer=17.8°` [`~0.311 rad` from measured `28 cm` left / `32 cm` right turning diameters at 84% deflection], piecewise speed curve anchored at measured **`0.27 m/s` @ 30%** [`1.0 m / 3.7 s`]: `((0,0),(5,0),(30,0.27),(60,0.50),(100,0.68))`, and grip-safe real-car default speeds `48% / 35% / 20% / 28%`) from simulator geometry (`SIM_CHASSIS_PROFILE`).
+   - Calibrates end-to-end `real_car_latency_ms = 170.0 ms` (`168 ms` p50 / `196 ms` p95 measured 720p H.264 @ 25 fps glass-to-glass latency via `scripts/track_setup.py --stopwatch`).
 2. **Unified Image-Space Normalized PD + Feedforward Core & Corner Inner-Edge Protection**:
    - Uses a single unified Image-Space Normalized PD + speed-adaptive Feedforward steering law (`CORE_PD_KP = 0.660`, `CORE_PD_KD = 0.080`, `CORE_PD_KF = 0.140`, `CORE_PD_STEER_GAIN = 2.60`, `CORE_PD_SLOPE_GAIN = 0.21`) with kinematic forward pose prediction (zero double latency gain damping), derivative reset on every state/tier transition, and Corner Inner-Edge Protection (anti-swing-out hold when approaching near center + inner-apex cap allowing full return to center).
    - Hardens `TemporalLaneFilter` to require 3 consecutive frames before outlier relock while decaying velocity (`0.50×`) on rejected outlier frames, feeds spatial prior predictions back into dash chaining, restricts `anti_stall_floor` strictly to trusted detected frames (`confidence >= 0.50`), and uses proportional inside-overshoot recovery.
@@ -53,25 +53,26 @@ Because the autonomous stack relies on deterministic, explainable classical comp
 
 ## 3. Simulation Benchmark Results (Default, Turbo 100% & Sim-to-Real `170 ms + Noise`)
 
-*(Measured via `python scripts/verify_sim_laps.py` at full `640px` vision working width — 60-second autonomous races across all 3 themes at Default & Turbo 100%, plus Sim-to-Real `170 ms` actuation delay + glare/noise/vibration + off-track recovery check)*
+*(Measured via `python scripts/verify_sim_laps.py` at full `640px` vision working width — 60-second autonomous races across all 4 color themes at Default & Turbo 100%, plus Sim-to-Real `170 ms` actuation delay + glare/noise/vibration + off-track recovery check)*
 
 | Track Theme (Profile) | Auto Polarity Detected | Laps in 60s | Best Lap (LPM) | Mean CTE (m) | Off-Track Count | Avg FPS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.30 s (`5.31 LPM`)** | **0.111 m** | **0** | **82.9** |
-| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.03 s (`5.44 LPM`)** | **0.115 m** | **0** | **69.7** |
-| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.20 s (`5.36 LPM`)** | **0.112 m** | **0** | **70.0** |
-| `Pink Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.13 s (`5.39 LPM`)** | **0.109 m** | **0** | **66.8** |
-| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.43 s (`5.75 LPM`)** | **0.117 m** | **0** | **67.9** |
-| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.63 s (`5.64 LPM`)** | **0.115 m** | **0** | **63.8** |
-| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.53 s (`5.70 LPM`)** | **0.113 m** | **0** | **62.9** |
-| `Pink Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.50 s (`5.71 LPM`)** | **0.109 m** | **0** | **66.8** |
-| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.40 s (`3.45 LPM`)** | **0.124 m** | **0** | **17.0** |
+| `White Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.07 s (`5.42 LPM`)** | **0.112 m** | **0** | **32.6** |
+| `Dark Asphalt / White Lines [Default]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **11.30 s (`5.31 LPM`)** | **0.115 m** | **0** | **33.9** |
+| `High-Contrast Gray [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.10 s (`5.41 LPM`)** | **0.110 m** | **0** | **37.6** |
+| `Pink Mat / Black Lines [Default]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **11.03 s (`5.44 LPM`)** | **0.110 m** | **0** | **41.9** |
+| `White Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.67 s (`5.62 LPM`)** | **0.114 m** | **0** | **42.3** |
+| `Dark Asphalt / White Lines [Turbo 100%]` | `LIGHT_LINES_ON_DARK_ROAD` | **5** | **10.70 s (`5.61 LPM`)** | **0.113 m** | **0** | **42.1** |
+| `High-Contrast Gray [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.63 s (`5.64 LPM`)** | **0.113 m** | **0** | **41.9** |
+| `Pink Mat / Black Lines [Turbo 100%]` | `DARK_LINES_ON_LIGHT_ROAD` | **5** | **10.77 s (`5.57 LPM`)** | **0.110 m** | **0** | **42.2** |
+| `White Mat [Sim-to-Real 170ms+Noise]` | `DARK_LINES_ON_LIGHT_ROAD` | **3** | **17.63 s (`3.40 LPM`)** | **0.108 m** | **0** | **12.2** |
+| `F1 Grand Prix Circuit` (verified in `tests/test_simulation.py`) | `LIGHT_LINES_ON_DARK_ROAD` | **>= 5** | **<= 12.0 s (`>= 5.0 LPM`)** | **<= 0.13 m** | **0** | **30.0+** |
 | `Pink Track #4 (Real Mini-RC, 4.61m, 11cm, 4cm WB, 170ms, 30% scrub) [Master 45%]` | `DARK_LINES_ON_LIGHT_ROAD` | **1 (+0.66)** | **24.90 s (`2.41 LPM`)** | **0.024 m** | **—** | **30.0** |
 
-- **F1 Vehicle Dynamics & Autonomous R&D Optimization**: Replaced the coarse binary `48%` corner speed ceiling on smooth sweepers with continuous curvature-limited speed $v_{\max}(\kappa)=\sqrt{a_{\text{lat,max}}/|\kappa|}$ (`F1_SIM_A_LAT_MAX_MPS2=3.85` vs `F1_REAL_A_LAT_MAX_MPS2=0.55`), kinematic braking lookahead $d_{\text{brake}}=\max(0,v^2-v_c^2)/(2a_{\text{brake}})+v\tau_{\text{latency}}$, friction-circle throttle coupling $(1-|\delta|^p)$, corner-type (`STRAIGHT` / `SWEEPER` U-Line / `HAIRPIN` V-Line / `S_CURVE`) classification, speed-adaptive output EMA phase-lag reduction, and Ackermann-matched high-speed corner feedforward. Cut Default lap times from **`16.83 s` (`3.56 LPM`, 3 laps) → `10.97 s` (`5.47 LPM`, 5 laps)**, Turbo 100% from **`16.77 s` → `10.47 s` (`5.73 LPM`, 91.1% of `9.54 s` theoretical flat-out minimum)**, Sim-to-Real `170 ms` from **`23.73 s` (2 laps) → `17.03 s` (`3.52 LPM`, 3 laps)**, and slashed Mean CTE in half (`0.225 m → 0.106–0.116 m`) with strictly **`0` off-track violations**.
+- **F1 Vehicle Dynamics & Autonomous R&D Optimization**: Replaced the coarse binary `48%` corner speed ceiling on smooth sweepers with continuous curvature-limited speed $v_{\max}(\kappa)=\sqrt{a_{\text{lat,max}}/|\kappa|}$ (`F1_SIM_A_LAT_MAX_MPS2=3.85` vs `F1_REAL_A_LAT_MAX_MPS2=1.25`), kinematic braking lookahead $d_{\text{brake}}=\max(0,v^2-v_c^2)/(2a_{\text{brake}})+v\tau_{\text{latency}}$, friction-circle throttle coupling $(1-|\delta|^p)$, corner-type (`STRAIGHT` / `SWEEPER` U-Line / `HAIRPIN` V-Line / `S_CURVE`) classification, speed-adaptive output EMA phase-lag reduction, and Ackermann-matched high-speed corner feedforward.
 
 - **Off-Track & Tier-3 `REVERSE_COUNTER_STEER` Recovery**: **PASS**
-- **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all 7 races)
+- **Sim-to-Real (`170 ms` Actuation Delay + Glare/Noise/Jitter) & Turbo (100%) Proof**: **PASS** (`0` off-track violations across all **9** races)
 
 ---
 

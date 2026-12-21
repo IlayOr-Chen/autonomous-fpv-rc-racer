@@ -6,6 +6,7 @@ Description:
     for ``TunableProfile`` and ``ProfileManager``.
 """
 
+import math
 from pathlib import Path
 import pytest
 
@@ -218,8 +219,6 @@ class TestTunableProfileAndManager:
         input: none
         output: None
         """
-        import math
-
         real = settings.REAL_CHASSIS_PROFILE
         sim = settings.SIM_CHASSIS_PROFILE
 
@@ -255,3 +254,37 @@ class TestTunableProfileAndManager:
             TunableProfile(real_wheelbase_m=0.005)
         with pytest.raises(ValueError):
             TunableProfile(real_min_curve_speed_pct=40.0, real_max_straight_speed_pct=25.0)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"pid_kp": float("nan")},
+            {"pid_ki": float("inf")},
+            {"pid_kd": float("-inf")},
+            {"curvature_ff_gain": float("nan")},
+            {"roi_top_ratio": float("nan")},
+            {"max_straight_speed_pct": float("nan")},
+        ],
+    )
+    def test_nan_and_inf_profile_parameters_raise_value_error(self, kwargs: dict) -> None:
+        """Verify NaN and Infinity numeric parameters are explicitly rejected by TunableProfile.
+
+        input: kwargs (dict) invalid non-finite parameter overrides
+        output: None
+        """
+        with pytest.raises(ValueError):
+            TunableProfile(**kwargs)
+
+    def test_load_corrupted_json_falls_back_gracefully_to_defaults(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify ProfileManager.load never crashes on truncated or malformed JSON files.
+
+        input: tmp_path (Path) temporary directory fixture
+        output: None
+        """
+        corrupt = tmp_path / "corrupt_profile.json"
+        corrupt.write_text("{invalid_json: [1, 2,", encoding="utf-8")
+        loaded = ProfileManager.load(corrupt)
+        assert loaded == TunableProfile()

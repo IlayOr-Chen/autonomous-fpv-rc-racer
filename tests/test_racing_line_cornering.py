@@ -7,12 +7,14 @@ output: automated verification of Outside-In, Late Apex, S-Curve Sacrifice, bord
 import math
 from typing import List, Optional
 
+import cv2
 import numpy as np
 import pytest
 
 from src.config import ProfileManager, TunableProfile, settings
 from src.control import AdaptiveSpeedController, AutopilotController, RacingLinePlanner
 from src.gui.widgets import compute_master_scaled_speeds
+from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 from src.simulation import SimCarInterface
 from src.vision import (
     ColorAgnosticVisionPipeline,
@@ -22,6 +24,8 @@ from src.vision import (
     SlopeAnalysis,
     VisionResult,
 )
+from src.vision.boundary_observer import RoadBoundaryObserver
+from src.vision.preprocessor import PreprocessOutput
 
 
 def _make_vision(
@@ -888,9 +892,6 @@ class TestF1RacingLineCorneringAndSafety:
         input: self
         output: None
         """
-        import cv2
-        from src.vision.boundary_observer import RoadBoundaryObserver
-        from src.vision.preprocessor import PreprocessOutput
 
         roi_h, roi_w = 180, 320
         road_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
@@ -1042,7 +1043,6 @@ class TestF1RacingLineCorneringAndSafety:
         input: none
         output: None
         """
-        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 
         c50, mx50, mn50, cap50 = compute_real_master_scaled_speeds(50.0)
         c60, mx60, mn60, cap60 = compute_real_master_scaled_speeds(60.0)
@@ -1105,7 +1105,6 @@ class TestF1RacingLineCorneringAndSafety:
         input: self
         output: None
         """
-        from src.gui.widgets.tuning_panel import compute_real_master_scaled_speeds
 
         c80, mx80, mn80, cap80 = compute_real_master_scaled_speeds(80.0)
         assert mx80 >= 95.0

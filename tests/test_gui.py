@@ -17,13 +17,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 from PyQt6.QtCore import QEvent, Qt
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtGui import QFocusEvent, QKeyEvent
 from PyQt6.QtWidgets import QApplication
 import pytest
 
 from src.config import TunableProfile, settings
 from src.gui import MissionControlWindow
 from src.gui.widgets import compute_master_scaled_speeds
+from src.hardware import RCCarDriver
 
 
 @pytest.fixture(scope="module")
@@ -330,7 +331,6 @@ class TestMissionControlGUI:
         input: qapp (QApplication), tmp_path (Path)
         output: None
         """
-        from src.hardware import RCCarDriver
 
         class _CaptureSocket:
             """In-memory UDP socket capturing transmitted packets and timestamps.
@@ -421,8 +421,6 @@ class TestMissionControlGUI:
         input: qapp (QApplication), tmp_path (Path)
         output: None
         """
-        from PyQt6.QtGui import QFocusEvent
-        from src.hardware import RCCarDriver
 
         class _CaptureSocket:
             """In-memory UDP socket stub recording transmitted packets.

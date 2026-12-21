@@ -19,6 +19,11 @@ import weakref
 import cv2
 import numpy as np
 
+try:
+    import av
+except ImportError:  # pragma: no cover - optional zero-buffer RTSP backend
+    av = None
+
 from src.config import settings
 from src.hardware.frame_grabber import FramePacket, LatestFrameGrabber
 
@@ -247,7 +252,8 @@ class PyAVZeroLagStream(ZeroLagStreamReader):
         self._backend_label: str = f"PYAV-{transport.upper()}"
         self._opened: bool = False
 
-        import av  # Local import keeps PyAV optional when falling back to OpenCV
+        if av is None:
+            raise RuntimeError("PyAV (av) package is not installed.")
 
         transports = (
             [settings.RTSP_TRANSPORT_TCP, settings.RTSP_TRANSPORT_UDP]

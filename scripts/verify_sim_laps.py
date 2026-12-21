@@ -321,7 +321,11 @@ def main() -> int:
     print(f"\nOff-Track Recovery (RECOVERY_REVERSE -> REACQUIRE -> NORMAL_DRIVE): {'PASS' if recovery_ok else 'FAIL'}")
 
     if all_passed and recovery_ok:
-        print("PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations on ALL 3 themes (Default, Turbo 100%, & Sim-to-Real 170ms+Noise) + verified off-track recovery!")
+        print(
+            f"PASS: Autonomous loop completed >= 1 full lap in <60s with 0 off-track violations "
+            f"on ALL {len(settings.SIM_AVAILABLE_THEMES)} themes (Default, Turbo 100%, & Sim-to-Real 170ms+Noise) "
+            "+ verified off-track recovery!"
+        )
         return 0
 
     print("FAIL: One or more simulator themes or off-track recovery checks failed.")

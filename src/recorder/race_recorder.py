@@ -12,6 +12,7 @@ Description:
 import csv
 from dataclasses import dataclass
 from datetime import datetime
+import math
 from pathlib import Path
 import queue
 import threading
@@ -82,6 +83,8 @@ class RaceRecorder:
         self._frame_size: Optional[Tuple[int, int]] = None
         self._fps: float = settings.DEFAULT_VIDEO_FPS
         self._frame_count: int = 0
+        self._rejected_frames: int = 0
+        self._last_timestamp_sec: Optional[float] = None
         self._write_queue: Optional[queue.Queue[Optional[Tuple[np.ndarray, np.ndarray]]]] = None
         self._writer_thread: Optional[threading.Thread] = None
 
@@ -116,6 +119,16 @@ class RaceRecorder:
         """
         with self._lock:
             return self._frame_count
+
+    @property
+    def rejected_frames(self) -> int:
+        """Return count of invalid or malformed frames safely skipped during recording.
+
+        input: none
+        output: integer count of rejected frames in the current/last session
+        """
+        with self._lock:
+            return self._rejected_frames
 
     @property
     def session_paths(self) -> Optional[RecordingSessionPaths]:
@@ -161,7 +174,11 @@ class RaceRecorder:
             raise ValueError(
                 f"Frame dimensions must be positive, got ({frame_width}, {frame_height})."
             )
-        safe_fps = float(fps) if fps > 0.0 else settings.DEFAULT_VIDEO_FPS
+        safe_fps = (
+            float(fps)
+            if isinstance(fps, (int, float)) and math.isfinite(float(fps)) and float(fps) > 0.0
+            else settings.DEFAULT_VIDEO_FPS
+        )
 
         with self._lock:
             if self._is_recording:
@@ -224,6 +241,8 @@ class RaceRecorder:
             self._frame_size = (frame_width, frame_height)
             self._fps = safe_fps
             self._frame_count = 0
+            self._rejected_frames = 0
+            self._last_timestamp_sec = None
             write_q: queue.Queue[Optional[Tuple[np.ndarray, np.ndarray]]] = queue.Queue(
                 maxsize=settings.RECORDER_QUEUE_MAX_FRAMES
             )
@@ -275,14 +294,53 @@ class RaceRecorder:
             ):
                 return False
 
+            if (
+                not self._is_valid_frame(raw_frame_bgr)
+                or not self._is_valid_frame(overlay_frame_bgr)
+            ):
+                self._rejected_frames += 1
+                return False
+
             raw_ready = self._ensure_frame_size(raw_frame_bgr, self._frame_size)
             overlay_ready = self._ensure_frame_size(overlay_frame_bgr, self._frame_size)
 
             frame_idx = self._frame_count
+            default_ts = float(frame_idx) / self._fps
             if elapsed_time_sec is not None:
-                timestamp_sec = float(elapsed_time_sec)
+                timestamp_sec = self._sanitize_float(
+                    elapsed_time_sec,
+                    default=default_ts,
+                    min_val=0.0,
+                )
             else:
-                timestamp_sec = float(frame_idx) / self._fps
+                timestamp_sec = default_ts
+            if (
+                self._last_timestamp_sec is not None
+                and timestamp_sec < self._last_timestamp_sec
+            ):
+                timestamp_sec = self._last_timestamp_sec + (1.0 / self._fps)
+
+            safe_wheel = self._sanitize_float(
+                wheel_pct,
+                default=settings.WHEEL_PERCENT_CENTER,
+                min_val=settings.WHEEL_PERCENT_MIN,
+                max_val=settings.WHEEL_PERCENT_MAX,
+            )
+            safe_speed = self._sanitize_float(
+                speed_pct,
+                default=settings.SPEED_PERCENT_MIN,
+                min_val=settings.SPEED_PERCENT_MIN,
+                max_val=settings.SPEED_PERCENT_MAX,
+            )
+            safe_e_near = self._sanitize_float(e_near, default=0.0)
+            safe_e_far = self._sanitize_float(e_far, default=0.0)
+            safe_bend = self._sanitize_float(bend_metric, default=0.0, min_val=0.0)
+            safe_conf = self._sanitize_float(
+                confidence,
+                default=0.0,
+                min_val=0.0,
+                max_val=1.0,
+            )
 
             try:
                 self._write_queue.put_nowait((raw_ready.copy(), overlay_ready.copy()))
@@ -293,8 +351,8 @@ class RaceRecorder:
                 [
                     f"{timestamp_sec:.3f}",
                     frame_idx,
-                    f"{float(wheel_pct):.2f}",
-                    f"{float(speed_pct):.2f}",
+                    f"{safe_wheel:.2f}",
+                    f"{safe_speed:.2f}",
                 ]
             )
             if self._diag_writer is not None:
@@ -302,15 +360,16 @@ class RaceRecorder:
                     [
                         f"{timestamp_sec:.3f}",
                         frame_idx,
-                        f"{float(e_near):.4f}",
-                        f"{float(e_far):.4f}",
-                        f"{float(bend_metric):.4f}",
-                        f"{float(confidence):.4f}",
+                        f"{safe_e_near:.4f}",
+                        f"{safe_e_far:.4f}",
+                        f"{safe_bend:.4f}",
+                        f"{safe_conf:.4f}",
                         str(drive_state),
-                        f"{float(wheel_pct):.2f}",
-                        f"{float(speed_pct):.2f}",
+                        f"{safe_wheel:.2f}",
+                        f"{safe_speed:.2f}",
                     ]
                 )
+            self._last_timestamp_sec = timestamp_sec
             self._frame_count += 1
             return True
 
@@ -349,6 +408,8 @@ class RaceRecorder:
         Returns:
             Path: Filesystem path of the saved PNG image.
         """
+        if not self._is_valid_frame(frame_bgr):
+            raise ValueError("Screenshot frame_bgr must be a non-empty 2D or 3D NumPy image array.")
         self._output_dir.mkdir(parents=True, exist_ok=True)
         tag = (
             timestamp_tag
@@ -443,27 +504,71 @@ class RaceRecorder:
             self._diag_writer = None
 
     @staticmethod
+    def _is_valid_frame(frame: object) -> bool:
+        """Return True when frame is a non-empty 2D or 3D NumPy image array.
+
+        input: frame (object) candidate video frame
+        output: True if valid 2D/3D non-empty ndarray, False otherwise
+        """
+        return (
+            isinstance(frame, np.ndarray)
+            and frame.size > 0
+            and frame.ndim in (2, 3)
+            and frame.shape[0] > 0
+            and frame.shape[1] > 0
+        )
+
+    @staticmethod
+    def _sanitize_float(
+        value: float,
+        default: float,
+        min_val: Optional[float] = None,
+        max_val: Optional[float] = None,
+    ) -> float:
+        """Sanitize a telemetry float against NaN/Inf and enforce optional inclusive bounds.
+
+        input: value (float), default (float), min_val (Optional[float]), max_val (Optional[float])
+        output: finite bounded float value
+        """
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        if not math.isfinite(numeric):
+            numeric = float(default)
+        if min_val is not None:
+            numeric = max(float(min_val), numeric)
+        if max_val is not None:
+            numeric = min(float(max_val), numeric)
+        return numeric
+
+    @staticmethod
     def _ensure_frame_size(
         frame: np.ndarray,
         target_size: Tuple[int, int],
     ) -> np.ndarray:
-        """Resize a frame to ``(width, height)`` only if its shape differs.
+        """Normalize dtype/channels and resize a frame to ``(width, height)`` if its shape differs.
 
-        Description:
-            Protects ``cv2.VideoWriter`` from silently dropping frames if input
-            resolution changes during a live recording.
-
-        Args:
-            frame (np.ndarray): Input BGR image.
-            target_size (Tuple[int, int]): Expected ``(width, height)``.
-
-        Returns:
-            np.ndarray: BGR image guaranteed to match ``target_size``.
+        input: frame (np.ndarray), target_size (Tuple[int, int]) expected (width, height)
+        output: 3-channel uint8 BGR ndarray guaranteed to match target_size
         """
+        ready = frame
+        if ready.dtype != np.uint8:
+            clean = np.nan_to_num(
+                ready,
+                nan=0.0,
+                posinf=float(settings.BINARY_MASK_MAX_VAL),
+                neginf=0.0,
+            )
+            ready = np.clip(clean, 0.0, float(settings.BINARY_MASK_MAX_VAL)).astype(np.uint8)
+        if ready.ndim == 2:
+            ready = cv2.cvtColor(ready, cv2.COLOR_GRAY2BGR)
+        elif ready.shape[2] > settings.BGR_CHANNEL_COUNT:
+            ready = ready[:, :, : settings.BGR_CHANNEL_COUNT]
         target_w, target_h = target_size
-        if frame.shape[1] == target_w and frame.shape[0] == target_h:
-            return frame
-        return cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        if ready.shape[1] == target_w and ready.shape[0] == target_h:
+            return ready
+        return cv2.resize(ready, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
     def __enter__(self) -> "RaceRecorder":
         """Enter context manager returning the RaceRecorder instance.

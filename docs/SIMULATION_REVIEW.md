@@ -13,7 +13,7 @@ Before committing to a simulation environment for developing, tuning, and verify
 1. Accurately mirrors our **low-mounted, wide-angle forward FPV camera** geometry on flat indoor racing mats.
 2. Runs in **real time (≥ 30 FPS) on a standard laptop CPU** without heavy GPU or Linux-only dependencies.
 3. Connects **directly in-process** to the exact same Python Vision + PID Control pipeline used on the physical RC car.
-4. Supports **instant track color/theme switching** (White Mat / Dark Asphalt / High-Contrast Gray) to prove our color-agnostic vision algorithm works across unseen mats.
+4. Supports **instant track color/theme switching** (White Mat / Dark Asphalt / High-Contrast Gray / Pink Mat / `Pink Track #4 (Real Mini-RC)` / `F1 Grand Prix Circuit`) to prove our color-agnostic vision algorithm works across unseen mats and racing circuits.
 5. Provides **deterministic headless execution** inside `pytest` for automated lap-completion CI checks.
 
 ---
@@ -62,9 +62,9 @@ Before committing to a simulation environment for developing, tuning, and verify
 - **Pros**:
   - **100% Native Python & Cross-Platform**: Runs out of the box via `pip install -r requirements.txt` with zero external engines, zero GPU requirement, and > 60 FPS on CPU.
   - **Exact Hardware Geometry Match**: Virtual camera height (`0.48 m`), downward pitch (`0.03 rad`), wide horizontal FOV (`100°`) matched to the `1.05 m` metric lane width, flat mat perspective, tight hairpins, and adjacent-lane visibility replicate the real FPV RC car videos.
-  - **Instant Multi-Theme Color-Agnostic Testing**: One-click switching between `White Mat / Black Lines`, `Dark Asphalt / White Lines`, and `High-Contrast Gray` validates color-agnostic lane detection immediately.
+  - **Instant Multi-Theme Color-Agnostic & Real-Scale Testing**: One-click switching across **6 built-in themes** (`White Mat / Black Lines`, `Dark Asphalt / White Lines`, `High-Contrast Gray`, `Pink Mat / Black Lines`, `Pink Track #4 (Real Mini-RC)` digital twin matching the physical `4.0 cm` wheelbase / `11 cm` pink mat / `30%` tire scrub / off-road warning sign, and `F1 Grand Prix Circuit` with red/white apex kerbs, run-off tarmac, and racing start grid) validates color-agnostic lane detection and real-scale cornering immediately.
   - **Unified `CarInterface`**: Implements the exact same `CarInterface` adapter as `RCCarDriver`, guaranteeing that the simulator tests the *identical* Vision + Control loop used on hardware.
-  - **Built-In Sim-to-Real Realism Fidelity Mode (`realistic_mode=True`)**: Injects a realistic **`170 ms` FIFO command-actuation delay queue** alongside deterministic seeded overhead lighting glare spots, Gaussian camera sensor readout noise, and `±2 px` chassis vibration jitter — proving our controller completes **2 full laps in 60s (`23.33 s` best, `0.127 m` CTE, `0` off-track)** even under real WiFi/camera degradation.
+  - **Built-In Sim-to-Real Realism Fidelity Mode (`realistic_mode=True`)**: Injects a realistic **`170 ms` FIFO command-actuation delay queue** alongside deterministic seeded overhead lighting glare spots, Gaussian camera sensor readout noise, and `±2 px` chassis vibration jitter — proving our controller completes **3 full laps in 60s (`0` off-track)** even under real WiFi/camera degradation.
   - **Deterministic Automated Verification**: Headless execution lets `pytest` and `scripts/verify_sim_laps.py` verify full 60-second autonomous races across Default, Turbo 100%, and Sim-to-Real `170 ms + Noise` modes in seconds.
 - **Cons**:
   - Simplified 2D-to-3D ground-plane perspective projection (does not simulate full 3D rigid-body suspension bounce or volumetric reflections).
