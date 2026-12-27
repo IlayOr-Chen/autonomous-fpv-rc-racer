@@ -450,6 +450,11 @@ class TestRCCarDriver:
         )
         driver.connect()
         try:
+            # Wait for the initial neutral heartbeat datagram before clearing so
+            # the background thread is deterministically sleeping for 1.0 s.
+            deadline = time.perf_counter() + 0.25
+            while not sock.sent and time.perf_counter() < deadline:
+                time.sleep(0.002)
             sock.sent.clear()
             # First change transmits immediately
             driver.send_control(50.0, 60.0)
