@@ -8,6 +8,7 @@
 ![PyQt6](https://img.shields.io/badge/GUI-PyQt6%20Mission%20Control-41CD52?logo=qt&logoColor=white)
 ![Tests](https://img.shields.io/badge/Tests-258%20Passing-22C55E)
 ![Live Track](https://img.shields.io/badge/Live%20Track-4%20Laps%20%2F%2056.8s%20(4.2%20LPM)-F59E0B)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 An end-to-end real-time autonomous driving stack that ingests live First-Person View (FPV) camera video from a hand-sized WiFi RC car, performs color-agnostic lane & boundary perception on CPU, computes Formula 1-inspired cornering trajectories with latency compensation, and streams 16-byte UDP steering & throttle commands at 20 Hz — completing **4 consecutive autonomous laps in 56.8 seconds (4.2 laps/min)** on a physical indoor track, plus **5+ laps/min** inside the built-in multi-theme FPV simulator.
 
