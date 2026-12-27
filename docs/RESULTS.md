@@ -13,6 +13,10 @@ We designed, implemented, calibrated, and verified an end-to-end real-time auton
 
 Every single requirement from the Ex4 assignment PDF (`REQ 1` through `REQ 11`) has been implemented, documented, and programmatically verified with **258/258 automated `pytest` tests passing**, **0 docstring violations**, **0 nested/unused imports**, **0 missing type hints**, and **0 magic numbers** across all **66** Python source/test files.
 
+- **Live Physical Track Proof (4 Autonomous Laps in 56.8 s — 4.2 LPM):**  
+  Synchronized external overhead video, raw FPV (`original_*.mp4`), AR HUD overlay (`overlay_*.mp4`), and `1,704`-frame telemetry CSV (`telemetry_*.csv`) are archived on Google Drive:  
+  [Full Synchronized Live 4-Lap Race Package (Google Drive)](https://drive.google.com/drive/folders/1syovAvZaD7WvYvCmNZNtvEuqC527xTry?usp=drive_link)
+
 ---
 
 ## 2. Requirements Completion Matrix (100% Ex4 PDF Coverage)
