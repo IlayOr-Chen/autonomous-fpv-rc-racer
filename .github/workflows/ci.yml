@@ -35,14 +35,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
-      - name: Install headless OpenCV & PyQt6 system libraries
+      - name: Install headless OpenCV, FFmpeg & PyQt6 system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
             libgl1 \
             libglib2.0-0 \
             libegl1 \
             libxkbcommon0 \
+            libxcb-cursor0 \
             libfontconfig1 \
             libdbus-1-3
 

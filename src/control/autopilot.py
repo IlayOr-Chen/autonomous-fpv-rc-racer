@@ -8,7 +8,7 @@ Description:
 
 from dataclasses import replace
 import math
-from typing import Optional
+from typing import Optional, Tuple
 
 from src.config import TunableProfile, settings
 from src.config.settings import ChassisKinematicsProfile
